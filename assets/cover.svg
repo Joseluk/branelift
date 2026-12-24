@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="520" viewBox="0 0 1280 520" role="img"><title>Branelift</title><style></style><rect width="100%" height="100%" fill="#0c0c0c"/><filter id="soft" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="11"/></filter><image x="-50" y="-50" width="1380" height="620" preserveAspectRatio="none" filter="url(#soft)" href="data:image/png;base64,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"/>
+<filter id="ink" x="-4%" y="-8%" width="108%" height="116%" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency="0.03 0.04" numOctaves="2" seed="3"/><feDisplacementMap in="SourceGraphic" scale="3.4" xChannelSelector="R" yChannelSelector="G"/></filter>
+<pattern id="wet" width="288" height="288" patternUnits="userSpaceOnUse"><image width="288" height="288" style="image-rendering:pixelated" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABgAQMAAADYVuV7AAAABlBMVEUAAADcHzoqoqK3AAAAAXRSTlMAQObYZgAAAt5JREFUeNotVDHOqzwQ3PPkKCmjzyBRhD5HoIBT5AgpgoVcUSJf4vHT/akfFDTPQgoy+2bMSwPWTtazM7NIO16epVP+Dnnd3pnFW6O6yg9KQ6mKYpTHUHT5EveIqrjcjrM2vvQ4hCpUvnSTDTjcUcqX8A3oIBbPaqiHwhFWexbHdjxUSrehQ3g8UZI5HrEa7t3Njiq+XCc7Lb/asVGZlviNVX8lQfmC1cdlb2PJYFLdwzxefKkSD5Cqh2uXo9L4j27rf2/zxUG3XdH8+SBRJazENQaHjwNsCa2pvQoIp4tOouACohnYcJ4sEe0bwPA2Vv7+ymxU6YtX4aZ9nGPjJbM/rWm0hg6bzCPn2tZtj4cMxetmwaGBXGJOGG7egzye19d9peyxllf2/mmTCR8npkUHCL8rYT2F54C+EbgzJpibFjEsERagKEDWHFrH2n/EmhmefNwEmaSvKDzECpVKbgOH5ai5fEH9DuHzJDxZjS3urrxsvKN6XrubmwQKqXY3EBwbcSz9ac2lvzthGLR4FlCEwuPwGwO24YQdgSPm8KfxjdJfMyfr97BwRF/KyeXaU0mJTEhmjWVCcpcvkPsx0Ho8+zM+SdEuQ0ICAoiEvNGp9hAeZn1HstoW/F+lIyxAW1qPuS4IFKOsUpEVQpSi3CXhGy01wdABb5Qbit6gTAoNrDfooOcPCenRYT8PiTKXgYf2H2VOD6IOlJfADhDezMhKTZllDnXK2IR1krQ7zBijHHYqkjxJUXY5nDZtbGRVZA27hvaIshLksgTjinKx4EkjyDud7rkMgrn+7+5ddgqPuTAg/cU8SB3iA+OQkAExYHxAywsILyebtJo15QYHEiVlTFExylPKGDhMKxTtr6kI7rD+9jb0FZ8HJ1iwB0Dlil0jjEQPaNqIvZ0p1RVRDpcne6nif0JWjKQeSAiEhydczA0wJj59oOooGYVv+aFBRhGnvqD5yLkkED4TX+zMXxrPRSR0fVSdAAAAAElFTkSuQmCC"/></pattern><filter id="run" x="-4%" y="-4%" width="108%" height="108%" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency="0.0486 0.0649" numOctaves="2" seed="3"/><feDisplacementMap in="SourceGraphic" scale="3.70" xChannelSelector="R" yChannelSelector="G"/></filter>
+<defs>
+  <g id="crane" stroke="#100a0c" stroke-width="3" stroke-linejoin="round">
+    <path fill="#901027" d="M253 250 421 22 357 210Z"/>
+    <path fill="#ca1834" d="M253 250 421 22 321 204Z"/>
+    <path fill="#6d0b1c" d="M0 148 196 186 293 295Z"/>
+    <path fill="#ce1935" d="M0 148 196 186 293 295 150 220Z"/>
+    <path fill="#861128" d="M0 148 150 220 293 295 190 265Z"/>
+    <path fill="#ad122d" d="M293 295 464 93 394 245Z"/>
+    <path fill="#e21c3b" d="M464 93 507 111 394 245Z"/>
+    <path fill="#7e0f21" d="M507 111 565 180 480 143Z"/>
+    <path fill="#c11632" d="M507 111 565 180 496 124Z"/>
+    <path fill="#750c20" d="M293 295 317 164 394 245Z"/>
+    <path fill="#e21e3c" d="M293 295 148 227 85 0 317 164Z"/>
+    <path fill="#aa122a" d="M85 0 317 164 293 295Z"/>
+    <path fill="#8d1126" d="M85 0 148 227 293 295Z"/>
+    <path fill="#dc1f3a" d="M148 227 221 244 293 295Z"/>
+  </g>
+  <g id="letters" fill-rule="evenodd">
+    <path d="M0 100V0H25Q48 0 48 22V31Q48 45 37 48Q47 51 47 64V87Q47 96 49 100H29Q27 97 27 89V65Q27 57 20 57V100ZM20 17V40Q28 40 28 33V24Q28 17 20 17Z"/>
+    <path d="M53 100 64 0H96L106 100H85L84 82H74L73 100ZM75 65H83L79 17Z"/>
+    <path d="M112 100V0H132L143 51V0H161V100H141L130 49V100Z"/>
+    <path d="M169 100V0H210V19H189V39H208V58H189V81H211V100Z"/>
+    <path d="M218 100V0H238V81H257V100Z"/>
+    <path d="M264 100V0H284V100Z"/>
+    <path d="M292 100V0H334V19H312V39H331V58H312V100Z"/>
+    <path d="M339 19V0H386V19H373V100H352V19Z"/>
+  </g>
+  <mask id="cut"><rect x="-12" y="-10" width="410" height="120" fill="white"/><use href="#letters" fill="black"/></mask>
+</defs>
+<g filter="url(#ink)">
+  <use href="#crane" transform="translate(40 218) scale(.222)" stroke-width="7"/>
+  <path fill="#dc1f3a" d="M105 290Q92 310 105 310Q118 310 105 290Z"/>
+  <g fill="#dc1f3a" transform="translate(258 205) scale(1.1)">
+    <path fill-rule="evenodd" d="M-72 0H-48Q-25 0 -25 22V32Q-25 44 -36 48Q-23 51 -23 65V76Q-23 100 -46 100H-72ZM-52 16V40Q-44 40 -44 34V22Q-44 16 -52 16ZM-52 55V83Q-43 83 -43 76V62Q-43 55 -52 55Z"/>
+    <rect x="-11" y="-9" width="408" height="118" mask="url(#cut)"/>
+  </g>
+</g>
+<g transform="translate(728 51) scale(.91 1)">
+  <g filter="url(#run)">
+    <path fill="#3b0c16" d="M38 387C96 381 150 398 221 374S357 374 421 390 514 400 534 424C498 440 439 418 377 432S232 410 177 411 31 405 38 387Z"/>
+    <path fill="#7d1021" d="M190 389Q229 379 287 382T397 402Q374 410 309 402T190 389Z"/>
+    <g fill="#971229">
+      <ellipse cx="22" cy="410" rx="12" ry="5"/><ellipse cx="123" cy="426" rx="7" ry="3"/>
+      <ellipse cx="197" cy="357" rx="10" ry="4"/><ellipse cx="464" cy="374" rx="13" ry="5"/>
+      <ellipse cx="448" cy="363" rx="5" ry="2"/><ellipse cx="322" cy="444" rx="9" ry="4"/>
+    </g>
+    <use href="#crane"/>
+    <path opacity=".52" fill="url(#wet)" d="M0 148 135 176 85 0 310 159 421 22 356 205 368 206 464 93 507 111 565 180 480 143 394 245 293 295 190 265Z"/>
+    <g fill="#dc1f3a">
+      <path d="M216 259Q234 251 237 267V294C237 307 249 308 246 295L244 274Q244 260 258 268L308 285Q294 295 295 313V328H290V313Q290 296 277 289Z"/>
+      <path d="M293 334C291 342 280 354 280 363A13 13 0 0 0 306 363C306 354 296 342 293 334Z"/>
+      <path d="M373 243Q385 247 383 276C381 289 395 289 391 275Q388 248 401 231Z"/>
+      <path d="M102 209Q113 220 112 239V253C109 267 123 267 120 254Q117 227 132 233Z"/>
+      <ellipse cx="116" cy="285" rx="4" ry="7"/>
+      <ellipse cx="387" cy="319" rx="5" ry="9"/>
+    </g>
+  </g>
+</g>
+<filter id="grain" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="2" seed="4"/><feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0.05 0 0 0 -0.0195"/></filter><rect width="100%" height="100%" filter="url(#grain)"/></svg>

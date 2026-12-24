@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" width="320" alt="Branelift">
+  <img src="assets/cover.svg" width="830" alt="Branelift, a red origami crane with drops of blood">
 </p>
 
 <p align="center">
