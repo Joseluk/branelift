@@ -1,0 +1,4 @@
+/// Branelift, a port of Cranelift to Blood.
+Workspace {
+    members: ["pkg/*"]
+}

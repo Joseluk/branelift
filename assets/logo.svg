@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 432" role="img" aria-labelledby="name">
+  <title id="name">Branelift</title>
+  <defs>
+    <linearGradient id="wing" x2="0" y2="1">
+      <stop stop-color="#ff4258"/><stop offset="1" stop-color="#a20d28"/>
+    </linearGradient>
+    <linearGradient id="fold" x2="0.35" y2="1">
+      <stop stop-color="#ff93ae"/><stop offset="1" stop-color="#f4475f"/>
+    </linearGradient>
+    <linearGradient id="body" x2="0" y2="1">
+      <stop stop-color="#bc1532"/><stop offset="1" stop-color="#62091c"/>
+    </linearGradient>
+  </defs>
+  <g>
+    <path fill="url(#wing)" d="M296 200 448 20 391 193Z"/>
+    <path fill="url(#body)" d="M349 193 448 20 391 193Z"/>
+    <path fill="url(#fold)" d="M44 120 272 174 320 244Z"/>
+    <path fill="url(#body)" d="M44 120 320 244 230 219Z"/>
+    <path fill="url(#wing)" d="M320 244 495 92 430 206Z"/>
+    <path fill="url(#fold)" d="M495 92 533 101 430 206Z"/>
+    <path fill="url(#body)" d="M533 101 598 158 506 129Z"/>
+    <path fill="url(#wing)" d="M320 244 239 174 389 184Z"/>
+    <path fill="url(#body)" d="M320 244 389 184 430 206Z"/>
+    <path fill="url(#wing)" d="M148 12 327 151 320 244Z"/>
+    <path fill="url(#fold)" d="M148 12 320 244 239 174Z"/>
+    <path fill="url(#body)" d="M327 151 389 184 320 244Z"/>
+    <path fill="#dc1f3a" d="M317 259Q320 254 323 259L342 291A25 25 0 1 1 298 291Z"/>
+  </g>
+  <g transform="translate(108 347)" fill="none" stroke="#dc1f3a" stroke-width="14" stroke-linecap="square">
+    <path d="M7 3V69M7 48Q7 26 25 26T43 48T25 70T7 48Z"/>
+    <path d="M69 27V69M69 46Q69 26 89 26"/>
+    <path d="M145 27V69M145 48Q145 26 127 26T109 48T127 70T145 48Z"/>
+    <path d="M171 27V69M171 45Q171 26 189 26Q206 26 206 45V69"/>
+    <path d="M265 65Q260 70 248 70Q230 70 230 48T249 26Q267 26 267 47H230"/>
+    <path d="M291 3V69M317 27V69M317 3V4"/>
+    <path d="M348 69V19Q348 3 364 3H368M340 29H364"/>
+    <path d="M397 12V54Q397 69 412 69H416M388 29H415"/>
+  </g>
+</svg>
