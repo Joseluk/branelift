@@ -1,0 +1,6 @@
+; expect-verify-error: basic block missing terminator instruction
+
+function %bad_missing_terminator(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iadd v0, v1
+}

@@ -1,0 +1,65 @@
+; Curated parity fixture: comparisons, select, extensions, and reductions
+; Covers: icmp, select, uextend, sextend, ireduce
+
+function %icmp_select_clamp(i64, i64, i64) -> i64 {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = icmp slt v0, v1
+    v4 = select v3, v1, v0
+    v5 = icmp sgt v4, v2
+    v6 = select v5, v2, v4
+    return v6
+}
+; run: %icmp_select_clamp(5, 0, 10) == 5
+; run: %icmp_select_clamp(-3, 0, 10) == 0
+; run: %icmp_select_clamp(25, 0, 10) == 10
+
+function %icmp_unsigned_eq_ne(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = icmp ult v0, v1
+    v3 = icmp eq v0, v1
+    v4 = iconst.i32 -1
+    v5 = iconst.i32 0
+    v6 = iconst.i32 1
+    v7 = select v3, v5, v6
+    v8 = select v2, v4, v7
+    return v8
+}
+; run: %icmp_unsigned_eq_ne(5, 10) == -1
+; run: %icmp_unsigned_eq_ne(10, 10) == 0
+; run: %icmp_unsigned_eq_ne(0xffffffff, 1) == 1
+
+function %uextend_i8_i64(i8) -> i64 {
+block0(v0: i8):
+    v1 = uextend.i64 v0
+    return v1
+}
+; run: %uextend_i8_i64(-1) == 255
+; run: %uextend_i8_i64(127) == 127
+
+function %sextend_i8_i64(i8) -> i64 {
+block0(v0: i8):
+    v1 = sextend.i64 v0
+    return v1
+}
+; run: %sextend_i8_i64(-1) == -1
+; run: %sextend_i8_i64(-128) == -128
+; run: %sextend_i8_i64(127) == 127
+
+function %ireduce_i64_i16(i64) -> i16 {
+block0(v0: i64):
+    v1 = ireduce.i16 v0
+    return v1
+}
+; run: %ireduce_i64_i16(0x12345678) == 0x5678
+; run: %ireduce_i64_i16(-1) == -1
+
+function %extend_reduce_roundtrip(i32) -> i32 {
+block0(v0: i32):
+    v1 = sextend.i64 v0
+    v4 = iconst.i64 100
+    v2 = iadd v1, v4
+    v3 = ireduce.i32 v2
+    return v3
+}
+; run: %extend_reduce_roundtrip(-50) == 50
+; run: %extend_reduce_roundtrip(1000) == 1100

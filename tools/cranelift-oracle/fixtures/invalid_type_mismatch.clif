@@ -1,0 +1,7 @@
+; expect-verify-error: type mismatch in iadd operands (i32 vs i64)
+
+function %bad_type_mismatch(i32, i64) -> i32 {
+block0(v0: i32, v1: i64):
+    v2 = iadd v0, v1
+    return v2
+}

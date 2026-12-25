@@ -1,0 +1,40 @@
+; Curated parity fixture: multi-function calls and conditional traps
+; Covers: call, trapz, trapnz
+
+function %helper_square(i64) -> i64 {
+block0(v0: i64):
+    v1 = imul v0, v0
+    return v1
+}
+
+function %sum_squares_via_call(i64, i64) -> i64 {
+    fn0 = %helper_square(i64) -> i64
+block0(v0: i64, v1: i64):
+    v2 = call fn0(v0)
+    v3 = call fn0(v1)
+    v4 = iadd v2, v3
+    return v4
+}
+; run: %sum_squares_via_call(3, 4) == 25
+; run: %sum_squares_via_call(-5, 12) == 169
+
+function %checked_nonzero(i64) -> i64 {
+block0(v0: i64):
+    trapz v0, user1
+    v2 = iconst.i64 1
+    v1 = iadd v0, v2
+    return v1
+}
+; run: %checked_nonzero(41) == 42
+; run: %checked_nonzero(-1) == 0
+; trap: %checked_nonzero(0)
+
+function %checked_zero_only(i64) -> i64 {
+block0(v0: i64):
+    trapnz v0, user2
+    v1 = iconst.i64 99
+    return v1
+}
+; run: %checked_zero_only(0) == 99
+; trap: %checked_zero_only(1)
+; trap: %checked_zero_only(-7)

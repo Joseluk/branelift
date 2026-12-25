@@ -1,0 +1,7 @@
+; expect-verify-error: reference to undefined SSA value v99
+
+function %bad_undefined_value(i64) -> i64 {
+block0(v0: i64):
+    v1 = iadd v0, v99
+    return v1
+}

@@ -1,0 +1,126 @@
+; Curated parity fixture: control flow, loops with block parameters, and br_table switch
+; Covers: brif, jump, loops (Fibonacci, GCD, factorial, sum-of-squares), br_table
+
+function %fib(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = iconst.i64 1
+    v3 = iconst.i64 0
+    jump block1(v3, v1, v2)
+
+block1(v4: i64, v5: i64, v6: i64):
+    v7 = icmp slt v4, v0
+    brif v7, block2, block3
+
+block2:
+    v8 = iadd v5, v6
+    v10 = iconst.i64 1
+    v9 = iadd v4, v10
+    jump block1(v9, v6, v8)
+
+block3:
+    return v5
+}
+; run: %fib(0) == 0
+; run: %fib(1) == 1
+; run: %fib(2) == 1
+; run: %fib(10) == 55
+; run: %fib(20) == 6765
+
+function %gcd(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
+
+block1(v2: i64, v3: i64):
+    v6 = iconst.i64 0
+    v4 = icmp ne v3, v6
+    brif v4, block2, block3
+
+block2:
+    v5 = urem v2, v3
+    jump block1(v3, v5)
+
+block3:
+    return v2
+}
+; run: %gcd(48, 18) == 6
+; run: %gcd(1071, 462) == 21
+; run: %gcd(17, 13) == 1
+; run: %gcd(0, 42) == 42
+
+function %factorial(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    jump block1(v0, v1)
+
+block1(v2: i64, v3: i64):
+    v7 = iconst.i64 1
+    v4 = icmp sgt v2, v7
+    brif v4, block2, block3
+
+block2:
+    v5 = imul v3, v2
+    v8 = iconst.i64 1
+    v6 = isub v2, v8
+    jump block1(v6, v5)
+
+block3:
+    return v3
+}
+; run: %factorial(0) == 1
+; run: %factorial(1) == 1
+; run: %factorial(5) == 120
+; run: %factorial(10) == 3628800
+
+function %sum_of_squares(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    v2 = iconst.i64 0
+    jump block1(v1, v2)
+
+block1(v3: i64, v4: i64):
+    v5 = icmp sle v3, v0
+    brif v5, block2, block3
+
+block2:
+    v6 = imul v3, v3
+    v7 = iadd v4, v6
+    v9 = iconst.i64 1
+    v8 = iadd v3, v9
+    jump block1(v8, v7)
+
+block3:
+    return v4
+}
+; run: %sum_of_squares(0) == 0
+; run: %sum_of_squares(3) == 14
+; run: %sum_of_squares(10) == 385
+
+function %switch_dispatch(i32) -> i32 {
+block0(v0: i32):
+    br_table v0, block4, [block1, block2, block3]
+
+block1:
+    v1 = iconst.i32 100
+    jump block5(v1)
+
+block2:
+    v2 = iconst.i32 200
+    jump block5(v2)
+
+block3:
+    v3 = iconst.i32 300
+    jump block5(v3)
+
+block4:
+    v4 = iconst.i32 -1
+    jump block5(v4)
+
+block5(v5: i32):
+    return v5
+}
+; run: %switch_dispatch(0) == 100
+; run: %switch_dispatch(1) == 200
+; run: %switch_dispatch(2) == 300
+; run: %switch_dispatch(3) == -1
+; run: %switch_dispatch(-5) == -1
