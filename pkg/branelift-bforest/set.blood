@@ -1,0 +1,280 @@
+/// Forest of ordered B+-tree sets sharing a single node pool (`SetForest`, `Set`, `SetCursor`).
+///
+/// Mirrors `cranelift-bforest`'s set API: each `Set<K>` is a compact 4-byte root handle,
+/// `SetForest.clear` resets every set in O(1) time, and `SetCursor<K>` supports bidirectional
+/// navigation and in-place insertion/removal.
+namespace branelift_bforest
+
+/// Zero-sized value placeholder stored in `SetForest` leaves.
+@derive(Copy, Eq, Hash, Show)
+priv struct SetUnit {}
+
+/// Shared arena pool backing a forest of `Set<K>` B+-trees.
+pub struct SetForest<K> {
+    priv pool: NodePool<K, SetUnit>,
+}
+
+/// Creates a new empty `SetForest`.
+@inline
+pub fn SetForest.new<K: std.Copy>() -> SetForest<K> {
+    SetForest { pool: pool_new() }
+}
+
+/// Clears all sets belonging to `f` in O(1) time.
+///
+/// Existing `Set` handles associated with `f` must not be reused without re-initializing them.
+@inline
+pub fn SetForest.clear<K: std.Copy>(mut f: SetForest<K>) {
+    pool_clear(mut f.pool)
+}
+
+/// A compact 4-byte handle to an ordered B+-tree set allocated inside a `SetForest<K>`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Set<K> {
+    priv root: NodeId,
+}
+
+/// Creates a new empty `Set` handle.
+@inline
+pub fn Set.new<K: std.Copy>() -> Set<K> {
+    Set { root: node_id_none() }
+}
+
+/// Returns `true` if `s` contains no elements.
+@inline
+pub fn Set.is_empty<K: std.Copy>(s: Set<K>) -> bool {
+    node_is_none(s.root)
+}
+
+/// Returns `true` if `key` is present in `s`.
+pub fn Set.contains<K: std.Copy, C: Comparator<K>>(
+    s: Set<K>,
+    key: K,
+    forest: SetForest<K>,
+    cmp: C,
+) -> bool {
+    if node_is_none(s.root) {
+        return false
+    }
+    let p: TreePath = path_new()
+    path_find(mut p, key, s.root, forest.pool, cmp) is .Some(_)
+}
+
+/// Inserts `key` into `s`, returning `true` if `key` was not previously present.
+pub fn Set.insert<K: std.Copy, C: Comparator<K>>(
+    mut s: Set<K>,
+    key: K,
+    mut forest: SetForest<K>,
+    cmp: C,
+) -> bool {
+    let c: SetCursor<K> = s.cursor()
+    c.insert(mut s, key, mut forest, cmp)
+}
+
+/// Removes `key` from `s`, returning `true` if `key` was previously present.
+pub fn Set.remove<K: std.Copy, C: Comparator<K>>(
+    mut s: Set<K>,
+    key: K,
+    mut forest: SetForest<K>,
+    cmp: C,
+) -> bool {
+    let c: SetCursor<K> = s.cursor()
+    if c.goto(key, forest, cmp) {
+        let _ = c.remove(mut s, mut forest)
+        true
+    } else {
+        false
+    }
+}
+
+/// Frees all nodes belonging to `s` back to `forest`'s free list and resets `s` to empty.
+pub fn Set.clear<K: std.Copy>(mut s: Set<K>, mut forest: SetForest<K>) {
+    if node_is_some(s.root) {
+        pool_free_tree(mut forest.pool, s.root)
+        s.root = node_id_none()
+    }
+}
+
+/// Creates a `SetCursor` positioned off-the-end of `s`.
+@inline
+pub fn Set.cursor<K: std.Copy>(s: Set<K>) -> SetCursor<K> {
+    SetCursor { root: s.root, path: path_new() }
+}
+
+/// Calls `f(k)` for every element in `s` in ascending key order using the linked leaf chain.
+@inline
+pub fn Set.for_each<K: std.Copy>(s: Set<K>, forest: SetForest<K>, f: K -> ()) {
+    let leaf: NodeId = pool_first_leaf(forest.pool, s.root)
+    while node_is_some(leaf) {
+        match forest.pool.nodes[node_index(leaf)] {
+            .Leaf { size, next, keys, .. } => {
+                let sz: u64 = size.to_u64()
+                for i in 0u64..sz {
+                    f(keys[i])
+                }
+                leaf = next
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+}
+
+/// Collects all elements in `s` into a sorted `Vec<K>`.
+pub fn Set.to_vec<K: std.Copy>(s: Set<K>, forest: SetForest<K>) -> Vec<K> {
+    let out: Vec<K> = Vec.new()
+    let leaf: NodeId = pool_first_leaf(forest.pool, s.root)
+    while node_is_some(leaf) {
+        match forest.pool.nodes[node_index(leaf)] {
+            .Leaf { size, next, keys, .. } => {
+                let sz: u64 = size.to_u64()
+                for i in 0u64..sz {
+                    out.push(keys[i].clone())
+                }
+                leaf = next
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+    out
+}
+
+/// Cursor positioned at an element in a `Set<K>`, or off-the-end.
+@derive(Eq)
+pub struct SetCursor<K> {
+    priv root: NodeId,
+    priv path: TreePath,
+}
+
+/// Returns `true` if the set associated with this cursor is empty.
+@inline
+pub fn SetCursor.is_empty<K: std.Copy>(c: SetCursor<K>) -> bool {
+    node_is_none(c.root)
+}
+
+/// Returns the element at the cursor's current position, or `.None` if off-the-end.
+pub fn SetCursor.elem<K: std.Copy>(c: SetCursor<K>, forest: SetForest<K>) -> Option<K> {
+    let .Some((leaf, entry)) = path_leaf_pos(c.path) else { return .None }
+    match forest.pool.nodes[node_index(leaf)] {
+        .Leaf { size, keys, .. } => {
+            if entry < size.to_u64() { .Some(keys[entry].clone()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Moves the cursor to `key`, returning `true` if found.
+/// If `key` is absent, places the cursor at the next larger element (or off-the-end) and returns `false`.
+pub fn SetCursor.goto<K: std.Copy, C: Comparator<K>>(
+    mut c: SetCursor<K>,
+    key: K,
+    forest: SetForest<K>,
+    cmp: C,
+) -> bool {
+    if node_is_none(c.root) {
+        c.path = path_new()
+        return false
+    }
+    if path_find(mut c.path, key, c.root, forest.pool, cmp) is .Some(_) {
+        true
+    } else {
+        path_normalize(mut c.path, forest.pool)
+        false
+    }
+}
+
+/// Moves the cursor to the first (smallest) element in the set and returns it.
+pub fn SetCursor.goto_first<K: std.Copy>(mut c: SetCursor<K>, forest: SetForest<K>) -> Option<K> {
+    if node_is_none(c.root) {
+        c.path = path_new()
+        return .None
+    }
+    match path_first(mut c.path, c.root, forest.pool) {
+        .Some((k, _)) => .Some(k),
+        .None => .None,
+    }
+}
+
+/// Moves the cursor to the last (largest) element in the set and returns it.
+pub fn SetCursor.goto_last<K: std.Copy>(mut c: SetCursor<K>, forest: SetForest<K>) -> Option<K> {
+    if node_is_none(c.root) {
+        c.path = path_new()
+        return .None
+    }
+    match path_last(mut c.path, c.root, forest.pool) {
+        .Some((k, _)) => .Some(k),
+        .None => .None,
+    }
+}
+
+/// Moves the cursor to the off-the-end position.
+@inline
+pub fn SetCursor.goto_end<K: std.Copy>(mut c: SetCursor<K>) {
+    c.path = path_new()
+}
+
+/// Advances the cursor to the next element and returns it, or `.None` at the end.
+pub fn SetCursor.next<K: std.Copy>(mut c: SetCursor<K>, forest: SetForest<K>) -> Option<K> {
+    match path_next(mut c.path, forest.pool) {
+        .Some((k, _)) => .Some(k),
+        .None => .None,
+    }
+}
+
+/// Moves the cursor to the previous element (or last element if off-the-end) and returns it.
+pub fn SetCursor.prev<K: std.Copy>(mut c: SetCursor<K>, forest: SetForest<K>) -> Option<K> {
+    if node_is_none(c.root) {
+        return .None
+    }
+    match path_prev(mut c.path, c.root, forest.pool) {
+        .Some((k, _)) => .Some(k),
+        .None => .None,
+    }
+}
+
+/// Inserts `key` into `s`, positioning the cursor at `key`, and returns `true` if newly inserted.
+pub fn SetCursor.insert<K: std.Copy, C: Comparator<K>>(
+    mut c: SetCursor<K>,
+    mut s: Set<K>,
+    key: K,
+    mut forest: SetForest<K>,
+    cmp: C,
+) -> bool {
+    if node_is_none(s.root) {
+        let root: NodeId = pool_alloc(mut forest.pool, node_leaf(key, SetUnit {}))
+        s.root = root
+        c.root = root
+        path_set_root(mut c.path, root)
+        return true
+    }
+    if path_find(mut c.path, key, s.root, forest.pool, cmp) is .None {
+        let new_root: NodeId = path_insert(mut c.path, key, SetUnit {}, mut forest.pool)
+        s.root = new_root
+        c.root = new_root
+        true
+    } else {
+        c.root = s.root
+        false
+    }
+}
+
+/// Removes the element at the cursor's current position and advances the cursor to the next element.
+/// Returns `.Some(removed_elem)` if positioned at an element, or `.None` if off-the-end.
+pub fn SetCursor.remove<K: std.Copy>(
+    mut c: SetCursor<K>,
+    mut s: Set<K>,
+    mut forest: SetForest<K>,
+) -> Option<K> {
+    let elem: Option<K> = c.elem(forest)
+    if elem is .Some(_) {
+        let new_root: NodeId = path_remove(mut c.path, mut forest.pool)
+        s.root = new_root
+        c.root = new_root
+    }
+    elem
+}

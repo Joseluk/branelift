@@ -1,0 +1,472 @@
+/// B+-tree forest node identifiers, layout constants, and single-node split/remove/balance logic.
+///
+/// Mirrors `cranelift-bforest`'s node layout (`INNER_SIZE = 8`, `MAX_PATH = 16`) with an added
+/// doubly-linked leaf chain (`prev`/`next`) for direct leaf-level iteration.
+namespace branelift_bforest
+
+/// Sentinel raw value indicating an absent node reference.
+priv const NO_NODE: u32 = 0xFFFF_FFFFu32
+
+/// Maximum branching factor of an inner B+-tree node (7 split keys, 8 child pointers).
+priv const INNER_SIZE: u64 = 8u64
+
+/// Maximum number of keys in an inner node (`INNER_SIZE - 1`).
+priv const INNER_KEYS: u64 = 7u64
+
+/// Maximum number of key-value pairs in a leaf node (`INNER_SIZE - 1`).
+priv const LEAF_SIZE: u64 = 7u64
+
+/// Maximum tree depth supported by fixed-size root-to-leaf paths.
+priv const MAX_PATH: u64 = 16u64
+
+/// Compact 4-byte handle referencing a node in a `NodePool`, or `NO_NODE` when empty.
+@derive(Copy, Eq, Hash, Show)
+priv struct NodeId {
+    priv raw: u32,
+}
+
+/// Returns the sentinel empty `NodeId`.
+@inline
+priv fn node_id_none() -> NodeId {
+    NodeId { raw: NO_NODE }
+}
+
+/// Wraps a pool slot index as a `NodeId`.
+@inline
+priv fn node_id_from_index(idx: u64) -> NodeId {
+    NodeId { raw: idx.to_u32() }
+}
+
+/// Returns `true` if `id` is the sentinel `NO_NODE`.
+@inline
+priv fn node_is_none(id: NodeId) -> bool {
+    id.raw == NO_NODE
+}
+
+/// Returns `true` if `id` refers to a valid pool slot.
+@inline
+priv fn node_is_some(id: NodeId) -> bool {
+    id.raw != NO_NODE
+}
+
+/// Converts a valid `NodeId` to its `u64` slot index.
+@inline
+priv fn node_index(id: NodeId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// A single node stored inside `NodePool<K, V>`.
+@derive(Copy)
+priv enum NodeData<K, V> {
+    /// Internal routing node with `size` split keys (`1..=7`) and `size + 1` children (`2..=8`).
+    Inner {
+        size: u8,
+        keys: [K; 7],
+        tree: [NodeId; 8],
+    },
+    /// Leaf node storing `size` sorted `(key, value)` pairs and doubly-linked sibling pointers.
+    Leaf {
+        size: u8,
+        prev: NodeId,
+        next: NodeId,
+        keys: [K; 7],
+        vals: [V; 7],
+    },
+    /// Recycled pool slot linked on the pool free list.
+    Free {
+        next: NodeId,
+    },
+}
+
+/// Result of splitting a full node into LHS (in place) and a newly constructed RHS.
+@derive(Copy)
+priv struct SplitOff<K, V> {
+    priv lhs_entries: u64,
+    priv rhs_entries: u64,
+    priv crit_key: K,
+    priv rhs_data: NodeData<K, V>,
+}
+
+/// Health status returned after removing an entry from a node.
+@derive(Copy, Eq, Show)
+priv enum Removed {
+    Healthy,
+    Rightmost,
+    Underflow,
+    Empty,
+}
+
+/// Computes `Removed` health status from removal index, new entry count, and node capacity.
+@inline
+priv fn removed_status(removed: u64, new_size: u64, capacity: u64) -> Removed {
+    if 2u64 * new_size >= capacity {
+        if removed == new_size {
+            Removed.Rightmost
+        } else {
+            Removed.Healthy
+        }
+    } else if new_size > 0u64 {
+        Removed.Underflow
+    } else {
+        Removed.Empty
+    }
+}
+
+/// Computes the balanced split point for a full node of length `len` after failed insert at `ins`.
+@inline
+priv fn split_pos(len: u64, ins: u64) -> u64 {
+    if ins <= (len >> 1u64) {
+        len >> 1u64
+    } else {
+        (len + 1u64) >> 1u64
+    }
+}
+
+/// Creates a new inner node with one split key and two child sub-trees.
+@inline
+priv fn node_inner<K: std.Copy, V: std.Copy>(left: NodeId, key: K, right: NodeId) -> NodeData<K, V> {
+    let k: K = key.clone()
+    NodeData.Inner {
+        size: 1u8,
+        keys: [k.clone(), k.clone(), k.clone(), k.clone(), k.clone(), k.clone(), k],
+        tree: [left, right, right, right, right, right, right, right],
+    }
+}
+
+/// Creates a new leaf node with one `(key, val)` pair and empty sibling links.
+@inline
+priv fn node_leaf<K: std.Copy, V: std.Copy>(key: K, val: V) -> NodeData<K, V> {
+    let k: K = key.clone()
+    let v: V = val.clone()
+    NodeData.Leaf {
+        size: 1u8,
+        prev: node_id_none(),
+        next: node_id_none(),
+        keys: [k.clone(), k.clone(), k.clone(), k.clone(), k.clone(), k.clone(), k],
+        vals: [v.clone(), v.clone(), v.clone(), v.clone(), v.clone(), v.clone(), v],
+    }
+}
+
+/// Returns `true` if `node` is on the free list.
+@inline
+priv fn node_is_free<K: std.Copy, V: std.Copy>(node: NodeData<K, V>) -> bool {
+    node is .Free { .. }
+}
+
+/// Returns the number of entries (`size + 1` children for inner, `size` pairs for leaf).
+@inline
+priv fn node_entries<K: std.Copy, V: std.Copy>(node: NodeData<K, V>) -> u64 {
+    match node {
+        .Inner { size, .. } => size.to_u64() + 1u64,
+        .Leaf { size, .. } => size.to_u64(),
+        .Free { .. } => 0u64,
+    }
+}
+
+/// Returns the critical (first) key of a non-empty leaf node, or `.None` if not a leaf.
+@inline
+priv fn node_leaf_crit_key<K: std.Copy, V: std.Copy>(node: NodeData<K, V>) -> Option<K> {
+    match node {
+        .Leaf { keys, .. } => .Some(keys[0].clone()),
+        _ => .None,
+    }
+}
+
+/// Attempts to insert `(key, child)` at key-position `index` in an inner node.
+/// Returns `(true, updated_node)` if space was available, or `(false, node)` if full.
+priv fn node_try_inner_insert<K: std.Copy, V: std.Copy>(
+    move node: NodeData<K, V>,
+    index: u64,
+    key: K,
+    child: NodeId,
+) -> (bool, NodeData<K, V>) {
+    match move node {
+        .Inner { size, keys, tree } => {
+            let sz: u64 = size.to_u64()
+            if sz >= INNER_KEYS {
+                return (false, NodeData.Inner { size, keys, tree })
+            }
+            let j: u64 = sz
+            while j > index {
+                keys[j] = keys[j - 1u64].clone()
+                j -= 1u64
+            }
+            keys[index] = key.clone()
+            let tj: u64 = sz + 1u64
+            while tj > index + 1u64 {
+                tree[tj] = tree[tj - 1u64]
+                tj -= 1u64
+            }
+            tree[index + 1u64] = child
+            (true, NodeData.Inner { size: (sz + 1u64).to_u8(), keys, tree })
+        },
+        other => {
+            assert false
+            (false, move other)
+        },
+    }
+}
+
+/// Attempts to insert `(key, val)` at `index` in a leaf node.
+/// Returns `(true, updated_node)` if space was available, or `(false, node)` if full.
+priv fn node_try_leaf_insert<K: std.Copy, V: std.Copy>(
+    move node: NodeData<K, V>,
+    index: u64,
+    key: K,
+    val: V,
+) -> (bool, NodeData<K, V>) {
+    match move node {
+        .Leaf { size, prev, next, keys, vals } => {
+            let sz: u64 = size.to_u64()
+            if sz >= LEAF_SIZE {
+                return (false, NodeData.Leaf { size, prev, next, keys, vals })
+            }
+            let j: u64 = sz
+            while j > index {
+                keys[j] = keys[j - 1u64].clone()
+                vals[j] = vals[j - 1u64].clone()
+                j -= 1u64
+            }
+            keys[index] = key.clone()
+            vals[index] = val.clone()
+            (true, NodeData.Leaf { size: (sz + 1u64).to_u8(), prev, next, keys, vals })
+        },
+        other => {
+            assert false
+            (false, move other)
+        },
+    }
+}
+
+/// Splits a full inner or leaf node, returning `.Some((updated_lhs, SplitOff))`.
+priv fn node_split<K: std.Copy, V: std.Copy>(
+    move node: NodeData<K, V>,
+    insert_index: u64,
+) -> Option<(NodeData<K, V>, SplitOff<K, V>)> {
+    match move node {
+        .Inner { size, keys, tree } => {
+            let _: u8 = size
+            let l_ents: u64 = split_pos(INNER_SIZE, insert_index + 1u64)
+            let r_ents: u64 = INNER_SIZE - l_ents
+            let r_keys: [K; 7] = keys.clone()
+            for i in 0u64..(r_ents - 1u64) {
+                r_keys[i] = keys[l_ents + i].clone()
+            }
+            let r_tree: [NodeId; 8] = tree
+            for i in 0u64..r_ents {
+                r_tree[i] = tree[l_ents + i]
+            }
+            let crit: K = keys[l_ents - 1u64].clone()
+            let lhs: NodeData<K, V> = NodeData.Inner {
+                size: (l_ents - 1u64).to_u8(),
+                keys,
+                tree,
+            }
+            let rhs: NodeData<K, V> = NodeData.Inner {
+                size: (r_ents - 1u64).to_u8(),
+                keys: r_keys,
+                tree: r_tree,
+            }
+            .Some((lhs, SplitOff {
+                lhs_entries: l_ents,
+                rhs_entries: r_ents,
+                crit_key: crit,
+                rhs_data: rhs,
+            }))
+        },
+        .Leaf { size, prev, next, keys, vals } => {
+            let _: u8 = size
+            let l_size: u64 = split_pos(LEAF_SIZE, insert_index)
+            let r_size: u64 = LEAF_SIZE - l_size
+            let r_keys: [K; 7] = keys.clone()
+            let r_vals: [V; 7] = vals.clone()
+            for i in 0u64..r_size {
+                r_keys[i] = keys[l_size + i].clone()
+                r_vals[i] = vals[l_size + i].clone()
+            }
+            let crit: K = keys[l_size].clone()
+            let lhs: NodeData<K, V> = NodeData.Leaf {
+                size: l_size.to_u8(),
+                prev,
+                next,
+                keys,
+                vals,
+            }
+            let rhs: NodeData<K, V> = NodeData.Leaf {
+                size: r_size.to_u8(),
+                prev: node_id_none(),
+                next,
+                keys: r_keys,
+                vals: r_vals,
+            }
+            .Some((lhs, SplitOff {
+                lhs_entries: l_size,
+                rhs_entries: r_size,
+                crit_key: crit,
+                rhs_data: rhs,
+            }))
+        },
+        .Free { .. } => {
+            assert false
+            .None
+        },
+    }
+}
+
+/// Removes the sub-tree at `index` from an inner node, returning `(updated_node, Removed)`.
+priv fn node_inner_remove<K: std.Copy, V: std.Copy>(
+    move node: NodeData<K, V>,
+    index: u64,
+) -> (NodeData<K, V>, Removed) {
+    match move node {
+        .Inner { size, keys, tree } => {
+            let ents: u64 = size.to_u64() + 1u64
+            if ents > 1u64 {
+                let k_start: u64 = if index == 0u64 { 0u64 } else { index - 1u64 }
+                let j: u64 = k_start
+                while j + 1u64 < ents - 1u64 {
+                    keys[j] = keys[j + 1u64].clone()
+                    j += 1u64
+                }
+            }
+            let tj: u64 = index
+            while tj + 1u64 < ents {
+                tree[tj] = tree[tj + 1u64]
+                tj += 1u64
+            }
+            let new_size: u8 = if ents >= 2u64 { (ents - 2u64).to_u8() } else { 0u8 }
+            let status: Removed = removed_status(index, ents - 1u64, INNER_SIZE)
+            (NodeData.Inner { size: new_size, keys, tree }, status)
+        },
+        other => {
+            assert false
+            (move other, Removed.Empty)
+        },
+    }
+}
+
+/// Removes the key-value pair at `index` from a leaf node, returning `(updated_node, Removed)`.
+priv fn node_leaf_remove<K: std.Copy, V: std.Copy>(
+    move node: NodeData<K, V>,
+    index: u64,
+) -> (NodeData<K, V>, Removed) {
+    match move node {
+        .Leaf { size, prev, next, keys, vals } => {
+            let sz: u64 = size.to_u64()
+            let j: u64 = index
+            while j + 1u64 < sz {
+                keys[j] = keys[j + 1u64].clone()
+                vals[j] = vals[j + 1u64].clone()
+                j += 1u64
+            }
+            let new_sz: u64 = sz - 1u64
+            let status: Removed = removed_status(index, new_sz, LEAF_SIZE)
+            (NodeData.Leaf { size: new_sz.to_u8(), prev, next, keys, vals }, status)
+        },
+        other => {
+            assert false
+            (move other, Removed.Empty)
+        },
+    }
+}
+
+/// Balances an underflowed `lhs` node with its right sibling `rhs`.
+///
+/// Either merges all entries into `rhs` (leaving `lhs` with size 0 and returning `.None`), or
+/// redistributes entries evenly from `rhs` to `lhs` and returns `.Some(new_crit_key)`.
+priv fn node_balance<K: std.Copy, V: std.Copy>(
+    move lhs: NodeData<K, V>,
+    crit_key: K,
+    move rhs: NodeData<K, V>,
+) -> (NodeData<K, V>, NodeData<K, V>, Option<K>) {
+    match (move lhs, move rhs) {
+        (
+            .Inner { size: l_sz, keys: lk, tree: lt },
+            .Inner { size: r_sz, keys: rk, tree: rt },
+        ) => {
+            let l_ents: u64 = l_sz.to_u64() + 1u64
+            let r_ents: u64 = r_sz.to_u64() + 1u64
+            let ents: u64 = l_ents + r_ents
+            if ents <= INNER_SIZE {
+                lk[l_ents - 1u64] = crit_key.clone()
+                for i in 0u64..(r_ents - 1u64) {
+                    lk[l_ents + i] = rk[i].clone()
+                }
+                for i in 0u64..(ents - 1u64) {
+                    rk[i] = lk[i].clone()
+                }
+                for i in 0u64..r_ents {
+                    lt[l_ents + i] = rt[i]
+                }
+                for i in 0u64..ents {
+                    rt[i] = lt[i]
+                }
+                let new_lhs: NodeData<K, V> = NodeData.Inner { size: 0u8, keys: lk, tree: lt }
+                let new_rhs: NodeData<K, V> = NodeData.Inner { size: (ents - 1u64).to_u8(), keys: rk, tree: rt }
+                (new_lhs, new_rhs, .None)
+            } else {
+                let r_goal: u64 = ents >> 1u64
+                let l_goal: u64 = ents - r_goal
+                let move_cnt: u64 = r_ents - r_goal
+                lk[l_ents - 1u64] = crit_key.clone()
+                for i in 0u64..(move_cnt - 1u64) {
+                    lk[l_ents + i] = rk[i].clone()
+                }
+                for i in 0u64..move_cnt {
+                    lt[l_ents + i] = rt[i]
+                }
+                let new_crit: K = rk[move_cnt - 1u64].clone()
+                for i in 0u64..(r_goal - 1u64) {
+                    rk[i] = rk[i + move_cnt].clone()
+                }
+                for i in 0u64..r_goal {
+                    rt[i] = rt[i + move_cnt]
+                }
+                let new_lhs: NodeData<K, V> = NodeData.Inner { size: (l_goal - 1u64).to_u8(), keys: lk, tree: lt }
+                let new_rhs: NodeData<K, V> = NodeData.Inner { size: (r_goal - 1u64).to_u8(), keys: rk, tree: rt }
+                (new_lhs, new_rhs, .Some(new_crit))
+            }
+        },
+        (
+            .Leaf { size: l_sz, prev: l_prev, next: l_next, keys: lk, vals: lv },
+            .Leaf { size: r_sz, prev: r_prev, next: r_next, keys: rk, vals: rv },
+        ) => {
+            let l_ents: u64 = l_sz.to_u64()
+            let r_ents: u64 = r_sz.to_u64()
+            let ents: u64 = l_ents + r_ents
+            if ents <= LEAF_SIZE {
+                for i in 0u64..r_ents {
+                    lk[l_ents + i] = rk[i].clone()
+                    lv[l_ents + i] = rv[i].clone()
+                }
+                for i in 0u64..ents {
+                    rk[i] = lk[i].clone()
+                    rv[i] = lv[i].clone()
+                }
+                let new_lhs: NodeData<K, V> = NodeData.Leaf { size: 0u8, prev: l_prev, next: l_next, keys: lk, vals: lv }
+                let new_rhs: NodeData<K, V> = NodeData.Leaf { size: ents.to_u8(), prev: r_prev, next: r_next, keys: rk, vals: rv }
+                (new_lhs, new_rhs, .None)
+            } else {
+                let r_goal: u64 = ents >> 1u64
+                let l_goal: u64 = ents - r_goal
+                let move_cnt: u64 = r_ents - r_goal
+                for i in 0u64..move_cnt {
+                    lk[l_ents + i] = rk[i].clone()
+                    lv[l_ents + i] = rv[i].clone()
+                }
+                for i in 0u64..r_goal {
+                    rk[i] = rk[i + move_cnt].clone()
+                    rv[i] = rv[i + move_cnt].clone()
+                }
+                let new_crit: K = rk[0].clone()
+                let new_lhs: NodeData<K, V> = NodeData.Leaf { size: l_goal.to_u8(), prev: l_prev, next: l_next, keys: lk, vals: lv }
+                let new_rhs: NodeData<K, V> = NodeData.Leaf { size: r_goal.to_u8(), prev: r_prev, next: r_next, keys: rk, vals: rv }
+                (new_lhs, new_rhs, .Some(new_crit))
+            }
+        },
+        (a, b) => {
+            assert false
+            (move a, move b, .None)
+        },
+    }
+}

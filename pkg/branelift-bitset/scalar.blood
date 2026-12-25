@@ -1,0 +1,572 @@
+/// Scalar bitsets built on fixed-width unsigned integers (`ScalarBitSet8` through `ScalarBitSet128`).
+///
+/// Mirrors `cranelift-bitset`'s `ScalarBitSet` API with explicit shift-width guards so out-of-range
+/// bit indices never trigger shift-out-of-bounds runtime traps.
+namespace branelift_bitset
+
+// ---------------------------------------------------------------------------
+// ScalarBitSet8
+// ---------------------------------------------------------------------------
+
+/// An 8-bit scalar bitset holding bit indices `0..8`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ScalarBitSet8 {
+    priv bits: u8,
+}
+
+/// Creates a new empty `ScalarBitSet8`.
+@inline pub fn ScalarBitSet8.new() -> ScalarBitSet8 { ScalarBitSet8 { bits: 0u8 } }
+/// Wraps a raw `u8` bitmask as a `ScalarBitSet8`.
+@inline pub fn ScalarBitSet8.from_raw(bits: u8) -> ScalarBitSet8 { ScalarBitSet8 { bits } }
+/// Extracts the underlying `u8` bitmask.
+@inline pub fn ScalarBitSet8.into_raw(s: ScalarBitSet8) -> u8 { s.bits }
+/// Returns the maximum number of bits storable (`8`).
+@inline pub fn ScalarBitSet8.capacity() -> u8 { 8u8 }
+/// Constructs a `ScalarBitSet8` containing the half-open range `[lo, hi)`.
+@inline
+pub fn ScalarBitSet8.from_range(lo: u8, hi: u8) -> ScalarBitSet8 {
+    let clamped_hi: u8 = if hi > 8u8 { 8u8 } else { hi }
+    if lo >= clamped_hi { return ScalarBitSet8.new() }
+    let mask: u64 = std.u64.mask_below(clamped_hi.to_u64()) & ~std.u64.mask_below(lo.to_u64())
+    ScalarBitSet8 { bits: mask.to_u8() }
+}
+/// Removes all bits from `s`.
+@inline pub fn ScalarBitSet8.clear(mut s: ScalarBitSet8) { s.bits = 0u8 }
+/// Returns `true` if `s` has no bits set.
+@inline pub fn ScalarBitSet8.is_empty(s: ScalarBitSet8) -> bool { s.bits == 0u8 }
+/// Returns the number of set bits in `s`.
+@inline pub fn ScalarBitSet8.len(s: ScalarBitSet8) -> u8 { s.bits.popcount() }
+/// Returns `true` if `bit` is in `0..8` and is set in `s`.
+@inline
+pub fn ScalarBitSet8.contains(s: ScalarBitSet8, bit: u8) -> bool {
+    if bit >= 8u8 { return false }
+    (s.bits & (1u8 << bit)) != 0u8
+}
+/// Inserts `bit` into `s`, returning `true` if it was not previously set.
+@inline
+pub fn ScalarBitSet8.insert(mut s: ScalarBitSet8, bit: u8) -> bool {
+    if bit >= 8u8 { return false }
+    let mask: u8 = 1u8 << bit
+    let is_new: bool = (s.bits & mask) == 0u8
+    s.bits = s.bits | mask
+    is_new
+}
+/// Removes `bit` from `s`, returning `true` if it was previously set.
+@inline
+pub fn ScalarBitSet8.remove(mut s: ScalarBitSet8, bit: u8) -> bool {
+    if bit >= 8u8 { return false }
+    let mask: u8 = 1u8 << bit
+    let was_present: bool = (s.bits & mask) != 0u8
+    s.bits = s.bits & ~mask
+    was_present
+}
+/// Returns the smallest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet8.min(s: ScalarBitSet8) -> Option<u8> {
+    if s.bits == 0u8 { .None } else { .Some(s.bits.trailing_zeros()) }
+}
+/// Returns the largest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet8.max(s: ScalarBitSet8) -> Option<u8> {
+    if s.bits == 0u8 { .None } else { .Some(7u8 - s.bits.leading_zeros()) }
+}
+/// Removes and returns the smallest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet8.pop_min(mut s: ScalarBitSet8) -> Option<u8> {
+    if s.bits == 0u8 { return .None }
+    let bit: u8 = s.bits.trailing_zeros()
+    s.bits = s.bits & s.bits.wrapping_sub(1u8)
+    .Some(bit)
+}
+/// Removes and returns the largest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet8.pop_max(mut s: ScalarBitSet8) -> Option<u8> {
+    if s.bits == 0u8 { return .None }
+    let bit: u8 = 7u8 - s.bits.leading_zeros()
+    s.bits = s.bits & ~(1u8 << bit)
+    .Some(bit)
+}
+/// Returns the bitwise union `a | b`.
+@inline pub fn ScalarBitSet8.union(a: ScalarBitSet8, b: ScalarBitSet8) -> ScalarBitSet8 { ScalarBitSet8 { bits: a.bits | b.bits } }
+/// Returns the bitwise intersection `a & b`.
+@inline pub fn ScalarBitSet8.intersection(a: ScalarBitSet8, b: ScalarBitSet8) -> ScalarBitSet8 { ScalarBitSet8 { bits: a.bits & b.bits } }
+/// Returns the bitwise set difference `a & ~b`.
+@inline pub fn ScalarBitSet8.difference(a: ScalarBitSet8, b: ScalarBitSet8) -> ScalarBitSet8 { ScalarBitSet8 { bits: a.bits & ~b.bits } }
+/// Returns `true` if every bit in `a` is also set in `b`.
+@inline pub fn ScalarBitSet8.is_subset(a: ScalarBitSet8, b: ScalarBitSet8) -> bool { (a.bits & ~b.bits) == 0u8 }
+/// Calls `f` for each set bit in `s` in ascending order.
+@inline
+pub fn ScalarBitSet8.for_each(s: ScalarBitSet8, f: u8 -> ()) {
+    let w: u8 = s.bits
+    while w != 0u8 {
+        f(w.trailing_zeros())
+        w = w & w.wrapping_sub(1u8)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ScalarBitSet16
+// ---------------------------------------------------------------------------
+
+/// A 16-bit scalar bitset holding bit indices `0..16`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ScalarBitSet16 {
+    priv bits: u16,
+}
+
+/// Creates a new empty `ScalarBitSet16`.
+@inline pub fn ScalarBitSet16.new() -> ScalarBitSet16 { ScalarBitSet16 { bits: 0u16 } }
+/// Wraps a raw `u16` bitmask as a `ScalarBitSet16`.
+@inline pub fn ScalarBitSet16.from_raw(bits: u16) -> ScalarBitSet16 { ScalarBitSet16 { bits } }
+/// Extracts the underlying `u16` bitmask.
+@inline pub fn ScalarBitSet16.into_raw(s: ScalarBitSet16) -> u16 { s.bits }
+/// Returns the maximum number of bits storable (`16`).
+@inline pub fn ScalarBitSet16.capacity() -> u8 { 16u8 }
+/// Constructs a `ScalarBitSet16` containing the half-open range `[lo, hi)`.
+@inline
+pub fn ScalarBitSet16.from_range(lo: u8, hi: u8) -> ScalarBitSet16 {
+    let clamped_hi: u8 = if hi > 16u8 { 16u8 } else { hi }
+    if lo >= clamped_hi { return ScalarBitSet16.new() }
+    let mask: u64 = std.u64.mask_below(clamped_hi.to_u64()) & ~std.u64.mask_below(lo.to_u64())
+    ScalarBitSet16 { bits: mask.to_u16() }
+}
+/// Removes all bits from `s`.
+@inline pub fn ScalarBitSet16.clear(mut s: ScalarBitSet16) { s.bits = 0u16 }
+/// Returns `true` if `s` has no bits set.
+@inline pub fn ScalarBitSet16.is_empty(s: ScalarBitSet16) -> bool { s.bits == 0u16 }
+/// Returns the number of set bits in `s`.
+@inline pub fn ScalarBitSet16.len(s: ScalarBitSet16) -> u8 { s.bits.popcount().to_u8() }
+/// Returns `true` if `bit` is in `0..16` and is set in `s`.
+@inline
+pub fn ScalarBitSet16.contains(s: ScalarBitSet16, bit: u8) -> bool {
+    if bit >= 16u8 { return false }
+    (s.bits & (1u16 << bit.to_u16())) != 0u16
+}
+/// Inserts `bit` into `s`, returning `true` if it was not previously set.
+@inline
+pub fn ScalarBitSet16.insert(mut s: ScalarBitSet16, bit: u8) -> bool {
+    if bit >= 16u8 { return false }
+    let mask: u16 = 1u16 << bit.to_u16()
+    let is_new: bool = (s.bits & mask) == 0u16
+    s.bits = s.bits | mask
+    is_new
+}
+/// Removes `bit` from `s`, returning `true` if it was previously set.
+@inline
+pub fn ScalarBitSet16.remove(mut s: ScalarBitSet16, bit: u8) -> bool {
+    if bit >= 16u8 { return false }
+    let mask: u16 = 1u16 << bit.to_u16()
+    let was_present: bool = (s.bits & mask) != 0u16
+    s.bits = s.bits & ~mask
+    was_present
+}
+/// Returns the smallest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet16.min(s: ScalarBitSet16) -> Option<u8> {
+    if s.bits == 0u16 { .None } else { .Some(s.bits.trailing_zeros().to_u8()) }
+}
+/// Returns the largest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet16.max(s: ScalarBitSet16) -> Option<u8> {
+    if s.bits == 0u16 { .None } else { .Some(15u8 - s.bits.leading_zeros().to_u8()) }
+}
+/// Removes and returns the smallest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet16.pop_min(mut s: ScalarBitSet16) -> Option<u8> {
+    if s.bits == 0u16 { return .None }
+    let bit: u8 = s.bits.trailing_zeros().to_u8()
+    s.bits = s.bits & s.bits.wrapping_sub(1u16)
+    .Some(bit)
+}
+/// Removes and returns the largest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet16.pop_max(mut s: ScalarBitSet16) -> Option<u8> {
+    if s.bits == 0u16 { return .None }
+    let bit: u8 = 15u8 - s.bits.leading_zeros().to_u8()
+    s.bits = s.bits & ~(1u16 << bit.to_u16())
+    .Some(bit)
+}
+/// Returns the bitwise union `a | b`.
+@inline pub fn ScalarBitSet16.union(a: ScalarBitSet16, b: ScalarBitSet16) -> ScalarBitSet16 { ScalarBitSet16 { bits: a.bits | b.bits } }
+/// Returns the bitwise intersection `a & b`.
+@inline pub fn ScalarBitSet16.intersection(a: ScalarBitSet16, b: ScalarBitSet16) -> ScalarBitSet16 { ScalarBitSet16 { bits: a.bits & b.bits } }
+/// Returns the bitwise set difference `a & ~b`.
+@inline pub fn ScalarBitSet16.difference(a: ScalarBitSet16, b: ScalarBitSet16) -> ScalarBitSet16 { ScalarBitSet16 { bits: a.bits & ~b.bits } }
+/// Returns `true` if every bit in `a` is also set in `b`.
+@inline pub fn ScalarBitSet16.is_subset(a: ScalarBitSet16, b: ScalarBitSet16) -> bool { (a.bits & ~b.bits) == 0u16 }
+/// Calls `f` for each set bit in `s` in ascending order.
+@inline
+pub fn ScalarBitSet16.for_each(s: ScalarBitSet16, f: u8 -> ()) {
+    let w: u16 = s.bits
+    while w != 0u16 {
+        f(w.trailing_zeros().to_u8())
+        w = w & w.wrapping_sub(1u16)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ScalarBitSet32
+// ---------------------------------------------------------------------------
+
+/// A 32-bit scalar bitset holding bit indices `0..32`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ScalarBitSet32 {
+    priv bits: u32,
+}
+
+/// Creates a new empty `ScalarBitSet32`.
+@inline pub fn ScalarBitSet32.new() -> ScalarBitSet32 { ScalarBitSet32 { bits: 0u32 } }
+/// Wraps a raw `u32` bitmask as a `ScalarBitSet32`.
+@inline pub fn ScalarBitSet32.from_raw(bits: u32) -> ScalarBitSet32 { ScalarBitSet32 { bits } }
+/// Extracts the underlying `u32` bitmask.
+@inline pub fn ScalarBitSet32.into_raw(s: ScalarBitSet32) -> u32 { s.bits }
+/// Returns the maximum number of bits storable (`32`).
+@inline pub fn ScalarBitSet32.capacity() -> u8 { 32u8 }
+/// Constructs a `ScalarBitSet32` containing the half-open range `[lo, hi)`.
+@inline
+pub fn ScalarBitSet32.from_range(lo: u8, hi: u8) -> ScalarBitSet32 {
+    let clamped_hi: u8 = if hi > 32u8 { 32u8 } else { hi }
+    if lo >= clamped_hi { return ScalarBitSet32.new() }
+    let mask: u64 = std.u64.mask_below(clamped_hi.to_u64()) & ~std.u64.mask_below(lo.to_u64())
+    ScalarBitSet32 { bits: mask.to_u32() }
+}
+/// Removes all bits from `s`.
+@inline pub fn ScalarBitSet32.clear(mut s: ScalarBitSet32) { s.bits = 0u32 }
+/// Returns `true` if `s` has no bits set.
+@inline pub fn ScalarBitSet32.is_empty(s: ScalarBitSet32) -> bool { s.bits == 0u32 }
+/// Returns the number of set bits in `s`.
+@inline pub fn ScalarBitSet32.len(s: ScalarBitSet32) -> u8 { s.bits.popcount().to_u8() }
+/// Returns `true` if `bit` is in `0..32` and is set in `s`.
+@inline
+pub fn ScalarBitSet32.contains(s: ScalarBitSet32, bit: u8) -> bool {
+    if bit >= 32u8 { return false }
+    (s.bits & (1u32 << bit.to_u32())) != 0u32
+}
+/// Inserts `bit` into `s`, returning `true` if it was not previously set.
+@inline
+pub fn ScalarBitSet32.insert(mut s: ScalarBitSet32, bit: u8) -> bool {
+    if bit >= 32u8 { return false }
+    let mask: u32 = 1u32 << bit.to_u32()
+    let is_new: bool = (s.bits & mask) == 0u32
+    s.bits = s.bits | mask
+    is_new
+}
+/// Removes `bit` from `s`, returning `true` if it was previously set.
+@inline
+pub fn ScalarBitSet32.remove(mut s: ScalarBitSet32, bit: u8) -> bool {
+    if bit >= 32u8 { return false }
+    let mask: u32 = 1u32 << bit.to_u32()
+    let was_present: bool = (s.bits & mask) != 0u32
+    s.bits = s.bits & ~mask
+    was_present
+}
+/// Returns the smallest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet32.min(s: ScalarBitSet32) -> Option<u8> {
+    if s.bits == 0u32 { .None } else { .Some(s.bits.trailing_zeros().to_u8()) }
+}
+/// Returns the largest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet32.max(s: ScalarBitSet32) -> Option<u8> {
+    if s.bits == 0u32 { .None } else { .Some(31u8 - s.bits.leading_zeros().to_u8()) }
+}
+/// Removes and returns the smallest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet32.pop_min(mut s: ScalarBitSet32) -> Option<u8> {
+    if s.bits == 0u32 { return .None }
+    let bit: u8 = s.bits.trailing_zeros().to_u8()
+    s.bits = s.bits & s.bits.wrapping_sub(1u32)
+    .Some(bit)
+}
+/// Removes and returns the largest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet32.pop_max(mut s: ScalarBitSet32) -> Option<u8> {
+    if s.bits == 0u32 { return .None }
+    let bit: u8 = 31u8 - s.bits.leading_zeros().to_u8()
+    s.bits = s.bits & ~(1u32 << bit.to_u32())
+    .Some(bit)
+}
+/// Returns the bitwise union `a | b`.
+@inline pub fn ScalarBitSet32.union(a: ScalarBitSet32, b: ScalarBitSet32) -> ScalarBitSet32 { ScalarBitSet32 { bits: a.bits | b.bits } }
+/// Returns the bitwise intersection `a & b`.
+@inline pub fn ScalarBitSet32.intersection(a: ScalarBitSet32, b: ScalarBitSet32) -> ScalarBitSet32 { ScalarBitSet32 { bits: a.bits & b.bits } }
+/// Returns the bitwise set difference `a & ~b`.
+@inline pub fn ScalarBitSet32.difference(a: ScalarBitSet32, b: ScalarBitSet32) -> ScalarBitSet32 { ScalarBitSet32 { bits: a.bits & ~b.bits } }
+/// Returns `true` if every bit in `a` is also set in `b`.
+@inline pub fn ScalarBitSet32.is_subset(a: ScalarBitSet32, b: ScalarBitSet32) -> bool { (a.bits & ~b.bits) == 0u32 }
+/// Calls `f` for each set bit in `s` in ascending order.
+@inline
+pub fn ScalarBitSet32.for_each(s: ScalarBitSet32, f: u8 -> ()) {
+    let w: u32 = s.bits
+    while w != 0u32 {
+        f(w.trailing_zeros().to_u8())
+        w = w & w.wrapping_sub(1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ScalarBitSet64
+// ---------------------------------------------------------------------------
+
+/// A 64-bit scalar bitset holding bit indices `0..64`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ScalarBitSet64 {
+    priv bits: u64,
+}
+
+/// Creates a new empty `ScalarBitSet64`.
+@inline pub fn ScalarBitSet64.new() -> ScalarBitSet64 { ScalarBitSet64 { bits: 0u64 } }
+/// Wraps a raw `u64` bitmask as a `ScalarBitSet64`.
+@inline pub fn ScalarBitSet64.from_raw(bits: u64) -> ScalarBitSet64 { ScalarBitSet64 { bits } }
+/// Extracts the underlying `u64` bitmask.
+@inline pub fn ScalarBitSet64.into_raw(s: ScalarBitSet64) -> u64 { s.bits }
+/// Returns the maximum number of bits storable (`64`).
+@inline pub fn ScalarBitSet64.capacity() -> u8 { 64u8 }
+/// Constructs a `ScalarBitSet64` containing the half-open range `[lo, hi)`.
+@inline
+pub fn ScalarBitSet64.from_range(lo: u8, hi: u8) -> ScalarBitSet64 {
+    let clamped_hi: u8 = if hi > 64u8 { 64u8 } else { hi }
+    if lo >= clamped_hi { return ScalarBitSet64.new() }
+    let mask: u64 = std.u64.mask_below(clamped_hi.to_u64()) & ~std.u64.mask_below(lo.to_u64())
+    ScalarBitSet64 { bits: mask }
+}
+/// Removes all bits from `s`.
+@inline pub fn ScalarBitSet64.clear(mut s: ScalarBitSet64) { s.bits = 0u64 }
+/// Returns `true` if `s` has no bits set.
+@inline pub fn ScalarBitSet64.is_empty(s: ScalarBitSet64) -> bool { s.bits == 0u64 }
+/// Returns the number of set bits in `s`.
+@inline pub fn ScalarBitSet64.len(s: ScalarBitSet64) -> u8 { s.bits.popcount().to_u8() }
+/// Returns `true` if `bit` is in `0..64` and is set in `s`.
+@inline
+pub fn ScalarBitSet64.contains(s: ScalarBitSet64, bit: u8) -> bool {
+    if bit >= 64u8 { return false }
+    (s.bits & (1u64 << bit.to_u64())) != 0u64
+}
+/// Inserts `bit` into `s`, returning `true` if it was not previously set.
+@inline
+pub fn ScalarBitSet64.insert(mut s: ScalarBitSet64, bit: u8) -> bool {
+    if bit >= 64u8 { return false }
+    let mask: u64 = 1u64 << bit.to_u64()
+    let is_new: bool = (s.bits & mask) == 0u64
+    s.bits = s.bits | mask
+    is_new
+}
+/// Removes `bit` from `s`, returning `true` if it was previously set.
+@inline
+pub fn ScalarBitSet64.remove(mut s: ScalarBitSet64, bit: u8) -> bool {
+    if bit >= 64u8 { return false }
+    let mask: u64 = 1u64 << bit.to_u64()
+    let was_present: bool = (s.bits & mask) != 0u64
+    s.bits = s.bits & ~mask
+    was_present
+}
+/// Returns the smallest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet64.min(s: ScalarBitSet64) -> Option<u8> {
+    if s.bits == 0u64 { .None } else { .Some(s.bits.trailing_zeros().to_u8()) }
+}
+/// Returns the largest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet64.max(s: ScalarBitSet64) -> Option<u8> {
+    if s.bits == 0u64 { .None } else { .Some(63u8 - s.bits.leading_zeros().to_u8()) }
+}
+/// Removes and returns the smallest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet64.pop_min(mut s: ScalarBitSet64) -> Option<u8> {
+    if s.bits == 0u64 { return .None }
+    let bit: u8 = s.bits.trailing_zeros().to_u8()
+    s.bits = std.u64.clear_lowest(s.bits)
+    .Some(bit)
+}
+/// Removes and returns the largest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet64.pop_max(mut s: ScalarBitSet64) -> Option<u8> {
+    if s.bits == 0u64 { return .None }
+    let bit: u8 = 63u8 - s.bits.leading_zeros().to_u8()
+    s.bits = s.bits & ~(1u64 << bit.to_u64())
+    .Some(bit)
+}
+/// Returns the bitwise union `a | b`.
+@inline pub fn ScalarBitSet64.union(a: ScalarBitSet64, b: ScalarBitSet64) -> ScalarBitSet64 { ScalarBitSet64 { bits: a.bits | b.bits } }
+/// Returns the bitwise intersection `a & b`.
+@inline pub fn ScalarBitSet64.intersection(a: ScalarBitSet64, b: ScalarBitSet64) -> ScalarBitSet64 { ScalarBitSet64 { bits: a.bits & b.bits } }
+/// Returns the bitwise set difference `a & ~b`.
+@inline pub fn ScalarBitSet64.difference(a: ScalarBitSet64, b: ScalarBitSet64) -> ScalarBitSet64 { ScalarBitSet64 { bits: a.bits & ~b.bits } }
+/// Returns `true` if every bit in `a` is also set in `b`.
+@inline pub fn ScalarBitSet64.is_subset(a: ScalarBitSet64, b: ScalarBitSet64) -> bool { (a.bits & ~b.bits) == 0u64 }
+/// Calls `f` for each set bit in `s` in ascending order.
+@inline
+pub fn ScalarBitSet64.for_each(s: ScalarBitSet64, f: u8 -> ()) {
+    let w: u64 = s.bits
+    while w != 0u64 {
+        f(w.trailing_zeros().to_u8())
+        w = std.u64.clear_lowest(w)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ScalarBitSet128
+// ---------------------------------------------------------------------------
+
+/// A 128-bit scalar bitset backed by two `u64` words (`lo` for `0..64`, `hi` for `64..128`).
+@derive(Copy, Eq, Hash, Show)
+pub struct ScalarBitSet128 {
+    priv lo: u64,
+    priv hi: u64,
+}
+
+/// Creates a new empty `ScalarBitSet128`.
+@inline pub fn ScalarBitSet128.new() -> ScalarBitSet128 { ScalarBitSet128 { lo: 0u64, hi: 0u64 } }
+/// Wraps raw `(lo, hi)` 64-bit words as a `ScalarBitSet128`.
+@inline pub fn ScalarBitSet128.from_raw(lo: u64, hi: u64) -> ScalarBitSet128 { ScalarBitSet128 { lo, hi } }
+/// Extracts the underlying `(lo, hi)` 64-bit words.
+@inline pub fn ScalarBitSet128.into_raw(s: ScalarBitSet128) -> (u64, u64) { (s.lo, s.hi) }
+/// Returns the maximum number of bits storable (`128`).
+@inline pub fn ScalarBitSet128.capacity() -> u8 { 128u8 }
+/// Constructs a `ScalarBitSet128` containing the half-open range `[lo, hi)`.
+@inline
+pub fn ScalarBitSet128.from_range(lo: u8, hi: u8) -> ScalarBitSet128 {
+    let clamped_hi: u8 = if hi > 128u8 { 128u8 } else { hi }
+    if lo >= clamped_hi { return ScalarBitSet128.new() }
+    let lo_word: u64 = if lo >= 64u8 {
+        0u64
+    } else {
+        let end_lo: u64 = if clamped_hi > 64u8 { 64u64 } else { clamped_hi.to_u64() }
+        std.u64.mask_below(end_lo) & ~std.u64.mask_below(lo.to_u64())
+    }
+    let hi_word: u64 = if clamped_hi <= 64u8 {
+        0u64
+    } else {
+        let start_hi: u64 = if lo > 64u8 { (lo - 64u8).to_u64() } else { 0u64 }
+        std.u64.mask_below((clamped_hi - 64u8).to_u64()) & ~std.u64.mask_below(start_hi)
+    }
+    ScalarBitSet128 { lo: lo_word, hi: hi_word }
+}
+/// Removes all bits from `s`.
+@inline
+pub fn ScalarBitSet128.clear(mut s: ScalarBitSet128) {
+    s.lo = 0u64
+    s.hi = 0u64
+}
+/// Returns `true` if `s` has no bits set.
+@inline pub fn ScalarBitSet128.is_empty(s: ScalarBitSet128) -> bool { (s.lo | s.hi) == 0u64 }
+/// Returns the number of set bits in `s`.
+@inline pub fn ScalarBitSet128.len(s: ScalarBitSet128) -> u8 { (s.lo.popcount() + s.hi.popcount()).to_u8() }
+/// Returns `true` if `bit` is in `0..128` and is set in `s`.
+@inline
+pub fn ScalarBitSet128.contains(s: ScalarBitSet128, bit: u8) -> bool {
+    if bit < 64u8 {
+        (s.lo & (1u64 << bit.to_u64())) != 0u64
+    } else if bit < 128u8 {
+        (s.hi & (1u64 << (bit - 64u8).to_u64())) != 0u64
+    } else {
+        false
+    }
+}
+/// Inserts `bit` into `s`, returning `true` if it was not previously set.
+@inline
+pub fn ScalarBitSet128.insert(mut s: ScalarBitSet128, bit: u8) -> bool {
+    if bit < 64u8 {
+        let mask: u64 = 1u64 << bit.to_u64()
+        let is_new: bool = (s.lo & mask) == 0u64
+        s.lo = s.lo | mask
+        is_new
+    } else if bit < 128u8 {
+        let mask: u64 = 1u64 << (bit - 64u8).to_u64()
+        let is_new: bool = (s.hi & mask) == 0u64
+        s.hi = s.hi | mask
+        is_new
+    } else {
+        false
+    }
+}
+/// Removes `bit` from `s`, returning `true` if it was previously set.
+@inline
+pub fn ScalarBitSet128.remove(mut s: ScalarBitSet128, bit: u8) -> bool {
+    if bit < 64u8 {
+        let mask: u64 = 1u64 << bit.to_u64()
+        let was_present: bool = (s.lo & mask) != 0u64
+        s.lo = s.lo & ~mask
+        was_present
+    } else if bit < 128u8 {
+        let mask: u64 = 1u64 << (bit - 64u8).to_u64()
+        let was_present: bool = (s.hi & mask) != 0u64
+        s.hi = s.hi & ~mask
+        was_present
+    } else {
+        false
+    }
+}
+/// Returns the smallest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet128.min(s: ScalarBitSet128) -> Option<u8> {
+    if s.lo != 0u64 {
+        .Some(s.lo.trailing_zeros().to_u8())
+    } else if s.hi != 0u64 {
+        .Some(64u8 + s.hi.trailing_zeros().to_u8())
+    } else {
+        .None
+    }
+}
+/// Returns the largest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet128.max(s: ScalarBitSet128) -> Option<u8> {
+    if s.hi != 0u64 {
+        .Some(127u8 - s.hi.leading_zeros().to_u8())
+    } else if s.lo != 0u64 {
+        .Some(63u8 - s.lo.leading_zeros().to_u8())
+    } else {
+        .None
+    }
+}
+/// Removes and returns the smallest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet128.pop_min(mut s: ScalarBitSet128) -> Option<u8> {
+    if s.lo != 0u64 {
+        let bit: u8 = s.lo.trailing_zeros().to_u8()
+        s.lo = std.u64.clear_lowest(s.lo)
+        .Some(bit)
+    } else if s.hi != 0u64 {
+        let bit: u8 = 64u8 + s.hi.trailing_zeros().to_u8()
+        s.hi = std.u64.clear_lowest(s.hi)
+        .Some(bit)
+    } else {
+        .None
+    }
+}
+/// Removes and returns the largest set bit in `s`, or `.None` if empty.
+@inline
+pub fn ScalarBitSet128.pop_max(mut s: ScalarBitSet128) -> Option<u8> {
+    if s.hi != 0u64 {
+        let local: u8 = 63u8 - s.hi.leading_zeros().to_u8()
+        s.hi = s.hi & ~(1u64 << local.to_u64())
+        .Some(64u8 + local)
+    } else if s.lo != 0u64 {
+        let bit: u8 = 63u8 - s.lo.leading_zeros().to_u8()
+        s.lo = s.lo & ~(1u64 << bit.to_u64())
+        .Some(bit)
+    } else {
+        .None
+    }
+}
+/// Returns the bitwise union `a | b`.
+@inline pub fn ScalarBitSet128.union(a: ScalarBitSet128, b: ScalarBitSet128) -> ScalarBitSet128 { ScalarBitSet128 { lo: a.lo | b.lo, hi: a.hi | b.hi } }
+/// Returns the bitwise intersection `a & b`.
+@inline pub fn ScalarBitSet128.intersection(a: ScalarBitSet128, b: ScalarBitSet128) -> ScalarBitSet128 { ScalarBitSet128 { lo: a.lo & b.lo, hi: a.hi & b.hi } }
+/// Returns the bitwise set difference `a & ~b`.
+@inline pub fn ScalarBitSet128.difference(a: ScalarBitSet128, b: ScalarBitSet128) -> ScalarBitSet128 { ScalarBitSet128 { lo: a.lo & ~b.lo, hi: a.hi & ~b.hi } }
+/// Returns `true` if every bit in `a` is also set in `b`.
+@inline pub fn ScalarBitSet128.is_subset(a: ScalarBitSet128, b: ScalarBitSet128) -> bool { ((a.lo & ~b.lo) | (a.hi & ~b.hi)) == 0u64 }
+/// Calls `f` for each set bit in `s` in ascending order.
+@inline
+pub fn ScalarBitSet128.for_each(s: ScalarBitSet128, f: u8 -> ()) {
+    let words: [u64; 2] = [s.lo, s.hi]
+    for i in 0u64..2u64 {
+        let w: u64 = words[i]
+        let base: u8 = (i << 6u64).to_u8()
+        while w != 0u64 {
+            f(base + w.trailing_zeros().to_u8())
+            w = std.u64.clear_lowest(w)
+        }
+    }
+}

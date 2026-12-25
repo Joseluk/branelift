@@ -1,0 +1,363 @@
+/// Dynamically-sized bitset backed by `Vec<u64>` with cached `max_bit` tracking.
+///
+/// Mirrors `cranelift-bitset`'s `CompoundBitSet` with O(1) `is_empty`/`max`, O(active words)
+/// `clear`, and canonical equality independent of trailing zero words.
+namespace branelift_bitset
+
+/// A large bitset storing arbitrary `u32` bit indices in 64-bit words.
+pub struct CompoundBitSet {
+    priv words: Vec<u64>,
+    priv max_bit: Option<u32>,
+}
+
+/// Number of words covering all currently set bits (`0` when empty).
+@inline
+priv fn compound_active_words(s: CompoundBitSet) -> u64 {
+    match s.max_bit {
+        .None => 0u64,
+        .Some(m) => (m.to_u64() >> 6u64) + 1u64,
+    }
+}
+
+/// Computes the number of 64-bit words needed to store `bits` bits (`0..bits`).
+@inline
+priv fn compound_words_for_bits(bits: u64) -> u64 {
+    if bits == 0u64 {
+        0u64
+    } else {
+        ((bits - 1u64) >> 6u64) + 1u64
+    }
+}
+
+/// Recomputes `s.max_bit` scanning downward from `from_word` (inclusive).
+priv fn compound_recompute_max(mut s: CompoundBitSet, from_word: u64) {
+    let n: u64 = s.words.len()
+    if n == 0u64 {
+        s.max_bit = .None
+        return
+    }
+    let idx: u64 = if from_word >= n { n - 1u64 } else { from_word }
+    loop (i: u64 = idx) {
+        let w: u64 = s.words[i]
+        if w != 0u64 {
+            let bit_in_word: u64 = 63u64 - w.leading_zeros()
+            s.max_bit = .Some(((i << 6u64) + bit_in_word).to_u32())
+            break
+        }
+        if i == 0u64 {
+            s.max_bit = .None
+            break
+        }
+        continue(i - 1u64)
+    }
+}
+
+/// Ensures `s.words` contains at least `need_words` zero-initialized words.
+priv fn compound_grow_words(mut s: CompoundBitSet, need_words: u64) {
+    let cur: u64 = s.words.len()
+    if need_words <= cur {
+        return
+    }
+    let delta: u64 = need_words - cur
+    let grow: u64 = std.num.max(delta, cur)
+    let grow_min: u64 = std.num.max(grow, 4u64)
+    let target: u64 = cur + grow_min
+    s.words.reserve(target - cur)
+    for _ in cur..target {
+        s.words.push(0u64)
+    }
+}
+
+/// Package-private helper to construct a `CompoundBitSet` from an inline `ScalarBitSet128`
+/// while ensuring space for at least `min_bits` bits.
+priv fn compound_from_scalar128(lo: u64, hi: u64, min_bits: u64) -> CompoundBitSet {
+    let want_bits: u64 = if min_bits < 128u64 { 128u64 } else { min_bits }
+    let need_words: u64 = compound_words_for_bits(want_bits)
+    let words: Vec<u64> = Vec.with_capacity(need_words)
+    words.push(lo)
+    words.push(hi)
+    for _ in 2u64..need_words {
+        words.push(0u64)
+    }
+    let max_bit: Option<u32> = if hi != 0u64 {
+        .Some((127u64 - hi.leading_zeros()).to_u32())
+    } else if lo != 0u64 {
+        .Some((63u64 - lo.leading_zeros()).to_u32())
+    } else {
+        .None
+    }
+    CompoundBitSet { words, max_bit }
+}
+
+/// Package-private helper exposing the word at `idx` (`0` if out of bounds).
+@inline
+priv fn compound_word_at(s: CompoundBitSet, idx: u64) -> u64 {
+    if idx < s.words.len() { s.words[idx] } else { 0u64 }
+}
+
+/// Creates a new empty `CompoundBitSet` with zero backing allocation.
+@inline
+pub fn CompoundBitSet.new() -> CompoundBitSet {
+    CompoundBitSet { words: Vec.new(), max_bit: .None }
+}
+
+/// Creates a new empty `CompoundBitSet` with backing space for `0..bits`.
+pub fn CompoundBitSet.with_capacity(bits: u64) -> CompoundBitSet {
+    let need: u64 = compound_words_for_bits(bits)
+    if need == 0u64 {
+        return CompoundBitSet.new()
+    }
+    let words: Vec<u64> = Vec.with_capacity(need)
+    for _ in 0u64..need {
+        words.push(0u64)
+    }
+    CompoundBitSet { words, max_bit: .None }
+}
+
+/// Returns the number of bits currently addressable without growing backing storage.
+@inline
+pub fn CompoundBitSet.capacity(s: CompoundBitSet) -> u64 {
+    s.words.len() << 6u64
+}
+
+/// Ensures backing storage has room for `bit` without setting it.
+@inline
+pub fn CompoundBitSet.ensure(mut s: CompoundBitSet, bit: u32) {
+    let need_words: u64 = (bit.to_u64() >> 6u64) + 1u64
+    if need_words > s.words.len() {
+        compound_grow_words(mut s, need_words)
+    }
+}
+
+/// Removes all bits from `s` while retaining allocated capacity.
+@inline
+pub fn CompoundBitSet.clear(mut s: CompoundBitSet) {
+    let active: u64 = compound_active_words(s)
+    for i in 0u64..active {
+        s.words[i] = 0u64
+    }
+    s.max_bit = .None
+}
+
+/// Returns `true` if `s` contains no set bits.
+@inline
+pub fn CompoundBitSet.is_empty(s: CompoundBitSet) -> bool {
+    s.max_bit is .None
+}
+
+/// Returns the number of set bits in `s`.
+pub fn CompoundBitSet.len(s: CompoundBitSet) -> u64 {
+    let active: u64 = compound_active_words(s)
+    let total: u64 = 0u64
+    for i in 0u64..active {
+        total += s.words[i].popcount()
+    }
+    total
+}
+
+/// Returns the largest set bit in `s`, or `.None` if empty.
+@inline
+pub fn CompoundBitSet.max(s: CompoundBitSet) -> Option<u32> {
+    s.max_bit
+}
+
+/// Returns the smallest set bit in `s`, or `.None` if empty.
+pub fn CompoundBitSet.min(s: CompoundBitSet) -> Option<u32> {
+    let active: u64 = compound_active_words(s)
+    for i in 0u64..active {
+        let w: u64 = s.words[i]
+        if w != 0u64 {
+            return .Some(((i << 6u64) + w.trailing_zeros()).to_u32())
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `bit` is set in `s`.
+@inline
+pub fn CompoundBitSet.contains(s: CompoundBitSet, bit: u32) -> bool {
+    let idx: u64 = bit.to_u64() >> 6u64
+    if idx >= s.words.len() {
+        return false
+    }
+    let mask: u64 = 1u64 << (bit.to_u64() & 63u64)
+    (s.words[idx] & mask) != 0u64
+}
+
+/// Inserts `bit` into `s`, returning `true` if it was not previously present.
+@inline
+pub fn CompoundBitSet.insert(mut s: CompoundBitSet, bit: u32) -> bool {
+    let b64: u64 = bit.to_u64()
+    let idx: u64 = b64 >> 6u64
+    if idx >= s.words.len() {
+        compound_grow_words(mut s, idx + 1u64)
+    }
+    let mask: u64 = 1u64 << (b64 & 63u64)
+    let old: u64 = s.words[idx]
+    let is_new: bool = (old & mask) == 0u64
+    s.words[idx] = old | mask
+    s.max_bit = match s.max_bit {
+        .None => .Some(bit),
+        .Some(cur) => if bit > cur { .Some(bit) } else { .Some(cur) },
+    }
+    is_new
+}
+
+/// Removes `bit` from `s`, returning `true` if it was previously present.
+@inline
+pub fn CompoundBitSet.remove(mut s: CompoundBitSet, bit: u32) -> bool {
+    let b64: u64 = bit.to_u64()
+    let idx: u64 = b64 >> 6u64
+    if idx >= s.words.len() {
+        return false
+    }
+    let mask: u64 = 1u64 << (b64 & 63u64)
+    let old: u64 = s.words[idx]
+    let was_present: bool = (old & mask) != 0u64
+    if !was_present {
+        return false
+    }
+    s.words[idx] = old & ~mask
+    if s.max_bit is .Some(m) && m == bit {
+        compound_recompute_max(mut s, idx)
+    }
+    true
+}
+
+/// Removes and returns the smallest set bit in `s`, or `.None` if empty.
+pub fn CompoundBitSet.pop_min(mut s: CompoundBitSet) -> Option<u32> {
+    let active: u64 = compound_active_words(s)
+    for i in 0u64..active {
+        let w: u64 = s.words[i]
+        if w != 0u64 {
+            let bit: u32 = ((i << 6u64) + w.trailing_zeros()).to_u32()
+            s.words[i] = std.u64.clear_lowest(w)
+            if s.max_bit is .Some(m) && m == bit {
+                s.max_bit = .None
+            }
+            return .Some(bit)
+        }
+    }
+    .None
+}
+
+/// Removes and returns the largest set bit in `s`, or `.None` if empty.
+pub fn CompoundBitSet.pop_max(mut s: CompoundBitSet) -> Option<u32> {
+    let .Some(m) = s.max_bit else { return .None }
+    let _ = s.remove(m)
+    .Some(m)
+}
+
+/// Inserts all bits from `other` into `s` (`s |= other`).
+pub fn CompoundBitSet.union_with(mut s: CompoundBitSet, other: CompoundBitSet) {
+    let other_active: u64 = compound_active_words(other)
+    if other_active == 0u64 {
+        return
+    }
+    if other_active > s.words.len() {
+        compound_grow_words(mut s, other_active)
+    }
+    for i in 0u64..other_active {
+        s.words[i] = s.words[i] | other.words[i]
+    }
+    if other.max_bit is .Some(om) {
+        s.max_bit = match s.max_bit {
+            .None => .Some(om),
+            .Some(sm) => if om > sm { .Some(om) } else { .Some(sm) },
+        }
+    }
+}
+
+/// Retains only bits set in both `s` and `other` (`s &= other`).
+pub fn CompoundBitSet.intersect_with(mut s: CompoundBitSet, other: CompoundBitSet) {
+    let s_active: u64 = compound_active_words(s)
+    if s_active == 0u64 {
+        return
+    }
+    let o_active: u64 = compound_active_words(other)
+    let common: u64 = std.num.min(s_active, o_active)
+    for i in 0u64..common {
+        s.words[i] = s.words[i] & other.words[i]
+    }
+    for i in common..s_active {
+        s.words[i] = 0u64
+    }
+    if common == 0u64 {
+        s.max_bit = .None
+    } else {
+        compound_recompute_max(mut s, common - 1u64)
+    }
+}
+
+/// Removes all bits present in `other` from `s` (`s &= ~other`).
+pub fn CompoundBitSet.difference_with(mut s: CompoundBitSet, other: CompoundBitSet) {
+    let s_active: u64 = compound_active_words(s)
+    let o_active: u64 = compound_active_words(other)
+    if s_active == 0u64 || o_active == 0u64 {
+        return
+    }
+    let common: u64 = std.num.min(s_active, o_active)
+    for i in 0u64..common {
+        s.words[i] = s.words[i] & ~other.words[i]
+    }
+    compound_recompute_max(mut s, s_active - 1u64)
+}
+
+/// Returns `true` if every bit set in `s` is also set in `other`.
+pub fn CompoundBitSet.is_subset(s: CompoundBitSet, other: CompoundBitSet) -> bool {
+    let s_active: u64 = compound_active_words(s)
+    let o_active: u64 = compound_active_words(other)
+    if s_active > o_active {
+        return false
+    }
+    for i in 0u64..s_active {
+        if (s.words[i] & ~other.words[i]) != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Calls `f` for each set bit in `s` in ascending order.
+pub fn CompoundBitSet.for_each(s: CompoundBitSet, f: u32 -> ()) {
+    let active: u64 = compound_active_words(s)
+    for i in 0u64..active {
+        let w: u64 = s.words[i]
+        let base: u64 = i << 6u64
+        while w != 0u64 {
+            f((base + w.trailing_zeros()).to_u32())
+            w = std.u64.clear_lowest(w)
+        }
+    }
+}
+
+/// Collects all set bits in `s` into a sorted `Vec<u32>`.
+pub fn CompoundBitSet.to_vec(s: CompoundBitSet) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let active: u64 = compound_active_words(s)
+    for i in 0u64..active {
+        let w: u64 = s.words[i]
+        let base: u64 = i << 6u64
+        while w != 0u64 {
+            out.push((base + w.trailing_zeros()).to_u32())
+            w = std.u64.clear_lowest(w)
+        }
+    }
+    out
+}
+
+/// Canonical equality comparing set membership regardless of trailing zero capacity.
+impl std.Eq for CompoundBitSet {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.max_bit != b.max_bit {
+            return false
+        }
+        let active: u64 = compound_active_words(a)
+        for i in 0u64..active {
+            if a.words[i] != b.words[i] {
+                return false
+            }
+        }
+        true
+    }
+}

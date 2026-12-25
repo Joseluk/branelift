@@ -1,0 +1,387 @@
+/// Hybrid bitset combining a zero-allocation 128-bit inline fast path with automatic heap spill.
+///
+/// While all inserted bits remain in `0..128`, `HybridBitSet` stores them inline in a
+/// `ScalarBitSet128` without touching the heap. Inserting or ensuring any bit `>= 128`
+/// transparently spills all existing bits into a `CompoundBitSet`.
+namespace branelift_bitset
+
+/// Internal storage representation of a `HybridBitSet`.
+priv enum HybridRepr {
+    Inline { bits: ScalarBitSet128 },
+    Heap { bits: CompoundBitSet },
+}
+
+/// A bitset with an inline 128-bit fast path that spills to `CompoundBitSet` when needed.
+pub struct HybridBitSet {
+    priv repr: HybridRepr,
+}
+
+/// Spills an inline `HybridBitSet` to a `CompoundBitSet` with space for at least `min_bits` bits.
+priv fn hybrid_spill(mut s: HybridBitSet, min_bits: u64) {
+    match move s.repr {
+        .Inline { bits } => {
+            let (lo, hi): (u64, u64) = bits.into_raw()
+            let heap: CompoundBitSet = compound_from_scalar128(lo, hi, min_bits)
+            s.repr = HybridRepr.Heap { bits: move heap }
+        },
+        .Heap { bits } => {
+            s.repr = HybridRepr.Heap { bits: move bits }
+        },
+    }
+}
+
+/// Creates a new empty `HybridBitSet` in inline mode (zero heap allocation).
+@inline
+pub fn HybridBitSet.new() -> HybridBitSet {
+    HybridBitSet { repr: HybridRepr.Inline { bits: ScalarBitSet128.new() } }
+}
+
+/// Creates a new empty `HybridBitSet` with capacity for `0..bits` (stays inline if `bits <= 128`).
+pub fn HybridBitSet.with_capacity(bits: u64) -> HybridBitSet {
+    if bits <= 128u64 {
+        HybridBitSet.new()
+    } else {
+        HybridBitSet { repr: HybridRepr.Heap { bits: CompoundBitSet.with_capacity(bits) } }
+    }
+}
+
+/// Returns `true` if `s` is currently stored inline without heap allocation.
+@inline
+pub fn HybridBitSet.is_inline(s: HybridBitSet) -> bool {
+    s.repr is .Inline { .. }
+}
+
+/// Ensures backing storage has room for `bit`, spilling to heap if `bit >= 128`.
+pub fn HybridBitSet.ensure(mut s: HybridBitSet, bit: u32) {
+    if bit >= 128u32 {
+        hybrid_spill(mut s, bit.to_u64() + 1u64)
+    }
+    match move s.repr {
+        .Inline { bits } => {
+            s.repr = HybridRepr.Inline { bits }
+        },
+        .Heap { bits } => {
+            bits.ensure(bit)
+            s.repr = HybridRepr.Heap { bits: move bits }
+        },
+    }
+}
+
+/// Removes all bits from `s`.
+pub fn HybridBitSet.clear(mut s: HybridBitSet) {
+    match move s.repr {
+        .Inline { .. } => {
+            s.repr = HybridRepr.Inline { bits: ScalarBitSet128.new() }
+        },
+        .Heap { bits } => {
+            bits.clear()
+            s.repr = HybridRepr.Heap { bits: move bits }
+        },
+    }
+}
+
+/// Returns `true` if `s` contains no set bits.
+@inline
+pub fn HybridBitSet.is_empty(s: HybridBitSet) -> bool {
+    match s.repr {
+        .Inline { bits } => bits.is_empty(),
+        .Heap { bits } => bits.is_empty(),
+    }
+}
+
+/// Returns the number of set bits in `s`.
+@inline
+pub fn HybridBitSet.len(s: HybridBitSet) -> u64 {
+    match s.repr {
+        .Inline { bits } => bits.len().to_u64(),
+        .Heap { bits } => bits.len(),
+    }
+}
+
+/// Returns the largest set bit in `s`, or `.None` if empty.
+@inline
+pub fn HybridBitSet.max(s: HybridBitSet) -> Option<u32> {
+    match s.repr {
+        .Inline { bits } => match bits.max() {
+            .None => .None,
+            .Some(b) => .Some(b.to_u32()),
+        },
+        .Heap { bits } => bits.max(),
+    }
+}
+
+/// Returns the smallest set bit in `s`, or `.None` if empty.
+@inline
+pub fn HybridBitSet.min(s: HybridBitSet) -> Option<u32> {
+    match s.repr {
+        .Inline { bits } => match bits.min() {
+            .None => .None,
+            .Some(b) => .Some(b.to_u32()),
+        },
+        .Heap { bits } => bits.min(),
+    }
+}
+
+/// Returns `true` if `bit` is set in `s`.
+@inline
+pub fn HybridBitSet.contains(s: HybridBitSet, bit: u32) -> bool {
+    match s.repr {
+        .Inline { bits } => if bit < 128u32 { bits.contains(bit.to_u8()) } else { false },
+        .Heap { bits } => bits.contains(bit),
+    }
+}
+
+/// Inserts `bit` into `s`, automatically spilling to heap if `bit >= 128`.
+/// Returns `true` if `bit` was not previously present.
+pub fn HybridBitSet.insert(mut s: HybridBitSet, bit: u32) -> bool {
+    if bit >= 128u32 {
+        hybrid_spill(mut s, bit.to_u64() + 1u64)
+    }
+    match move s.repr {
+        .Inline { bits } => {
+            let is_new: bool = bits.insert(bit.to_u8())
+            s.repr = HybridRepr.Inline { bits }
+            is_new
+        },
+        .Heap { bits } => {
+            let is_new: bool = bits.insert(bit)
+            s.repr = HybridRepr.Heap { bits: move bits }
+            is_new
+        },
+    }
+}
+
+/// Removes `bit` from `s`, returning `true` if it was previously present.
+pub fn HybridBitSet.remove(mut s: HybridBitSet, bit: u32) -> bool {
+    match move s.repr {
+        .Inline { bits } => {
+            let was_present: bool = if bit < 128u32 { bits.remove(bit.to_u8()) } else { false }
+            s.repr = HybridRepr.Inline { bits }
+            was_present
+        },
+        .Heap { bits } => {
+            let was_present: bool = bits.remove(bit)
+            s.repr = HybridRepr.Heap { bits: move bits }
+            was_present
+        },
+    }
+}
+
+/// Removes and returns the smallest set bit in `s`, or `.None` if empty.
+pub fn HybridBitSet.pop_min(mut s: HybridBitSet) -> Option<u32> {
+    match move s.repr {
+        .Inline { bits } => {
+            let res: Option<u8> = bits.pop_min()
+            s.repr = HybridRepr.Inline { bits }
+            match res {
+                .None => .None,
+                .Some(v) => .Some(v.to_u32()),
+            }
+        },
+        .Heap { bits } => {
+            let res: Option<u32> = bits.pop_min()
+            s.repr = HybridRepr.Heap { bits: move bits }
+            res
+        },
+    }
+}
+
+/// Removes and returns the largest set bit in `s`, or `.None` if empty.
+pub fn HybridBitSet.pop_max(mut s: HybridBitSet) -> Option<u32> {
+    match move s.repr {
+        .Inline { bits } => {
+            let res: Option<u8> = bits.pop_max()
+            s.repr = HybridRepr.Inline { bits }
+            match res {
+                .None => .None,
+                .Some(v) => .Some(v.to_u32()),
+            }
+        },
+        .Heap { bits } => {
+            let res: Option<u32> = bits.pop_max()
+            s.repr = HybridRepr.Heap { bits: move bits }
+            res
+        },
+    }
+}
+
+/// Inserts all bits from `other` into `s` (`s |= other`), spilling if `other` has bits `>= 128`.
+pub fn HybridBitSet.union_with(mut s: HybridBitSet, other: HybridBitSet) {
+    match other.repr {
+        .Inline { bits: ob } => {
+            if ob.is_empty() { return }
+            match move s.repr {
+                .Inline { bits: sb } => {
+                    s.repr = HybridRepr.Inline { bits: sb.union(ob) }
+                },
+                .Heap { bits: sh } => {
+                    let (lo, hi): (u64, u64) = ob.into_raw()
+                    let tmp: CompoundBitSet = compound_from_scalar128(lo, hi, 128u64)
+                    sh.union_with(tmp)
+                    s.repr = HybridRepr.Heap { bits: move sh }
+                },
+            }
+        },
+        .Heap { bits: oh } => {
+            let .Some(omax) = oh.max() else { return }
+            if omax >= 128u32 {
+                hybrid_spill(mut s, omax.to_u64() + 1u64)
+            }
+            match move s.repr {
+                .Inline { bits: sb } => {
+                    let ob: ScalarBitSet128 = ScalarBitSet128.from_raw(compound_word_at(oh, 0u64), compound_word_at(oh, 1u64))
+                    s.repr = HybridRepr.Inline { bits: sb.union(ob) }
+                },
+                .Heap { bits: sh } => {
+                    sh.union_with(oh)
+                    s.repr = HybridRepr.Heap { bits: move sh }
+                },
+            }
+        },
+    }
+}
+
+/// Retains only bits set in both `s` and `other` (`s &= other`).
+pub fn HybridBitSet.intersect_with(mut s: HybridBitSet, other: HybridBitSet) {
+    match other.repr {
+        .Inline { bits: ob } => {
+            match move s.repr {
+                .Inline { bits: sb } => {
+                    s.repr = HybridRepr.Inline { bits: sb.intersection(ob) }
+                },
+                .Heap { bits: sh } => {
+                    let (lo, hi): (u64, u64) = ob.into_raw()
+                    let tmp: CompoundBitSet = compound_from_scalar128(lo, hi, 128u64)
+                    sh.intersect_with(tmp)
+                    s.repr = HybridRepr.Heap { bits: move sh }
+                },
+            }
+        },
+        .Heap { bits: oh } => {
+            match move s.repr {
+                .Inline { bits: sb } => {
+                    let ob: ScalarBitSet128 = ScalarBitSet128.from_raw(compound_word_at(oh, 0u64), compound_word_at(oh, 1u64))
+                    s.repr = HybridRepr.Inline { bits: sb.intersection(ob) }
+                },
+                .Heap { bits: sh } => {
+                    sh.intersect_with(oh)
+                    s.repr = HybridRepr.Heap { bits: move sh }
+                },
+            }
+        },
+    }
+}
+
+/// Removes all bits present in `other` from `s` (`s &= ~other`).
+pub fn HybridBitSet.difference_with(mut s: HybridBitSet, other: HybridBitSet) {
+    match other.repr {
+        .Inline { bits: ob } => {
+            if ob.is_empty() { return }
+            match move s.repr {
+                .Inline { bits: sb } => {
+                    s.repr = HybridRepr.Inline { bits: sb.difference(ob) }
+                },
+                .Heap { bits: sh } => {
+                    let (lo, hi): (u64, u64) = ob.into_raw()
+                    let tmp: CompoundBitSet = compound_from_scalar128(lo, hi, 128u64)
+                    sh.difference_with(tmp)
+                    s.repr = HybridRepr.Heap { bits: move sh }
+                },
+            }
+        },
+        .Heap { bits: oh } => {
+            if oh.is_empty() { return }
+            match move s.repr {
+                .Inline { bits: sb } => {
+                    let ob: ScalarBitSet128 = ScalarBitSet128.from_raw(compound_word_at(oh, 0u64), compound_word_at(oh, 1u64))
+                    s.repr = HybridRepr.Inline { bits: sb.difference(ob) }
+                },
+                .Heap { bits: sh } => {
+                    sh.difference_with(oh)
+                    s.repr = HybridRepr.Heap { bits: move sh }
+                },
+            }
+        },
+    }
+}
+
+/// Returns `true` if every bit set in `s` is also set in `other`.
+pub fn HybridBitSet.is_subset(s: HybridBitSet, other: HybridBitSet) -> bool {
+    match (s.repr, other.repr) {
+        (.Inline { bits: a }, .Inline { bits: b }) => a.is_subset(b),
+        (.Inline { bits: a }, .Heap { bits: b }) => {
+            let b_low: ScalarBitSet128 = ScalarBitSet128.from_raw(compound_word_at(b, 0u64), compound_word_at(b, 1u64))
+            a.is_subset(b_low)
+        },
+        (.Heap { bits: a }, .Inline { bits: b }) => {
+            match a.max() {
+                .None => true,
+                .Some(m) => {
+                    if m >= 128u32 {
+                        false
+                    } else {
+                        let a_low: ScalarBitSet128 = ScalarBitSet128.from_raw(compound_word_at(a, 0u64), compound_word_at(a, 1u64))
+                        a_low.is_subset(b)
+                    }
+                },
+            }
+        },
+        (.Heap { bits: a }, .Heap { bits: b }) => a.is_subset(b),
+    }
+}
+
+/// Calls `f` for each set bit in `s` in ascending order.
+pub fn HybridBitSet.for_each(s: HybridBitSet, f: u32 -> ()) {
+    match s.repr {
+        .Inline { bits } => {
+            bits.for_each { b => f(b.to_u32()) }
+        },
+        .Heap { bits } => bits.for_each(f),
+    }
+}
+
+/// Collects all set bits in `s` into a sorted `Vec<u32>`.
+pub fn HybridBitSet.to_vec(s: HybridBitSet) -> Vec<u32> {
+    match s.repr {
+        .Inline { bits } => {
+            let out: Vec<u32> = Vec.with_capacity(bits.len().to_u64())
+            bits.for_each { b => out.push(b.to_u32()) }
+            out
+        },
+        .Heap { bits } => bits.to_vec(),
+    }
+}
+
+/// Representation-independent equality across inline and heap-backed `HybridBitSet` instances.
+impl std.Eq for HybridBitSet {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a.repr, b.repr) {
+            (.Inline { bits: x }, .Inline { bits: y }) => x == y,
+            (.Heap { bits: x }, .Heap { bits: y }) => x == y,
+            (.Inline { bits: x }, .Heap { bits: y }) => {
+                match y.max() {
+                    .None => x.is_empty(),
+                    .Some(m) => {
+                        if m >= 128u32 {
+                            false
+                        } else {
+                            x == ScalarBitSet128.from_raw(compound_word_at(y, 0u64), compound_word_at(y, 1u64))
+                        }
+                    },
+                }
+            },
+            (.Heap { bits: x }, .Inline { bits: y }) => {
+                match x.max() {
+                    .None => y.is_empty(),
+                    .Some(m) => {
+                        if m >= 128u32 {
+                            false
+                        } else {
+                            ScalarBitSet128.from_raw(compound_word_at(x, 0u64), compound_word_at(x, 1u64)) == y
+                        }
+                    },
+                }
+            },
+        }
+    }
+}

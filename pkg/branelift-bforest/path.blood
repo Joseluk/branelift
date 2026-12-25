@@ -1,0 +1,554 @@
+/// Root-to-leaf path traversal, splitting insertion, and underflow rebalancing for `NodePool`.
+///
+/// Mirrors `cranelift-bforest`'s `Path` algorithms while maintaining the doubly-linked leaf chain.
+namespace branelift_bforest
+
+/// Fixed-capacity root-to-leaf path (`size == 0` represents the off-the-end position).
+@derive(Eq)
+priv struct TreePath {
+    priv size: u8,
+    priv nodes: [NodeId; 16],
+    priv entries: [u8; 16],
+}
+
+/// Creates an empty (off-the-end) `TreePath`.
+@inline
+priv fn path_new() -> TreePath {
+    let n: NodeId = node_id_none()
+    TreePath {
+        size: 0u8,
+        nodes: [n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n],
+        entries: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    }
+}
+
+/// Sets the path to point at entry 0 of a single-leaf root tree.
+@inline
+priv fn path_set_root(mut path: TreePath, root: NodeId) {
+    path.size = 1u8
+    path.nodes[0] = root
+    path.entries[0] = 0u8
+}
+
+/// Returns `.Some((leaf_id, entry_index))` if positioned on a leaf, or `.None` if off-the-end.
+@inline
+priv fn path_leaf_pos(path: TreePath) -> Option<(NodeId, u64)> {
+    if path.size == 0u8 {
+        .None
+    } else {
+        let last: u64 = path.size.to_u64() - 1u64
+        .Some((path.nodes[last], path.entries[last].to_u64()))
+    }
+}
+
+/// Returns the deepest level `< level` where the path can step right to a sibling subtree.
+priv fn path_right_sibling_branch_level<K: std.Copy, V: std.Copy>(
+    path: TreePath,
+    level: u64,
+    pool: NodePool<K, V>,
+) -> Option<u64> {
+    if level == 0u64 { return .None }
+    loop (l: u64 = level - 1u64) {
+        let has_right: bool = match pool.nodes[node_index(path.nodes[l])] {
+            .Inner { size, .. } => path.entries[l] < size,
+            _ => { assert false; false },
+        }
+        if has_right { break .Some(l) }
+        if l == 0u64 { break .None }
+        continue(l - 1u64)
+    }
+}
+
+/// Returns the deepest level `< level` where the path can step left to a sibling subtree.
+priv fn path_left_sibling_branch_level(path: TreePath, level: u64) -> Option<u64> {
+    if level == 0u64 { return .None }
+    loop (l: u64 = level - 1u64) {
+        if path.entries[l] > 0u8 { break .Some(l) }
+        if l == 0u64 { break .None }
+        continue(l - 1u64)
+    }
+}
+
+/// Descends to the rightmost leaf entry of the subtree rooted at `(level, sub_root)`.
+priv fn path_goto_subtree_last<K: std.Copy, V: std.Copy>(
+    mut path: TreePath,
+    level: u64,
+    sub_root: NodeId,
+    pool: NodePool<K, V>,
+) -> NodeId {
+    let cur: NodeId = sub_root
+    let l: u64 = level
+    loop {
+        path.nodes[l] = cur
+        match pool.nodes[node_index(cur)] {
+            .Inner { size, tree, .. } => {
+                path.entries[l] = size
+                cur = tree[size.to_u64()]
+                l += 1u64
+            },
+            .Leaf { size, .. } => {
+                path.entries[l] = size - 1u8
+                path.size = (l + 1u64).to_u8()
+                break cur
+            },
+            .Free { .. } => { assert false; break cur },
+        }
+    }
+}
+
+/// Searches for `key` starting at `root`, leaving `path` at either the match or insertion slot.
+priv fn path_find<K: std.Copy, V: std.Copy, C: Comparator<K>>(
+    mut path: TreePath,
+    key: K,
+    root: NodeId,
+    pool: NodePool<K, V>,
+    cmp: C,
+) -> Option<V> {
+    let cur: NodeId = root
+    let level: u64 = 0u64
+    loop {
+        path.size = (level + 1u64).to_u8()
+        path.nodes[level] = cur
+        match pool.nodes[node_index(cur)] {
+            .Inner { size, keys, tree } => {
+                let (found, idx): (bool, u64) = binary_search(cmp, key, keys, size.to_u64())
+                let child_idx: u64 = if found { idx + 1u64 } else { idx }
+                path.entries[level] = child_idx.to_u8()
+                cur = tree[child_idx]
+                level += 1u64
+            },
+            .Leaf { size, keys, vals, .. } => {
+                let (found, idx): (bool, u64) = binary_search(cmp, key, keys, size.to_u64())
+                path.entries[level] = idx.to_u8()
+                if found { break .Some(vals[idx].clone()) } else { break .None }
+            },
+            .Free { .. } => { assert false; break .None },
+        }
+    }
+}
+
+/// Positions `path` at the smallest entry of the non-empty tree rooted at `root`.
+priv fn path_first<K: std.Copy, V: std.Copy>(
+    mut path: TreePath,
+    root: NodeId,
+    pool: NodePool<K, V>,
+) -> Option<(K, V)> {
+    let cur: NodeId = root
+    let level: u64 = 0u64
+    loop {
+        path.size = (level + 1u64).to_u8()
+        path.nodes[level] = cur
+        path.entries[level] = 0u8
+        match pool.nodes[node_index(cur)] {
+            .Inner { tree, .. } => { cur = tree[0]; level += 1u64 },
+            .Leaf { keys, vals, .. } => break .Some((keys[0].clone(), vals[0].clone())),
+            .Free { .. } => { assert false; break .None },
+        }
+    }
+}
+
+/// Positions `path` at the largest entry of the non-empty tree rooted at `root`.
+priv fn path_last<K: std.Copy, V: std.Copy>(
+    mut path: TreePath,
+    root: NodeId,
+    pool: NodePool<K, V>,
+) -> Option<(K, V)> {
+    let leaf: NodeId = path_goto_subtree_last(mut path, 0u64, root, pool)
+    let entry: u64 = path.entries[path.size.to_u64() - 1u64].to_u64()
+    match pool.nodes[node_index(leaf)] {
+        .Leaf { keys, vals, .. } => .Some((keys[entry].clone(), vals[entry].clone())),
+        _ => { assert false; .None },
+    }
+}
+
+/// Moves `path` to the first entry of the next node at `level`, or resets `path.size = 0`.
+priv fn path_next_node<K: std.Copy, V: std.Copy>(
+    mut path: TreePath,
+    level: u64,
+    pool: NodePool<K, V>,
+) -> Option<NodeId> {
+    let .Some(bl) = path_right_sibling_branch_level(path, level, pool) else {
+        path.size = 0u8
+        return .None
+    }
+    let next_entry: u8 = path.entries[bl] + 1u8
+    path.entries[bl] = next_entry
+    let cur: NodeId = match pool.nodes[node_index(path.nodes[bl])] {
+        .Inner { tree, .. } => tree[next_entry.to_u64()],
+        _ => { assert false; node_id_none() },
+    }
+    let l: u64 = bl + 1u64
+    while l < level {
+        path.nodes[l] = cur
+        path.entries[l] = 0u8
+        cur = match pool.nodes[node_index(cur)] {
+            .Inner { tree, .. } => tree[0],
+            _ => { assert false; node_id_none() },
+        }
+        l += 1u64
+    }
+    path.nodes[level] = cur
+    path.entries[level] = 0u8
+    .Some(cur)
+}
+
+/// Advances `path` to the next `(key, value)` pair, or resets off-the-end and returns `.None`.
+priv fn path_next<K: std.Copy, V: std.Copy>(
+    mut path: TreePath,
+    pool: NodePool<K, V>,
+) -> Option<(K, V)> {
+    let .Some((leaf, entry)) = path_leaf_pos(path) else { return .None }
+    match pool.nodes[node_index(leaf)] {
+        .Leaf { size, keys, vals, .. } => {
+            if entry + 1u64 < size.to_u64() {
+                path.entries[path.size.to_u64() - 1u64] = (entry + 1u64).to_u8()
+                return .Some((keys[entry + 1u64].clone(), vals[entry + 1u64].clone()))
+            }
+        },
+        _ => assert false,
+    }
+    let leaf_level: u64 = path.size.to_u64() - 1u64
+    let .Some(next_leaf) = path_next_node(mut path, leaf_level, pool) else { return .None }
+    match pool.nodes[node_index(next_leaf)] {
+        .Leaf { keys, vals, .. } => .Some((keys[0].clone(), vals[0].clone())),
+        _ => { assert false; .None },
+    }
+}
+
+/// Moves `path` to the previous `(key, value)` pair (or last entry if currently off-the-end).
+priv fn path_prev<K: std.Copy, V: std.Copy>(
+    mut path: TreePath,
+    root: NodeId,
+    pool: NodePool<K, V>,
+) -> Option<(K, V)> {
+    if path.size == 0u8 { return path_last(mut path, root, pool) }
+    let .Some((leaf, entry)) = path_leaf_pos(path) else { return .None }
+    if entry > 0u64 {
+        let prev_entry: u64 = entry - 1u64
+        path.entries[path.size.to_u64() - 1u64] = prev_entry.to_u8()
+        return match pool.nodes[node_index(leaf)] {
+            .Leaf { keys, vals, .. } => .Some((keys[prev_entry].clone(), vals[prev_entry].clone())),
+            _ => { assert false; .None },
+        }
+    }
+    let .Some(bl) = path_left_sibling_branch_level(path, path.size.to_u64() - 1u64) else { return .None }
+    let left_entry: u8 = path.entries[bl] - 1u8
+    path.entries[bl] = left_entry
+    let sub_root: NodeId = match pool.nodes[node_index(path.nodes[bl])] {
+        .Inner { tree, .. } => tree[left_entry.to_u64()],
+        _ => { assert false; node_id_none() },
+    }
+    let prev_leaf: NodeId = path_goto_subtree_last(mut path, bl + 1u64, sub_root, pool)
+    let e: u64 = path.entries[path.size.to_u64() - 1u64].to_u64()
+    match pool.nodes[node_index(prev_leaf)] {
+        .Leaf { keys, vals, .. } => .Some((keys[e].clone(), vals[e].clone())),
+        _ => { assert false; .None },
+    }
+}
+
+/// Normalizes an insertion path so it points at a real entry or off-the-end (`size == 0`).
+priv fn path_normalize<K: std.Copy, V: std.Copy>(mut path: TreePath, pool: NodePool<K, V>) {
+    if path_leaf_pos(path) is .Some((leaf, entry)) {
+        if entry >= node_entries(pool.nodes[node_index(leaf)]) {
+            let _ = path_next_node(mut path, path.size.to_u64() - 1u64, pool)
+        }
+    }
+}
+
+/// Overwrites the value at the current valid leaf position.
+priv fn path_set_value<K: std.Copy, V: std.Copy>(path: TreePath, val: V, mut pool: NodePool<K, V>) {
+    let last: u64 = path.size.to_u64() - 1u64
+    let leaf: NodeId = path.nodes[last]
+    let entry: u64 = path.entries[last].to_u64()
+    let cur_node: NodeData<K, V> = pool.nodes[node_index(leaf)].clone()
+    match move cur_node {
+        .Leaf { size, prev, next, keys, vals } => {
+            vals[entry] = val.clone()
+            pool.nodes[node_index(leaf)] = NodeData.Leaf { size, prev, next, keys, vals }
+        },
+        _ => assert false,
+    }
+}
+
+/// Inserts `(key, val)` at the current `path` position (splitting upward as needed).
+/// Returns the (possibly new) root `NodeId`.
+priv fn path_insert<K: std.Copy, V: std.Copy>(
+    mut path: TreePath,
+    key: K,
+    val: V,
+    mut pool: NodePool<K, V>,
+) -> NodeId {
+    let leaf_level: u64 = path.size.to_u64() - 1u64
+    let leaf_id: NodeId = path.nodes[leaf_level]
+    let leaf_entry: u64 = path.entries[leaf_level].to_u64()
+    let (ok, updated): (bool, NodeData<K, V>) = node_try_leaf_insert(pool.nodes[node_index(leaf_id)].clone(), leaf_entry, key, val)
+    if ok {
+        pool.nodes[node_index(leaf_id)] = move updated
+        return path.nodes[0]
+    }
+    path_split_and_insert(mut path, key, val, mut pool)
+    path.nodes[0]
+}
+
+/// Splits full nodes bottom-up from the leaf until insertion succeeds or a new root is created.
+priv fn path_split_and_insert<K: std.Copy, V: std.Copy>(
+    mut path: TreePath,
+    key_in: K,
+    val: V,
+    mut pool: NodePool<K, V>,
+) {
+    let orig_root: NodeId = path.nodes[0]
+    let key: K = key_in.clone()
+    let ins_node: NodeId = node_id_none()
+    let depth: u64 = path.size.to_u64()
+    loop (level: u64 = depth - 1u64) {
+        let lhs_id: NodeId = path.nodes[level]
+        let entry: u64 = path.entries[level].to_u64()
+        let .Some((lhs_updated, sp)) = node_split(pool.nodes[node_index(lhs_id)].clone(), entry) else {
+            assert false
+            return
+        }
+        pool.nodes[node_index(lhs_id)] = move lhs_updated
+        let rhs_id: NodeId = pool_alloc(mut pool, move sp.rhs_data)
+        if node_is_none(ins_node) { pool_link_split_leaf(mut pool, lhs_id, rhs_id) }
+
+        let target_id: NodeId = lhs_id
+        let target_entry: u64 = entry
+        if target_entry > sp.lhs_entries
+            || (target_entry == sp.lhs_entries && (sp.lhs_entries > sp.rhs_entries || node_is_some(ins_node)))
+        {
+            target_id = rhs_id
+            target_entry -= sp.lhs_entries
+            path.nodes[level] = target_id
+            path.entries[level] = target_entry.to_u8()
+        }
+
+        let crit: K = sp.crit_key.clone()
+        if node_is_none(ins_node) {
+            let (inserted, after_leaf): (bool, NodeData<K, V>) = node_try_leaf_insert(pool.nodes[node_index(target_id)].clone(), target_entry, key, val)
+            assert inserted
+            pool.nodes[node_index(target_id)] = move after_leaf
+            if target_entry == 0u64 && target_id == rhs_id { crit = key.clone() }
+        } else {
+            let (inserted, after_inner): (bool, NodeData<K, V>) = node_try_inner_insert(pool.nodes[node_index(target_id)].clone(), target_entry, key, ins_node)
+            assert inserted
+            pool.nodes[node_index(target_id)] = move after_inner
+            if ins_node == path.nodes[level + 1u64] { path.entries[level] += 1u8 }
+        }
+
+        key = crit
+        ins_node = rhs_id
+        if level > 0u64 {
+            let pnode_id: NodeId = path.nodes[level - 1u64]
+            let pentry: u64 = path.entries[level - 1u64].to_u64()
+            let (pinserted, after_parent): (bool, NodeData<K, V>) = node_try_inner_insert(pool.nodes[node_index(pnode_id)].clone(), pentry, key, rhs_id)
+            if pinserted {
+                pool.nodes[node_index(pnode_id)] = move after_parent
+                if target_id == rhs_id { path.entries[level - 1u64] += 1u8 }
+                return
+            }
+            continue(level - 1u64)
+        }
+        break
+    }
+
+    let new_root: NodeId = pool_alloc(mut pool, node_inner(orig_root, key, ins_node))
+    let root_entry: u8 = if path.nodes[0] == ins_node { 1u8 } else { 0u8 }
+    let new_size: u64 = path.size.to_u64() + 1u64
+    path.size = new_size.to_u8()
+    let j: u64 = new_size - 1u64
+    while j > 0u64 {
+        path.nodes[j] = path.nodes[j - 1u64]
+        path.entries[j] = path.entries[j - 1u64]
+        j -= 1u64
+    }
+    path.nodes[0] = new_root
+    path.entries[0] = root_entry
+}
+
+/// Gets the critical key separating the current node at `level` from its left sibling, if any.
+priv fn path_current_crit_key<K: std.Copy, V: std.Copy>(
+    path: TreePath,
+    level: u64,
+    pool: NodePool<K, V>,
+) -> Option<K> {
+    let .Some(bl) = path_left_sibling_branch_level(path, level) else { return .None }
+    match pool.nodes[node_index(path.nodes[bl])] {
+        .Inner { keys, .. } => .Some(keys[path.entries[bl].to_u64() - 1u64].clone()),
+        _ => { assert false; .None },
+    }
+}
+
+/// Updates the ancestor critical key when entry 0 of the current leaf is removed.
+priv fn path_update_crit_key<K: std.Copy, V: std.Copy>(path: TreePath, mut pool: NodePool<K, V>) {
+    let leaf_level: u64 = path.size.to_u64() - 1u64
+    let .Some(bl) = path_left_sibling_branch_level(path, leaf_level) else { return }
+    let kidx: u64 = path.entries[bl].to_u64() - 1u64
+    let .Some(ck) = node_leaf_crit_key(pool.nodes[node_index(path.nodes[leaf_level])]) else {
+        assert false
+        return
+    }
+    let bnode: NodeId = path.nodes[bl]
+    let cur_node: NodeData<K, V> = pool.nodes[node_index(bnode)].clone()
+    match move cur_node {
+        .Inner { size, keys, tree } => {
+            keys[kidx] = ck
+            pool.nodes[node_index(bnode)] = NodeData.Inner { size, keys, tree }
+        },
+        _ => assert false,
+    }
+}
+
+/// Returns `(crit_key, right_sibling_node_id)` for the current node at `level`, if one exists.
+priv fn path_right_sibling<K: std.Copy, V: std.Copy>(
+    path: TreePath,
+    level: u64,
+    pool: NodePool<K, V>,
+) -> Option<(K, NodeId)> {
+    let .Some(bl) = path_right_sibling_branch_level(path, level, pool) else { return .None }
+    let be: u64 = path.entries[bl].to_u64()
+    let branch_info: Option<(K, NodeId)> = match pool.nodes[node_index(path.nodes[bl])] {
+        .Inner { keys, tree, .. } => .Some((keys[be].clone(), tree[be + 1u64])),
+        _ => .None,
+    }
+    let .Some((ck, first_rhs)) = branch_info else { assert false; return .None }
+    let cur: NodeId = first_rhs
+    let l: u64 = bl + 1u64
+    while l < level {
+        cur = match pool.nodes[node_index(cur)] {
+            .Inner { tree, .. } => tree[0],
+            _ => { assert false; node_id_none() },
+        }
+        l += 1u64
+    }
+    .Some((ck, cur))
+}
+
+/// Updates the ancestor split key separating the node at `level` from its right sibling.
+priv fn path_update_right_crit_key<K: std.Copy, V: std.Copy>(
+    path: TreePath,
+    level: u64,
+    ck: K,
+    mut pool: NodePool<K, V>,
+) {
+    let .Some(bl) = path_right_sibling_branch_level(path, level, pool) else { assert false; return }
+    let be: u64 = path.entries[bl].to_u64()
+    let bnode: NodeId = path.nodes[bl]
+    let cur_node: NodeData<K, V> = pool.nodes[node_index(bnode)].clone()
+    match move cur_node {
+        .Inner { size, keys, tree } => {
+            keys[be] = ck.clone()
+            pool.nodes[node_index(bnode)] = NodeData.Inner { size, keys, tree }
+        },
+        _ => assert false,
+    }
+}
+
+/// Removes an emptied node at `level`, unlinking leaves and cascading parent removal upward.
+/// Returns `true` if the entire tree has become empty.
+priv fn path_empty_node<K: std.Copy, V: std.Copy>(
+    mut path: TreePath,
+    level: u64,
+    mut pool: NodePool<K, V>,
+) -> bool {
+    let dead: NodeId = path.nodes[level]
+    pool_unlink_leaf(mut pool, dead)
+    pool_free(mut pool, dead)
+    if level == 0u64 { return true }
+    let rhs_opt: Option<NodeId> = match path_right_sibling(path, level, pool) {
+        .None => .None,
+        .Some((_, n)) => .Some(n),
+    }
+    let pl: u64 = level - 1u64
+    let pe: u64 = path.entries[pl].to_u64()
+    let pnode: NodeId = path.nodes[pl]
+    let (p_updated, p_status): (NodeData<K, V>, Removed) = node_inner_remove(pool.nodes[node_index(pnode)].clone(), pe)
+    pool.nodes[node_index(pnode)] = move p_updated
+    let _ = path_heal_level(mut path, p_status, pl, mut pool)
+    match rhs_opt {
+        .Some(rhs) => path.nodes[level] = rhs,
+        .None => path.size = 0u8,
+    }
+    false
+}
+
+/// Rebalances an underflowed node at `level` against its right sibling (if any).
+priv fn path_underflowed_node<K: std.Copy, V: std.Copy>(
+    mut path: TreePath,
+    level: u64,
+    mut pool: NodePool<K, V>,
+) {
+    if path_right_sibling(path, level, pool) is .Some((crit_key, rhs_id)) {
+        let lhs_id: NodeId = path.nodes[level]
+        let (new_lhs, new_rhs, bal_res): (NodeData<K, V>, NodeData<K, V>, Option<K>) =
+            node_balance(pool.nodes[node_index(lhs_id)].clone(), crit_key, pool.nodes[node_index(rhs_id)].clone())
+        pool.nodes[node_index(lhs_id)] = move new_lhs
+        pool.nodes[node_index(rhs_id)] = move new_rhs
+        let (new_ck, merged): (Option<K>, bool) = match bal_res {
+            .None => (path_current_crit_key(path, level, pool), true),
+            .Some(k) => (.Some(k), false),
+        }
+        if new_ck is .Some(ck) { path_update_right_crit_key(path, level, ck, mut pool) }
+        if merged {
+            let became_empty: bool = path_empty_node(mut path, level, mut pool)
+            assert !became_empty
+        }
+    } else if path.entries[level].to_u64() >= node_entries(pool.nodes[node_index(path.nodes[level])]) {
+        path.size = 0u8
+    }
+}
+
+/// Dispatches node-health recovery at `level`; returns `true` if the tree becomes empty.
+priv fn path_heal_level<K: std.Copy, V: std.Copy>(
+    mut path: TreePath,
+    status: Removed,
+    level: u64,
+    mut pool: NodePool<K, V>,
+) -> bool {
+    match status {
+        .Healthy => false,
+        .Rightmost => { let _ = path_next_node(mut path, level, pool); false },
+        .Underflow => { path_underflowed_node(mut path, level, mut pool); false },
+        .Empty => path_empty_node(mut path, level, mut pool),
+    }
+}
+
+/// Removes the current leaf entry, rebalances/prunes as needed, and returns the new root `NodeId`.
+priv fn path_remove<K: std.Copy, V: std.Copy>(
+    mut path: TreePath,
+    mut pool: NodePool<K, V>,
+) -> NodeId {
+    let leaf_level: u64 = path.size.to_u64() - 1u64
+    let leaf_id: NodeId = path.nodes[leaf_level]
+    let e: u64 = path.entries[leaf_level].to_u64()
+    let (updated, status): (NodeData<K, V>, Removed) = node_leaf_remove(pool.nodes[node_index(leaf_id)].clone(), e)
+    pool.nodes[node_index(leaf_id)] = move updated
+    if status is .Healthy {
+        if e == 0u64 { path_update_crit_key(path, mut pool) }
+        return path.nodes[0]
+    }
+    if !(status is .Empty) && e == 0u64 { path_update_crit_key(path, mut pool) }
+    if path_heal_level(mut path, status, leaf_level, mut pool) {
+        path.size = 0u8
+        return node_id_none()
+    }
+    // Collapse any single-child root inner nodes.
+    let ns: u64 = 0u64
+    loop {
+        match pool.nodes[node_index(path.nodes[ns])] {
+            .Inner { size: 0u8, tree, .. } => { ns += 1u64; path.nodes[ns] = tree[0] },
+            _ => break,
+        }
+    }
+    if ns > 0u64 {
+        for l in 0u64..ns { pool_free(mut pool, path.nodes[l]) }
+        let j: u64 = 0u64
+        while j + ns < MAX_PATH {
+            path.nodes[j] = path.nodes[j + ns]
+            path.entries[j] = path.entries[j + ns]
+            j += 1u64
+        }
+        if path.size > 0u8 { path.size = (path.size.to_u64() - ns).to_u8() }
+    }
+    path.nodes[0]
+}

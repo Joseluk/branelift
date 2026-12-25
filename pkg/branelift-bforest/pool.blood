@@ -1,0 +1,178 @@
+/// Node pool with free-list recycling and doubly-linked leaf chain maintenance.
+///
+/// All trees in a `MapForest` or `SetForest` allocate nodes from a single `NodePool<K, V>`,
+/// enabling O(1) forest-wide clearing and zero-allocation reuse of freed slots.
+namespace branelift_bforest
+
+/// Arena pool of B+-tree nodes with an intrusive singly-linked free list.
+priv struct NodePool<K, V> {
+    priv nodes: Vec<NodeData<K, V>>,
+    priv freelist: NodeId,
+    priv freelist_count: u64,
+}
+
+/// Creates a new empty `NodePool`.
+@inline
+priv fn pool_new<K: std.Copy, V: std.Copy>() -> NodePool<K, V> {
+    NodePool {
+        nodes: Vec.new(),
+        freelist: node_id_none(),
+        freelist_count: 0u64,
+    }
+}
+
+/// Frees all nodes in the pool in O(1) time (invalidating all trees sharing it).
+@inline
+priv fn pool_clear<K: std.Copy, V: std.Copy>(mut pool: NodePool<K, V>) {
+    pool.nodes.clear()
+    pool.freelist = node_id_none()
+    pool.freelist_count = 0u64
+}
+
+/// Allocates a node slot initialized to `data`, recycling from the free list when available.
+priv fn pool_alloc<K: std.Copy, V: std.Copy>(
+    mut pool: NodePool<K, V>,
+    move data: NodeData<K, V>,
+) -> NodeId {
+    assert !node_is_free(data)
+    if node_is_some(pool.freelist) {
+        let id: NodeId = pool.freelist
+        match pool.nodes[node_index(id)] {
+            .Free { next } => {
+                pool.freelist = next
+                pool.freelist_count -= 1u64
+            },
+            _ => assert false,
+        }
+        pool.nodes[node_index(id)] = move data
+        id
+    } else {
+        let idx: u64 = pool.nodes.len()
+        pool.nodes.push(move data)
+        node_id_from_index(idx)
+    }
+}
+
+/// Returns a single node to the free list.
+priv fn pool_free<K: std.Copy, V: std.Copy>(mut pool: NodePool<K, V>, id: NodeId) {
+    let idx: u64 = node_index(id)
+    assert !node_is_free(pool.nodes[idx])
+    pool.nodes[idx] = NodeData.Free { next: pool.freelist }
+    pool.freelist = id
+    pool.freelist_count += 1u64
+}
+
+/// Unlinks a leaf node `id` from its doubly-linked `prev`/`next` leaf chain.
+priv fn pool_unlink_leaf<K: std.Copy, V: std.Copy>(mut pool: NodePool<K, V>, id: NodeId) {
+    let links: Option<(NodeId, NodeId)> = match pool.nodes[node_index(id)] {
+        .Leaf { prev, next, .. } => .Some((prev, next)),
+        _ => .None,
+    }
+    let .Some((prev, next)) = links else { return }
+    if node_is_some(prev) {
+        let pi: u64 = node_index(prev)
+        match pool.nodes[pi].clone() {
+            .Leaf { size, prev: pp, next: _, keys, vals } => {
+                pool.nodes[pi] = NodeData.Leaf { size, prev: pp, next, keys, vals }
+            },
+            _ => assert false,
+        }
+    }
+    if node_is_some(next) {
+        let ni: u64 = node_index(next)
+        match pool.nodes[ni].clone() {
+            .Leaf { size, prev: _, next: nn, keys, vals } => {
+                pool.nodes[ni] = NodeData.Leaf { size, prev, next: nn, keys, vals }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+/// Links a newly split `rhs_id` directly after `lhs_id` in the doubly-linked leaf chain.
+priv fn pool_link_split_leaf<K: std.Copy, V: std.Copy>(
+    mut pool: NodePool<K, V>,
+    lhs_id: NodeId,
+    rhs_id: NodeId,
+) {
+    let old_next: NodeId = match pool.nodes[node_index(lhs_id)].clone() {
+        .Leaf { size, prev, next, keys, vals } => {
+            pool.nodes[node_index(lhs_id)] = NodeData.Leaf { size, prev, next: rhs_id, keys, vals }
+            next
+        },
+        _ => {
+            assert false
+            node_id_none()
+        },
+    }
+    match pool.nodes[node_index(rhs_id)].clone() {
+        .Leaf { size, prev: _, next: _, keys, vals } => {
+            pool.nodes[node_index(rhs_id)] = NodeData.Leaf { size, prev: lhs_id, next: old_next, keys, vals }
+        },
+        _ => assert false,
+    }
+    if node_is_some(old_next) {
+        let ni: u64 = node_index(old_next)
+        match pool.nodes[ni].clone() {
+            .Leaf { size, prev: _, next: nn, keys, vals } => {
+                pool.nodes[ni] = NodeData.Leaf { size, prev: rhs_id, next: nn, keys, vals }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+/// Frees the entire sub-tree rooted at `root`, returning all of its nodes to the free list.
+priv fn pool_free_tree<K: std.Copy, V: std.Copy>(mut pool: NodePool<K, V>, root: NodeId) {
+    if node_is_none(root) {
+        return
+    }
+    let stack: Vec<NodeId> = Vec.with_capacity(16u64)
+    stack.push(root)
+    while !stack.is_empty() {
+        let cur: NodeId = stack.pop() ?? node_id_none()
+        if node_is_none(cur) {
+            break
+        }
+        match pool.nodes[node_index(cur)] {
+            .Inner { size, tree, .. } => {
+                let ents: u64 = size.to_u64() + 1u64
+                for i in 0u64..ents {
+                    stack.push(tree[i])
+                }
+            },
+            _ => {},
+        }
+        pool_free(mut pool, cur)
+    }
+}
+
+/// Finds the leftmost leaf node reachable from `root`, or `NO_NODE` if `root` is empty.
+priv fn pool_first_leaf<K: std.Copy, V: std.Copy>(pool: NodePool<K, V>, root: NodeId) -> NodeId {
+    if node_is_none(root) {
+        return node_id_none()
+    }
+    let cur: NodeId = root
+    loop {
+        match pool.nodes[node_index(cur)] {
+            .Inner { tree, .. } => cur = tree[0],
+            .Leaf { .. } => break cur,
+            .Free { .. } => {
+                assert false
+                break node_id_none()
+            },
+        }
+    }
+}
+
+/// Returns the number of allocated (live) nodes currently in the pool (for diagnostics/tests).
+@inline
+priv fn pool_live_count<K: std.Copy, V: std.Copy>(pool: NodePool<K, V>) -> u64 {
+    pool.nodes.len() - pool.freelist_count
+}
+
+/// Returns the number of recycled nodes currently waiting on the free list (for diagnostics/tests).
+@inline
+priv fn pool_free_count<K: std.Copy, V: std.Copy>(pool: NodePool<K, V>) -> u64 {
+    pool.freelist_count
+}

@@ -1,0 +1,325 @@
+/// Forest of ordered B+-tree maps sharing a single node pool (`MapForest`, `Map`, `MapCursor`).
+///
+/// Mirrors `cranelift-bforest`'s map API: each `Map<K, V>` is a compact 4-byte root handle,
+/// `MapForest.clear` resets every map in O(1) time, and `MapCursor<K, V>` supports bidirectional
+/// navigation and in-place insertion/removal.
+namespace branelift_bforest
+
+/// Shared arena pool backing a forest of `Map<K, V>` B+-trees.
+pub struct MapForest<K, V> {
+    priv pool: NodePool<K, V>,
+}
+
+/// Creates a new empty `MapForest`.
+@inline
+pub fn MapForest.new<K: std.Copy, V: std.Copy>() -> MapForest<K, V> {
+    MapForest { pool: pool_new() }
+}
+
+/// Clears all maps belonging to `f` in O(1) time.
+///
+/// Existing `Map` handles associated with `f` must not be reused without re-initializing them.
+@inline
+pub fn MapForest.clear<K: std.Copy, V: std.Copy>(mut f: MapForest<K, V>) {
+    pool_clear(mut f.pool)
+}
+
+/// A compact 4-byte handle to an ordered B+-tree map allocated inside a `MapForest<K, V>`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Map<K, V> {
+    priv root: NodeId,
+}
+
+/// Creates a new empty `Map` handle.
+@inline
+pub fn Map.new<K: std.Copy, V: std.Copy>() -> Map<K, V> {
+    Map { root: node_id_none() }
+}
+
+/// Returns `true` if `m` contains no entries.
+@inline
+pub fn Map.is_empty<K: std.Copy, V: std.Copy>(m: Map<K, V>) -> bool {
+    node_is_none(m.root)
+}
+
+/// Looks up `key` in `m`, returning `.Some(value)` if present or `.None`.
+pub fn Map.get<K: std.Copy, V: std.Copy, C: Comparator<K>>(
+    m: Map<K, V>,
+    key: K,
+    forest: MapForest<K, V>,
+    cmp: C,
+) -> Option<V> {
+    if node_is_none(m.root) {
+        return .None
+    }
+    let p: TreePath = path_new()
+    path_find(mut p, key, m.root, forest.pool, cmp)
+}
+
+/// Looks up `key`, or returns the largest `(k, v)` pair with `k <= key`, or `.None`.
+pub fn Map.get_or_less<K: std.Copy, V: std.Copy, C: Comparator<K>>(
+    m: Map<K, V>,
+    key: K,
+    forest: MapForest<K, V>,
+    cmp: C,
+) -> Option<(K, V)> {
+    if node_is_none(m.root) {
+        return .None
+    }
+    let p: TreePath = path_new()
+    match path_find(mut p, key, m.root, forest.pool, cmp) {
+        .Some(v) => .Some((key, v)),
+        .None => path_prev(mut p, m.root, forest.pool),
+    }
+}
+
+/// Inserts `(key, val)` into `m`, returning the previous value if `key` was already present.
+pub fn Map.insert<K: std.Copy, V: std.Copy, C: Comparator<K>>(
+    mut m: Map<K, V>,
+    key: K,
+    val: V,
+    mut forest: MapForest<K, V>,
+    cmp: C,
+) -> Option<V> {
+    let c: MapCursor<K, V> = m.cursor()
+    c.insert(mut m, key, val, mut forest, cmp)
+}
+
+/// Removes `key` from `m`, returning its stored value if it was present.
+pub fn Map.remove<K: std.Copy, V: std.Copy, C: Comparator<K>>(
+    mut m: Map<K, V>,
+    key: K,
+    mut forest: MapForest<K, V>,
+    cmp: C,
+) -> Option<V> {
+    let c: MapCursor<K, V> = m.cursor()
+    if c.goto(key, forest, cmp) is .Some(_) {
+        c.remove(mut m, mut forest)
+    } else {
+        .None
+    }
+}
+
+/// Frees all nodes belonging to `m` back to `forest`'s free list and resets `m` to empty.
+pub fn Map.clear<K: std.Copy, V: std.Copy>(mut m: Map<K, V>, mut forest: MapForest<K, V>) {
+    if node_is_some(m.root) {
+        pool_free_tree(mut forest.pool, m.root)
+        m.root = node_id_none()
+    }
+}
+
+/// Creates a `MapCursor` positioned off-the-end of `m`.
+@inline
+pub fn Map.cursor<K: std.Copy, V: std.Copy>(m: Map<K, V>) -> MapCursor<K, V> {
+    MapCursor { root: m.root, path: path_new() }
+}
+
+/// Calls `f(k, v)` for every entry in `m` in ascending key order using the linked leaf chain.
+@inline
+pub fn Map.for_each<K: std.Copy, V: std.Copy>(
+    m: Map<K, V>,
+    forest: MapForest<K, V>,
+    f: (K, V) -> (),
+) {
+    let leaf: NodeId = pool_first_leaf(forest.pool, m.root)
+    while node_is_some(leaf) {
+        match forest.pool.nodes[node_index(leaf)] {
+            .Leaf { size, next, keys, vals, .. } => {
+                let sz: u64 = size.to_u64()
+                for i in 0u64..sz {
+                    f(keys[i], vals[i])
+                }
+                leaf = next
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+}
+
+/// Collects all `(key, value)` pairs in `m` into a sorted `Vec<(K, V)>`.
+pub fn Map.to_entries<K: std.Copy, V: std.Copy>(
+    m: Map<K, V>,
+    forest: MapForest<K, V>,
+) -> Vec<(K, V)> {
+    let out: Vec<(K, V)> = Vec.new()
+    let leaf: NodeId = pool_first_leaf(forest.pool, m.root)
+    while node_is_some(leaf) {
+        match forest.pool.nodes[node_index(leaf)] {
+            .Leaf { size, next, keys, vals, .. } => {
+                let sz: u64 = size.to_u64()
+                for i in 0u64..sz {
+                    out.push((keys[i].clone(), vals[i].clone()))
+                }
+                leaf = next
+            },
+            _ => {
+                assert false
+                break
+            },
+        }
+    }
+    out
+}
+
+/// Cursor positioned at an entry in a `Map<K, V>`, or off-the-end.
+@derive(Eq)
+pub struct MapCursor<K, V> {
+    priv root: NodeId,
+    priv path: TreePath,
+}
+
+/// Returns `true` if the map associated with this cursor is empty.
+@inline
+pub fn MapCursor.is_empty<K: std.Copy, V: std.Copy>(c: MapCursor<K, V>) -> bool {
+    node_is_none(c.root)
+}
+
+/// Returns the key at the cursor's current position, or `.None` if off-the-end.
+pub fn MapCursor.key<K: std.Copy, V: std.Copy>(
+    c: MapCursor<K, V>,
+    forest: MapForest<K, V>,
+) -> Option<K> {
+    let .Some((leaf, entry)) = path_leaf_pos(c.path) else { return .None }
+    match forest.pool.nodes[node_index(leaf)] {
+        .Leaf { size, keys, .. } => {
+            if entry < size.to_u64() { .Some(keys[entry].clone()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Returns the value at the cursor's current position, or `.None` if off-the-end.
+pub fn MapCursor.value<K: std.Copy, V: std.Copy>(
+    c: MapCursor<K, V>,
+    forest: MapForest<K, V>,
+) -> Option<V> {
+    let .Some((leaf, entry)) = path_leaf_pos(c.path) else { return .None }
+    match forest.pool.nodes[node_index(leaf)] {
+        .Leaf { size, vals, .. } => {
+            if entry < size.to_u64() { .Some(vals[entry].clone()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Moves the cursor to `key`, returning `.Some(value)` if found.
+/// If `key` is absent, places the cursor at the next larger key (or off-the-end) and returns `.None`.
+pub fn MapCursor.goto<K: std.Copy, V: std.Copy, C: Comparator<K>>(
+    mut c: MapCursor<K, V>,
+    key: K,
+    forest: MapForest<K, V>,
+    cmp: C,
+) -> Option<V> {
+    if node_is_none(c.root) {
+        c.path = path_new()
+        return .None
+    }
+    let found: Option<V> = path_find(mut c.path, key, c.root, forest.pool, cmp)
+    if found is .None {
+        path_normalize(mut c.path, forest.pool)
+    }
+    found
+}
+
+/// Moves the cursor to the first (smallest) entry in the map and returns its value.
+pub fn MapCursor.goto_first<K: std.Copy, V: std.Copy>(
+    mut c: MapCursor<K, V>,
+    forest: MapForest<K, V>,
+) -> Option<V> {
+    if node_is_none(c.root) {
+        c.path = path_new()
+        return .None
+    }
+    match path_first(mut c.path, c.root, forest.pool) {
+        .Some((_, v)) => .Some(v),
+        .None => .None,
+    }
+}
+
+/// Moves the cursor to the last (largest) entry in the map and returns its value.
+pub fn MapCursor.goto_last<K: std.Copy, V: std.Copy>(
+    mut c: MapCursor<K, V>,
+    forest: MapForest<K, V>,
+) -> Option<V> {
+    if node_is_none(c.root) {
+        c.path = path_new()
+        return .None
+    }
+    match path_last(mut c.path, c.root, forest.pool) {
+        .Some((_, v)) => .Some(v),
+        .None => .None,
+    }
+}
+
+/// Moves the cursor to the off-the-end position.
+@inline
+pub fn MapCursor.goto_end<K: std.Copy, V: std.Copy>(mut c: MapCursor<K, V>) {
+    c.path = path_new()
+}
+
+/// Advances the cursor to the next entry and returns `(key, value)`, or `.None` at the end.
+pub fn MapCursor.next<K: std.Copy, V: std.Copy>(
+    mut c: MapCursor<K, V>,
+    forest: MapForest<K, V>,
+) -> Option<(K, V)> {
+    path_next(mut c.path, forest.pool)
+}
+
+/// Moves the cursor to the previous entry (or last entry if off-the-end) and returns `(key, value)`.
+pub fn MapCursor.prev<K: std.Copy, V: std.Copy>(
+    mut c: MapCursor<K, V>,
+    forest: MapForest<K, V>,
+) -> Option<(K, V)> {
+    if node_is_none(c.root) {
+        return .None
+    }
+    path_prev(mut c.path, c.root, forest.pool)
+}
+
+/// Inserts `(key, val)` into `m`, positioning the cursor at the inserted/updated entry.
+/// Returns the previous value if `key` already existed.
+pub fn MapCursor.insert<K: std.Copy, V: std.Copy, C: Comparator<K>>(
+    mut c: MapCursor<K, V>,
+    mut m: Map<K, V>,
+    key: K,
+    val: V,
+    mut forest: MapForest<K, V>,
+    cmp: C,
+) -> Option<V> {
+    if node_is_none(m.root) {
+        let root: NodeId = pool_alloc(mut forest.pool, node_leaf(key, val))
+        m.root = root
+        c.root = root
+        path_set_root(mut c.path, root)
+        return .None
+    }
+    let old: Option<V> = path_find(mut c.path, key, m.root, forest.pool, cmp)
+    if old is .Some(_) {
+        path_set_value(c.path, val, mut forest.pool)
+        c.root = m.root
+    } else {
+        let new_root: NodeId = path_insert(mut c.path, key, val, mut forest.pool)
+        m.root = new_root
+        c.root = new_root
+    }
+    old
+}
+
+/// Removes the entry at the cursor's current position and advances the cursor to the next entry.
+/// Returns `.Some(removed_value)` if positioned at an entry, or `.None` if off-the-end.
+pub fn MapCursor.remove<K: std.Copy, V: std.Copy>(
+    mut c: MapCursor<K, V>,
+    mut m: Map<K, V>,
+    mut forest: MapForest<K, V>,
+) -> Option<V> {
+    let val: Option<V> = c.value(forest)
+    if val is .Some(_) {
+        let new_root: NodeId = path_remove(mut c.path, mut forest.pool)
+        m.root = new_root
+        c.root = new_root
+    }
+    val
+}

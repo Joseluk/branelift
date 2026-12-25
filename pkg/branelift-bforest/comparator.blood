@@ -1,0 +1,53 @@
+/// Key comparator trait and natural ordering implementation for `branelift_bforest`.
+///
+/// Mirrors `cranelift-bforest`'s `Comparator` trait so B+-tree keys can be compared with external
+/// context (such as block layout tables or custom reverse orders) without requiring `K: std.Ord`.
+namespace branelift_bforest
+
+/// Total ordering comparator for B+-tree keys of type `K`.
+pub trait Comparator<K> {
+    /// Compares keys `a` and `b`, returning `std.Ordering`.
+    fn cmp(c: Self, a: K, b: K) -> std.Ordering;
+}
+
+/// Stateless comparator delegating to `std.Ord.cmp` for any `K: std.Ord`.
+@derive(Copy, Eq, Hash, Show)
+pub struct NaturalOrd<K> {}
+
+/// Constructs a `NaturalOrd<K>` comparator.
+@inline
+pub fn NaturalOrd.new<K>() -> NaturalOrd<K> {
+    NaturalOrd {}
+}
+
+/// Implements `Comparator<K>` for `NaturalOrd<K>` using `std.Ord`.
+impl<K: std.Ord> Comparator<K> for NaturalOrd<K> {
+    @inline
+    fn cmp(_c: Self, a: K, b: K) -> std.Ordering {
+        std.Ord.cmp(a, b)
+    }
+}
+
+/// Binary searches `keys[0..len]` for `key` using `cmp`.
+///
+/// Returns `(true, idx)` if `key` is found at `idx`, or `(false, pos)` where `pos` is the
+/// insertion index that maintains ascending order.
+@inline
+priv fn binary_search<K: std.Copy, C: Comparator<K>>(
+    cmp: C,
+    key: K,
+    keys: [K],
+    len: u64,
+) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        match cmp.cmp(keys[mid], key) {
+            .Less => lo = mid + 1u64,
+            .Greater => hi = mid,
+            .Equal => return (true, mid),
+        }
+    }
+    (false, lo)
+}

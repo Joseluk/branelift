@@ -1,0 +1,383 @@
+/// Comprehensive unit tests for `ScalarBitSet*`, `CompoundBitSet`, and `HybridBitSet`.
+namespace branelift_bitset
+
+test "scalar8 empty, boundaries, pop, and algebra" {
+    let s: ScalarBitSet8 = ScalarBitSet8.new()
+    assert s.is_empty()
+    assert s.len() == 0u8
+    assert s.min() is .None
+    assert s.max() is .None
+    assert s.pop_min() is .None
+    assert s.pop_max() is .None
+    assert !s.contains(0u8)
+    assert !s.contains(7u8)
+    assert !s.contains(8u8)
+    assert !s.insert(8u8)
+    assert !s.remove(8u8)
+
+    assert s.insert(0u8)
+    assert !s.insert(0u8)
+    assert s.insert(7u8)
+    assert s.len() == 2u8
+    assert s.min() == .Some(0u8)
+    assert s.max() == .Some(7u8)
+    assert s.into_raw() == 0x81u8
+    assert ScalarBitSet8.from_raw(0x81u8) == s
+
+    let seen: Vec<u8> = Vec.new()
+    s.for_each { b => seen.push(b) }
+    assert seen == [0u8, 7u8]
+
+    let b: ScalarBitSet8 = ScalarBitSet8.from_range(0u8, 4u8)
+    assert b.len() == 4u8
+    assert s.union(b).into_raw() == 0x8Fu8
+    assert s.intersection(b).into_raw() == 0x01u8
+    assert s.difference(b).into_raw() == 0x80u8
+    assert ScalarBitSet8.from_raw(0x01u8).is_subset(s)
+    assert !s.is_subset(b)
+
+    assert s.pop_min() == .Some(0u8)
+    assert s.pop_max() == .Some(7u8)
+    assert s.is_empty()
+}
+
+test "scalar16 boundaries, range, pop, and algebra" {
+    let s: ScalarBitSet16 = ScalarBitSet16.new()
+    assert ScalarBitSet16.capacity() == 16u8
+    assert s.insert(0u8)
+    assert s.insert(7u8)
+    assert s.insert(8u8)
+    assert s.insert(15u8)
+    assert !s.insert(16u8)
+    assert !s.contains(16u8)
+    assert s.len() == 4u8
+    assert s.min() == .Some(0u8)
+    assert s.max() == .Some(15u8)
+
+    let r: ScalarBitSet16 = ScalarBitSet16.from_range(7u8, 16u8)
+    assert r.len() == 9u8
+    assert r.min() == .Some(7u8)
+    assert r.max() == .Some(15u8)
+    assert s.intersection(r).len() == 3u8
+    assert s.difference(r).into_raw() == 1u16
+    assert s.union(r).len() == 10u8
+    assert ScalarBitSet16.from_raw(0x8180u16).is_subset(s)
+
+    assert s.remove(8u8)
+    assert !s.remove(8u8)
+    assert s.pop_max() == .Some(15u8)
+    assert s.pop_min() == .Some(0u8)
+    assert s.pop_min() == .Some(7u8)
+    assert s.pop_max() is .None
+}
+
+test "scalar32 boundaries, range, pop, and algebra" {
+    let s: ScalarBitSet32 = ScalarBitSet32.new()
+    assert ScalarBitSet32.capacity() == 32u8
+    assert s.insert(0u8)
+    assert s.insert(15u8)
+    assert s.insert(16u8)
+    assert s.insert(31u8)
+    assert !s.insert(32u8)
+    assert !s.contains(32u8)
+    assert s.len() == 4u8
+    assert s.min() == .Some(0u8)
+    assert s.max() == .Some(31u8)
+
+    let full: ScalarBitSet32 = ScalarBitSet32.from_range(0u8, 32u8)
+    assert full.len() == 32u8
+    assert full.into_raw() == 0xFFFF_FFFFu32
+    assert s.is_subset(full)
+    assert full.difference(s).len() == 28u8
+
+    let seen: Vec<u8> = Vec.new()
+    s.for_each { b => seen.push(b) }
+    assert seen == [0u8, 15u8, 16u8, 31u8]
+
+    assert s.pop_min() == .Some(0u8)
+    assert s.pop_max() == .Some(31u8)
+    assert s.len() == 2u8
+    s.clear()
+    assert s.is_empty()
+}
+
+test "scalar64 boundaries, range, pop, and algebra" {
+    let s: ScalarBitSet64 = ScalarBitSet64.new()
+    assert ScalarBitSet64.capacity() == 64u8
+    assert s.insert(0u8)
+    assert s.insert(31u8)
+    assert s.insert(32u8)
+    assert s.insert(63u8)
+    assert !s.insert(64u8)
+    assert !s.contains(64u8)
+    assert s.len() == 4u8
+    assert s.min() == .Some(0u8)
+    assert s.max() == .Some(63u8)
+
+    let full: ScalarBitSet64 = ScalarBitSet64.from_range(0u8, 64u8)
+    assert full.len() == 64u8
+    assert full.into_raw() == std.u64.MAX
+    assert s.is_subset(full)
+    assert !full.is_subset(s)
+    assert s.union(ScalarBitSet64.from_range(0u8, 4u8)).len() == 7u8
+
+    assert s.pop_max() == .Some(63u8)
+    assert s.pop_min() == .Some(0u8)
+    assert s.pop_max() == .Some(32u8)
+    assert s.pop_min() == .Some(31u8)
+    assert s.pop_min() is .None
+}
+
+test "scalar128 cross-word boundaries, range, pop, and algebra" {
+    let s: ScalarBitSet128 = ScalarBitSet128.new()
+    assert ScalarBitSet128.capacity() == 128u8
+    assert s.is_empty()
+    assert !s.contains(128u8)
+    assert !s.insert(128u8)
+
+    // Test both words and the 63/64 boundary
+    assert s.insert(0u8)
+    assert s.insert(63u8)
+    assert s.insert(64u8)
+    assert s.insert(127u8)
+    assert s.len() == 4u8
+    assert s.min() == .Some(0u8)
+    assert s.max() == .Some(127u8)
+    let (lo, hi): (u64, u64) = s.into_raw()
+    assert lo == (1u64 | (1u64 << 63u64))
+    assert hi == (1u64 | (1u64 << 63u64))
+    assert ScalarBitSet128.from_raw(lo, hi) == s
+
+    let seen: Vec<u8> = Vec.new()
+    s.for_each { b => seen.push(b) }
+    assert seen == [0u8, 63u8, 64u8, 127u8]
+
+    let mid: ScalarBitSet128 = ScalarBitSet128.from_range(60u8, 68u8)
+    assert mid.len() == 8u8
+    assert mid.min() == .Some(60u8)
+    assert mid.max() == .Some(67u8)
+    assert s.intersection(mid).len() == 2u8
+    assert s.intersection(mid).contains(63u8)
+    assert s.intersection(mid).contains(64u8)
+
+    // Pop across hi -> lo transition and lo -> hi transition
+    let a: ScalarBitSet128 = s
+    assert a.pop_max() == .Some(127u8)
+    assert a.pop_max() == .Some(64u8)
+    assert a.pop_max() == .Some(63u8)
+    assert a.pop_max() == .Some(0u8)
+    assert a.pop_max() is .None
+
+    let b: ScalarBitSet128 = s
+    assert b.pop_min() == .Some(0u8)
+    assert b.pop_min() == .Some(63u8)
+    assert b.pop_min() == .Some(64u8)
+    assert b.pop_min() == .Some(127u8)
+    assert b.pop_min() is .None
+
+    // Only high word populated
+    let high_only: ScalarBitSet128 = ScalarBitSet128.new()
+    assert high_only.insert(100u8)
+    assert high_only.min() == .Some(100u8)
+    assert high_only.max() == .Some(100u8)
+    assert high_only.remove(100u8)
+    assert high_only.is_empty()
+}
+
+test "compound bitset boundaries, max tracking, clear, and to_vec" {
+    let s: CompoundBitSet = CompoundBitSet.new()
+    assert s.is_empty()
+    assert s.len() == 0u64
+    assert s.min() is .None
+    assert s.max() is .None
+    assert !s.contains(0u32)
+    assert !s.remove(1024u32)
+
+    let bits: [u32; 13] = [0u32, 7u32, 8u32, 15u32, 16u32, 31u32, 32u32, 63u32, 64u32, 127u32, 128u32, 255u32, 1024u32]
+    for b in bits {
+        assert s.insert(b)
+        assert !s.insert(b)
+    }
+    assert !s.is_empty()
+    assert s.len() == 13u64
+    assert s.min() == .Some(0u32)
+    assert s.max() == .Some(1024u32)
+    for b in bits {
+        assert s.contains(b)
+    }
+    assert !s.contains(1023u32)
+    assert !s.contains(1025u32)
+
+    let got: Vec<u32> = s.to_vec()
+    assert got.len() == 13u64
+    assert got[0] == 0u32
+    assert got[12] == 1024u32
+
+    // Remove current max and verify max recomputation across empty words
+    assert s.remove(1024u32)
+    assert s.max() == .Some(255u32)
+    assert s.pop_max() == .Some(255u32)
+    assert s.max() == .Some(128u32)
+    assert s.pop_min() == .Some(0u32)
+    assert s.min() == .Some(7u32)
+
+    s.clear()
+    assert s.is_empty()
+    assert s.len() == 0u64
+    assert s.max() is .None
+    assert s.min() is .None
+    assert s == CompoundBitSet.new()
+
+    // Ensure and with_capacity
+    let pre: CompoundBitSet = CompoundBitSet.with_capacity(500u64)
+    assert pre.is_empty()
+    assert pre.capacity() >= 500u64
+    pre.ensure(2000u32)
+    assert pre.capacity() > 2000u64
+    assert pre.is_empty()
+}
+
+test "compound bitset set algebra and for_each" {
+    let a: CompoundBitSet = CompoundBitSet.new()
+    let b: CompoundBitSet = CompoundBitSet.new()
+    let _ = a.insert(1u32)
+    let _ = a.insert(64u32)
+    let _ = a.insert(300u32)
+    let _ = b.insert(64u32)
+    let _ = b.insert(128u32)
+    let _ = b.insert(1024u32)
+
+    let u: CompoundBitSet = a.clone()
+    u.union_with(b)
+    assert u.to_vec() == [1u32, 64u32, 128u32, 300u32, 1024u32]
+    assert a.is_subset(u)
+    assert b.is_subset(u)
+    assert !u.is_subset(a)
+
+    let inter: CompoundBitSet = a.clone()
+    inter.intersect_with(b)
+    assert inter.to_vec() == [64u32]
+    assert inter.max() == .Some(64u32)
+    assert inter.is_subset(a)
+    assert inter.is_subset(b)
+
+    let diff: CompoundBitSet = u.clone()
+    diff.difference_with(b)
+    assert diff.to_vec() == [1u32, 300u32]
+    assert diff.max() == .Some(300u32)
+
+    let visited: Vec<u32> = Vec.new()
+    diff.for_each { x => visited.push(x) }
+    assert visited == [1u32, 300u32]
+}
+
+/// Zero-heap-allocation check for inline `HybridBitSet` operations.
+@budget(max_heap_allocs: 0)
+priv fn hybrid_inline_zero_alloc_probe() -> bool {
+    let h: HybridBitSet = HybridBitSet.new()
+    let ok1: bool = h.insert(0u32)
+    let ok2: bool = h.insert(63u32)
+    let ok3: bool = h.insert(64u32)
+    let ok4: bool = h.insert(127u32)
+    let o2: HybridBitSet = HybridBitSet.new()
+    let _ = o2.insert(64u32)
+    let _ = o2.insert(100u32)
+    h.union_with(o2)
+    let _ = h.remove(100u32)
+    ok1 && ok2 && ok3 && ok4 && h.is_inline() && h.len() == 4u64 && h.max() == .Some(127u32)
+}
+
+test "hybrid bitset inline fast path and automatic spill to heap" {
+    assert hybrid_inline_zero_alloc_probe()
+
+    let h: HybridBitSet = HybridBitSet.new()
+    assert h.is_inline()
+    assert h.is_empty()
+    assert h.insert(0u32)
+    assert h.insert(63u32)
+    assert h.insert(64u32)
+    assert h.insert(127u32)
+    assert h.is_inline()
+    assert h.len() == 4u64
+    assert h.min() == .Some(0u32)
+    assert h.max() == .Some(127u32)
+
+    // Inserting 128 triggers spill while preserving all prior inline bits
+    assert h.insert(128u32)
+    assert !h.is_inline()
+    assert h.len() == 5u64
+    assert h.contains(0u32)
+    assert h.contains(63u32)
+    assert h.contains(64u32)
+    assert h.contains(127u32)
+    assert h.contains(128u32)
+    assert h.max() == .Some(128u32)
+
+    assert h.insert(1024u32)
+    assert h.to_vec() == [0u32, 63u32, 64u32, 127u32, 128u32, 1024u32]
+
+    // Equality between inline and spilled sets holding identical bits
+    assert h.remove(1024u32)
+    assert h.remove(128u32)
+    assert !h.is_inline()
+
+    let inline_eq: HybridBitSet = HybridBitSet.new()
+    let _ = inline_eq.insert(0u32)
+    let _ = inline_eq.insert(63u32)
+    let _ = inline_eq.insert(64u32)
+    let _ = inline_eq.insert(127u32)
+    assert inline_eq.is_inline()
+    assert h == inline_eq
+    assert inline_eq == h
+    assert h.is_subset(inline_eq)
+    assert inline_eq.is_subset(h)
+}
+
+test "hybrid bitset mixed inline and heap set algebra" {
+    let small: HybridBitSet = HybridBitSet.new()
+    let _ = small.insert(5u32)
+    let _ = small.insert(120u32)
+
+    let large: HybridBitSet = HybridBitSet.new()
+    let _ = large.insert(120u32)
+    let _ = large.insert(255u32)
+    let _ = large.insert(1024u32)
+    assert small.is_inline()
+    assert !large.is_inline()
+
+    // Inline union with heap spills automatically
+    let u: HybridBitSet = small.clone()
+    u.union_with(large)
+    assert !u.is_inline()
+    assert u.to_vec() == [5u32, 120u32, 255u32, 1024u32]
+
+    // Inline intersect with heap stays inline
+    let inter_inline: HybridBitSet = small.clone()
+    inter_inline.intersect_with(large)
+    assert inter_inline.is_inline()
+    assert inter_inline.to_vec() == [120u32]
+
+    // Heap intersect with inline
+    let inter_heap: HybridBitSet = large.clone()
+    inter_heap.intersect_with(small)
+    assert inter_heap.to_vec() == [120u32]
+    assert inter_heap == inter_inline
+
+    // Inline difference with heap stays inline
+    let diff_inline: HybridBitSet = small.clone()
+    diff_inline.difference_with(large)
+    assert diff_inline.is_inline()
+    assert diff_inline.to_vec() == [5u32]
+
+    // Heap difference with inline
+    let diff_heap: HybridBitSet = large.clone()
+    diff_heap.difference_with(small)
+    assert diff_heap.to_vec() == [255u32, 1024u32]
+
+    // Pop min / pop max on both representations
+    assert diff_inline.pop_min() == .Some(5u32)
+    assert diff_inline.is_empty()
+    assert diff_heap.pop_max() == .Some(1024u32)
+    assert diff_heap.pop_min() == .Some(255u32)
+    assert diff_heap.is_empty()
+}
