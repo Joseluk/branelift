@@ -1,0 +1,340 @@
+/// Abstract syntax tree (AST) for parsed ISLE source files.
+namespace branelift_isle
+
+/// An identifier (type, term, variant, field, constant, or variable) with source position.
+@derive(Eq, Hash, Show)
+pub struct Ident {
+    pub name: str,
+    pub pos: Pos,
+}
+
+/// Construct an `Ident` with name and position.
+pub fn Ident.new(move name: str, pos: Pos) -> Ident {
+    Ident { name, pos }
+}
+
+/// One top-level form in an ISLE source file.
+@derive(Eq, Show)
+pub enum Def {
+    Pragma { pub def: PragmaDef },
+    Type { pub def: TypeDef },
+    Decl { pub def: DeclDef },
+    Rule { pub def: RuleDef },
+    Extractor { pub def: ExtractorDef },
+    Extern { pub def: ExternDef },
+    Convert { pub def: ConvertDef },
+}
+
+/// A `(pragma <ident>)` top-level directive.
+@derive(Eq, Show)
+pub struct PragmaDef {
+    pub name: Ident,
+    pub pos: Pos,
+}
+
+/// A `(type ...)` top-level type declaration.
+@derive(Eq, Show)
+pub struct TypeDef {
+    pub name: Ident,
+    pub is_extern: bool,
+    pub is_nodebug: bool,
+    pub ty: TypeValue,
+    pub pos: Pos,
+}
+
+/// Body of a `(type ...)` definition: primitive, enum, or struct.
+@derive(Eq, Show)
+pub enum TypeValue {
+    Primitive { pub ident: Ident, pub pos: Pos },
+    Enum { pub variants: Vec<Variant>, pub pos: Pos },
+    Struct { pub fields: FieldList, pub pos: Pos },
+}
+
+/// One variant inside an `(enum ...)` declaration.
+@derive(Eq, Show)
+pub struct Variant {
+    pub name: Ident,
+    pub fields: FieldList,
+    pub pos: Pos,
+}
+
+/// Return the qualified `EnumName.VariantName` identifier.
+pub fn Variant.full_name(enum_name: Ident, variant_name: Ident) -> Ident {
+    let full = "${enum_name.name}.${variant_name.name}"
+    Ident { name: move full, pos: variant_name.pos }
+}
+
+/// Field layout of a struct or enum variant: unit, named struct fields, or tuple fields.
+@derive(Eq, Show)
+pub enum FieldList {
+    Unit,
+    Struct { pub fields: Vec<StructField>, pub pos: Pos },
+    Tuple { pub fields: Vec<TupleField>, pub pos: Pos },
+}
+
+/// One named `(field_name FieldType)` field.
+@derive(Eq, Show)
+pub struct StructField {
+    pub name: Ident,
+    pub ty: Ident,
+    pub pos: Pos,
+}
+
+/// One positional tuple field.
+@derive(Eq, Show)
+pub struct TupleField {
+    pub index: u32,
+    pub ty: Ident,
+    pub pos: Pos,
+}
+
+/// A `(decl [pure] [multi] [partial] [rec] name (arg_tys...) ret_ty)` term declaration.
+@derive(Eq, Show)
+pub struct DeclDef {
+    pub term: Ident,
+    pub arg_tys: Vec<Ident>,
+    pub ret_ty: Ident,
+    pub pure: bool,
+    pub multi: bool,
+    pub partial: bool,
+    pub rec: bool,
+    pub pos: Pos,
+}
+
+/// A `(rule [name] [prio] pattern (if-let ...)* expr)` rewrite rule.
+@derive(Eq, Show)
+pub struct RuleDef {
+    pub name: Option<Ident>,
+    pub prio: Option<i64>,
+    pub pattern: Pattern,
+    pub iflets: Vec<IfLet>,
+    pub expr: Expr,
+    pub pos: Pos,
+}
+
+/// A `(if-let pattern expr)` or desugared `(if expr)` guard inside a rule.
+@derive(Eq, Show)
+pub struct IfLet {
+    pub pattern: Pattern,
+    pub expr: Expr,
+    pub pos: Pos,
+}
+
+/// An `(extractor (term args...) template_pattern)` extractor macro definition.
+@derive(Eq, Show)
+pub struct ExtractorDef {
+    pub term: Ident,
+    pub args: Vec<Ident>,
+    pub template: Pattern,
+    pub pos: Pos,
+}
+
+/// An `(extern ...)` binding attaching external Blood functions or constants to ISLE terms.
+@derive(Eq, Show)
+pub enum ExternDef {
+    Constructor {
+        pub term: Ident,
+        pub func: Ident,
+        pub pos: Pos,
+    },
+    Extractor {
+        pub term: Ident,
+        pub func: Ident,
+        pub infallible: bool,
+        pub pos: Pos,
+    },
+    Const {
+        pub name: Ident,
+        pub ty: Ident,
+        pub pos: Pos,
+    },
+}
+
+/// A `(convert inner_ty outer_ty term)` implicit coercion declaration.
+@derive(Eq, Show)
+pub struct ConvertDef {
+    pub inner_ty: Ident,
+    pub outer_ty: Ident,
+    pub term: Ident,
+    pub pos: Pos,
+}
+
+/// A left-hand-side match pattern.
+@derive(Eq, Show)
+pub enum Pattern {
+    /// Variable binding or equality check against an already-bound variable.
+    Var { pub var: Ident, pub pos: Pos },
+    /// `var @ subpat`: bind `var` and also match `subpat`.
+    BindPattern { pub var: Ident, pub subpat: Pattern, pub pos: Pos },
+    /// Wildcard `_`.
+    Wildcard { pub pos: Pos },
+    /// Boolean literal `true` / `false`.
+    ConstBool { pub val: bool, pub pos: Pos },
+    /// Integer literal.
+    ConstInt { pub val: IntLit, pub pos: Pos },
+    /// External constant `$CONST`.
+    ConstPrim { pub val: Ident, pub pos: Pos },
+    /// Term or enum variant match `(sym args...)`.
+    Term { pub sym: Ident, pub args: Vec<Pattern>, pub pos: Pos },
+    /// Conjunction `(and subpats...)`.
+    And { pub subpats: Vec<Pattern>, pub pos: Pos },
+    /// Internal placeholder for extractor macro expansion.
+    MacroArg { pub index: u32, pub pos: Pos },
+}
+
+/// Return the source position of a pattern.
+pub fn Pattern.pos(p: Pattern) -> Pos {
+    match p {
+        .Var { pos, .. } => pos,
+        .BindPattern { pos, .. } => pos,
+        .Wildcard { pos } => pos,
+        .ConstBool { pos, .. } => pos,
+        .ConstInt { pos, .. } => pos,
+        .ConstPrim { pos, .. } => pos,
+        .Term { pos, .. } => pos,
+        .And { pos, .. } => pos,
+        .MacroArg { pos, .. } => pos,
+    }
+}
+
+/// Return the root term identifier if `p` is a `Pattern.Term`.
+pub fn Pattern.root_term(p: Pattern) -> Option<view Ident> {
+    match p {
+        .Term { sym, .. } => .Some(sym),
+        _ => .None,
+    }
+}
+
+/// Find the index of `name` in `macro_args`, if present.
+priv fn find_macro_arg(macro_args: Vec<Ident>, name: str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < macro_args.len() {
+        if macro_args[i].name == name {
+            return .Some(i.to_u32())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Replace references to `macro_args` in `p` with `Pattern.MacroArg` slots.
+pub fn Pattern.to_macro_template(p: Pattern, macro_args: Vec<Ident>) -> Pattern {
+    match p {
+        .Var { var, pos } => {
+            if find_macro_arg(macro_args, var.name) is .Some(idx) {
+                .MacroArg { index: idx, pos }
+            } else {
+                .Var { var: var.clone(), pos }
+            }
+        },
+        .BindPattern { var, subpat, pos } => {
+            let is_wild = subpat is .Wildcard { .. }
+            if is_wild {
+                if find_macro_arg(macro_args, var.name) is .Some(idx) {
+                    return .MacroArg { index: idx, pos }
+                }
+            }
+            .BindPattern {
+                var: var.clone(),
+                subpat: subpat.to_macro_template(macro_args),
+                pos,
+            }
+        },
+        .And { subpats, pos } => {
+            let out: Vec<Pattern> = []
+            for sp in subpats {
+                out.push(sp.to_macro_template(macro_args))
+            }
+            .And { subpats: move out, pos }
+        },
+        .Term { sym, args, pos } => {
+            let out: Vec<Pattern> = []
+            for a in args {
+                out.push(a.to_macro_template(macro_args))
+            }
+            .Term { sym: sym.clone(), args: move out, pos }
+        },
+        .Wildcard { pos } => .Wildcard { pos },
+        .ConstBool { val, pos } => .ConstBool { val, pos },
+        .ConstInt { val, pos } => .ConstInt { val, pos },
+        .ConstPrim { val, pos } => .ConstPrim { val: val.clone(), pos },
+        .MacroArg { index, pos } => .MacroArg { index, pos },
+    }
+}
+
+/// Substitute `Pattern.MacroArg` slots in `p` with concrete `macro_args` patterns.
+pub fn Pattern.subst_macro_args(p: Pattern, macro_args: Vec<Pattern>) -> Option<Pattern> {
+    match p {
+        .BindPattern { var, subpat, pos } => {
+            let .Some(s) = subpat.subst_macro_args(macro_args) else { return .None }
+            .Some(.BindPattern { var: var.clone(), subpat: move s, pos })
+        },
+        .And { subpats, pos } => {
+            let out: Vec<Pattern> = []
+            for sp in subpats {
+                let .Some(s) = sp.subst_macro_args(macro_args) else { return .None }
+                out.push(move s)
+            }
+            .Some(.And { subpats: move out, pos })
+        },
+        .Term { sym, args, pos } => {
+            let out: Vec<Pattern> = []
+            for a in args {
+                let .Some(s) = a.subst_macro_args(macro_args) else { return .None }
+                out.push(move s)
+            }
+            .Some(.Term { sym: sym.clone(), args: move out, pos })
+        },
+        .MacroArg { index, .. } => {
+            let idx = index.to_u64()
+            if idx < macro_args.len() {
+                .Some(macro_args[idx].clone())
+            } else {
+                .None
+            }
+        },
+        .Var { var, pos } => .Some(.Var { var: var.clone(), pos }),
+        .Wildcard { pos } => .Some(.Wildcard { pos }),
+        .ConstBool { val, pos } => .Some(.ConstBool { val, pos }),
+        .ConstInt { val, pos } => .Some(.ConstInt { val, pos }),
+        .ConstPrim { val, pos } => .Some(.ConstPrim { val: val.clone(), pos }),
+    }
+}
+
+/// A right-hand-side expression.
+@derive(Eq, Show)
+pub enum Expr {
+    /// Term or enum variant construction `(sym args...)`.
+    Term { pub sym: Ident, pub args: Vec<Expr>, pub pos: Pos },
+    /// Reference to a bound variable.
+    Var { pub name: Ident, pub pos: Pos },
+    /// Boolean literal `true` / `false`.
+    ConstBool { pub val: bool, pub pos: Pos },
+    /// Integer literal.
+    ConstInt { pub val: IntLit, pub pos: Pos },
+    /// External constant `$CONST`.
+    ConstPrim { pub val: Ident, pub pos: Pos },
+    /// Local bindings `(let ((var ty val) ...) body)`.
+    Let { pub defs: Vec<LetDef>, pub body: Expr, pub pos: Pos },
+}
+
+/// Return the source position of an expression.
+pub fn Expr.pos(e: Expr) -> Pos {
+    match e {
+        .Term { pos, .. } => pos,
+        .Var { pos, .. } => pos,
+        .ConstBool { pos, .. } => pos,
+        .ConstInt { pos, .. } => pos,
+        .ConstPrim { pos, .. } => pos,
+        .Let { pos, .. } => pos,
+    }
+}
+
+/// One `(var ty val)` local binding inside a `(let ...)` expression.
+@derive(Eq, Show)
+pub struct LetDef {
+    pub var: Ident,
+    pub ty: Ident,
+    pub val: Expr,
+    pub pos: Pos,
+}

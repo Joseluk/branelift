@@ -1,0 +1,8 @@
+/// `branelift-isle`: ISLE term-rewriting compiler targeting Blood, ported from `cranelift-isle`.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_isle"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

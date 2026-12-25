@@ -1,0 +1,515 @@
+/// Decision-tree (`RuleTrie`) compiler converting a `RuleSet` into sequential control flow.
+namespace branelift_isle
+
+/// Compiled decision tree for a single root term.
+pub struct RuleTrie {
+    pub term: TermId,
+    pub ruleset: RuleSet,
+    pub root: TrieBlock,
+}
+
+/// A sequential block of decision-tree steps; falling through one step tries the next.
+pub struct TrieBlock {
+    pub steps: Vec<TrieStep>,
+}
+
+/// One step in a `TrieBlock`: evaluate `bind_order` bindings, then execute `check`.
+pub struct TrieStep {
+    pub bind_order: Vec<BindingId>,
+    pub check: TrieCheck,
+}
+
+/// Control-flow node in a compiled `RuleTrie`.
+pub enum TrieCheck {
+    /// Dispatch `source` across mutually exclusive pattern `arms`.
+    Match {
+        pub source: BindingId,
+        pub arms: Vec<TrieArm>,
+    },
+    /// Test equality `a == b`, executing `body` if equal.
+    Equal {
+        pub a: BindingId,
+        pub b: BindingId,
+        pub body: TrieBlock,
+    },
+    /// Iterate over multi-extractor/constructor results in `result`, running `body` per item.
+    Loop {
+        pub result: BindingId,
+        pub body: TrieBlock,
+    },
+    /// Rule matched: return `result`.
+    Return {
+        pub pos: Pos,
+        pub rule_name: Option<Sym>,
+        pub result: BindingId,
+    },
+}
+
+/// One pattern arm inside `TrieCheck.Match`.
+pub struct TrieArm {
+    pub constraint: Constraint,
+    pub bindings: Vec<Option<BindingId>>,
+    pub body: TrieBlock,
+}
+
+/// Lifecycle state of a binding site during decision-tree construction.
+@derive(Copy, Eq, Ord, Show)
+priv enum BState {
+    Unavailable,
+    Available,
+    Emitted,
+    Matched,
+}
+
+/// Candidate control-flow split evaluated when partitioning a rule subset.
+@derive(Copy, Eq, Hash, Ord, Show)
+priv enum Candidate {
+    Match { pub source: BindingId },
+    Equal { pub a: BindingId, pub b: BindingId },
+    Loop { pub source: BindingId },
+}
+
+/// Compile a normalized `RuleSet` into a compact, priority-respecting `RuleTrie`.
+pub fn compile_rule_trie(move ruleset: RuleSet, is_multi: bool) -> RuleTrie {
+    let states: Vec<BState> = []
+    let i: u64 = 0u64
+    while i < ruleset.bindings.len() {
+        states.push(.Unavailable)
+        i = i + 1u64
+    }
+    refresh_available(ruleset, mut states)
+    let order: Vec<u64> = []
+    let ri: u64 = 0u64
+    while ri < ruleset.rules.len() {
+        order.push(ri)
+        ri = ri + 1u64
+    }
+    let known_eq = DisjointSets.new()
+    let root = build_block(ruleset, is_multi, move order, states, known_eq)
+    RuleTrie {
+        term: ruleset.term,
+        ruleset,
+        root,
+    }
+}
+
+/// Mark any binding whose prerequisites are all at least `Available` as `Available`.
+priv fn refresh_available(rs: RuleSet, mut states: Vec<BState>) {
+    let changed = true
+    while changed {
+        changed = false
+        let i: u64 = 0u64
+        while i < rs.bindings.len() {
+            if states[i] == .Unavailable {
+                let b = rs.bindings[i]
+                let can_avail = match b {
+                    .MatchVariant { .. } => false,
+                    .ExtractStruct { .. } => false,
+                    .MatchSome { .. } => false,
+                    .Iterator { .. } => false,
+                    _ => {
+                        for s in b.sources() {
+                            if states[s.index.to_u64()] == .Unavailable {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                    },
+                }
+                if can_avail {
+                    states[i] = .Available
+                    changed = true
+                }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+/// Collect the topological bind order of un-emitted bindings needed to materialize `target`.
+priv fn collect_bind_order(
+    rs: RuleSet,
+    mut states: Vec<BState>,
+    target: BindingId,
+    mut out: Vec<BindingId>,
+) {
+    let idx = target.index.to_u64()
+    if states[idx] == .Emitted || states[idx] == .Matched {
+        return
+    }
+    let b = rs.bindings[idx]
+    for s in b.sources() {
+        collect_bind_order(rs, mut states, s, mut out)
+    }
+    if states[idx] != .Emitted && states[idx] != .Matched {
+        states[idx] = .Emitted
+        if !(b is .Argument { .. }) {
+            out.push(target)
+        }
+    }
+}
+
+/// Partition `indices` by `cand` while respecting rule priority (selected.prio >= max_deferred_prio).
+priv fn partition_by_candidate(
+    rs: RuleSet,
+    indices: Vec<u64>,
+    cand: Candidate,
+) -> (Vec<u64>, Vec<u64>) {
+    let matched: Vec<u64> = []
+    let unmatched: Vec<u64> = []
+    for idx in indices {
+        let r = rs.rules[idx]
+        let ok = match cand {
+            .Match { source } => r.get_constraint(source).is_some(),
+            .Equal { a, b } => r.equals.in_same_set(a, b),
+            .Loop { source } => r.iterators.contains(source),
+        }
+        if ok {
+            matched.push(idx)
+        } else {
+            unmatched.push(idx)
+        }
+    }
+    if unmatched.is_empty() {
+        return (matched, unmatched)
+    }
+    let max_def = rs.rules[unmatched[0u64]].prio
+    let ui: u64 = 1u64
+    while ui < unmatched.len() {
+        let p = rs.rules[unmatched[ui]].prio
+        if p > max_def {
+            max_def = p
+        }
+        ui = ui + 1u64
+    }
+    let selected: Vec<u64> = []
+    for idx in matched {
+        if rs.rules[idx].prio >= max_def {
+            selected.push(idx)
+        } else {
+            unmatched.push(idx)
+        }
+    }
+    (selected, unmatched)
+}
+
+/// Check whether `r` has all constraints, equalities, and iterators satisfied in the current state.
+priv fn is_rule_ready(
+    r: TrieRule,
+    states: Vec<BState>,
+    known_eq: DisjointSets,
+    rs: RuleSet,
+) -> bool {
+    let ckeys = r.constraints.keys_view()
+    for bid in ckeys {
+        if states[bid.index.to_u64()] != .Matched {
+            return false
+        }
+    }
+    for pair in r.equals.canonical_pairs() {
+        if !known_eq.in_same_set(pair.0, pair.1) {
+            return false
+        }
+    }
+    for iter_src in r.iterators {
+        if rs.find_binding(.Iterator { source: iter_src }) is .Some(ib) {
+            if states[ib.index.to_u64()] != .Emitted && states[ib.index.to_u64()] != .Matched {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Gather all currently available control-flow candidates relevant to `order`.
+priv fn gather_candidates(
+    rs: RuleSet,
+    order: Vec<u64>,
+    states: Vec<BState>,
+    known_eq: DisjointSets,
+) -> Vec<Candidate> {
+    let seen: Set<Candidate> = Set.new()
+    let out: Vec<Candidate> = []
+    for idx in order {
+        let r = rs.rules[idx]
+        let ckeys = r.constraints.keys_view()
+        for bid in ckeys {
+            let st = states[bid.index.to_u64()]
+            if st == .Available || st == .Emitted {
+                let c: Candidate = .Match { source: bid }
+                if !seen.contains(c) {
+                    seen.insert(c)
+                    out.push(c)
+                }
+            }
+        }
+        for pair in r.equals.canonical_pairs() {
+            let a = pair.0
+            let b = pair.1
+            if !known_eq.in_same_set(a, b) {
+                let sa = states[a.index.to_u64()]
+                let sb = states[b.index.to_u64()]
+                if sa != .Unavailable && sb != .Unavailable {
+                    let c: Candidate = .Equal { a, b }
+                    if !seen.contains(c) {
+                        seen.insert(c)
+                        out.push(c)
+                    }
+                }
+            }
+        }
+        for iter_src in r.iterators {
+            let st = states[iter_src.index.to_u64()]
+            if st != .Unavailable {
+                let already = match rs.find_binding(.Iterator { source: iter_src }) {
+                    .Some(ib) => states[ib.index.to_u64()] != .Unavailable,
+                    .None => false,
+                }
+                if !already {
+                    let c: Candidate = .Loop { source: iter_src }
+                    if !seen.contains(c) {
+                        seen.insert(c)
+                        out.push(c)
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Return whether binding `target` is referenced anywhere by the rules in `indices`.
+priv fn binding_used_in_rules(rs: RuleSet, indices: Vec<u64>, target: BindingId) -> bool {
+    let needed: Set<BindingId> = Set.new()
+    let stack: Vec<BindingId> = []
+    for idx in indices {
+        let r = rs.rules[idx]
+        stack.push(r.result)
+        for imp in r.impure {
+            stack.push(imp)
+        }
+        let ckeys = r.constraints.keys_view()
+        for bid in ckeys {
+            stack.push(bid)
+        }
+        for pair in r.equals.canonical_pairs() {
+            stack.push(pair.0)
+            stack.push(pair.1)
+        }
+        for it in r.iterators {
+            stack.push(it)
+        }
+    }
+    while !stack.is_empty() {
+        let last = stack.len() - 1u64
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur == target {
+            return true
+        }
+        if needed.contains(cur) {
+            continue
+        }
+        needed.insert(cur)
+        for s in rs.bindings[cur.index.to_u64()].sources() {
+            stack.push(s)
+        }
+    }
+    false
+}
+
+/// Recursively partition `order` into a `TrieBlock`.
+priv fn build_block(
+    rs: RuleSet,
+    is_multi: bool,
+    move initial_order: Vec<u64>,
+    initial_states: Vec<BState>,
+    known_eq: DisjointSets,
+) -> TrieBlock {
+    let steps: Vec<TrieStep> = []
+    let remaining = initial_order
+    let states = initial_states.clone()
+
+    while !remaining.is_empty() {
+        // First check if the highest-priority remaining rule is completely ready to return.
+        let best_ready_pos: Option<u64> = .None
+        let max_prio = rs.rules[remaining[0u64]].prio
+        let ri: u64 = 1u64
+        while ri < remaining.len() {
+            let p = rs.rules[remaining[ri]].prio
+            if p > max_prio {
+                max_prio = p
+            }
+            ri = ri + 1u64
+        }
+        let ki: u64 = 0u64
+        while ki < remaining.len() {
+            let r = rs.rules[remaining[ki]]
+            if r.prio == max_prio && is_rule_ready(r, states, known_eq, rs) {
+                best_ready_pos = .Some(ki)
+                break
+            }
+            ki = ki + 1u64
+        }
+        if best_ready_pos is .Some(pos_idx) {
+            let ridx = remaining[pos_idx]
+            let r = rs.rules[ridx]
+            let step_states = states.clone()
+            let bind_order: Vec<BindingId> = []
+            for imp in r.impure {
+                collect_bind_order(rs, mut step_states, imp, mut bind_order)
+            }
+            collect_bind_order(rs, mut step_states, r.result, mut bind_order)
+            steps.push(TrieStep {
+                bind_order: move bind_order,
+                check: .Return {
+                    pos: r.pos,
+                    rule_name: r.name,
+                    result: r.result,
+                },
+            })
+            if !is_multi {
+                break
+            }
+            let next_rem: Vec<u64> = []
+            let j: u64 = 0u64
+            while j < remaining.len() {
+                if j != pos_idx {
+                    next_rem.push(remaining[j])
+                }
+                j = j + 1u64
+            }
+            remaining = move next_rem
+            continue
+        }
+
+        // Otherwise pick the highest-scoring priority-valid control-flow candidate.
+        let cands = gather_candidates(rs, remaining, states, known_eq)
+        let best_cand: Option<Candidate> = .None
+        let best_count: u64 = 0u64
+        let best_emitted = false
+        for cand in cands {
+            let part = partition_by_candidate(rs, remaining, cand)
+            let cnt = part.0.len()
+            if cnt == 0u64 {
+                continue
+            }
+            let emitted = match cand {
+                .Match { source } => states[source.index.to_u64()] == .Emitted,
+                .Equal { a, b } => {
+                    states[a.index.to_u64()] == .Emitted && states[b.index.to_u64()] == .Emitted
+                },
+                .Loop { source } => states[source.index.to_u64()] == .Emitted,
+            }
+            let better = best_cand.is_none()
+                || cnt > best_count
+                || (cnt == best_count && emitted && !best_emitted)
+            if better {
+                best_cand = .Some(cand)
+                best_count = cnt
+                best_emitted = emitted
+            }
+        }
+
+        let .Some(chosen) = best_cand else {
+            break
+        }
+        let part = partition_by_candidate(rs, remaining, chosen)
+        let selected = part.0
+        let deferred = part.1
+        let bind_order: Vec<BindingId> = []
+
+        match chosen {
+            .Match { source } => {
+                collect_bind_order(rs, mut states, source, mut bind_order)
+                let arms = build_match_arms(rs, is_multi, source, selected, states, known_eq)
+                steps.push(TrieStep {
+                    bind_order: move bind_order,
+                    check: .Match { source, arms: move arms },
+                })
+            },
+            .Equal { a, b } => {
+                collect_bind_order(rs, mut states, a, mut bind_order)
+                collect_bind_order(rs, mut states, b, mut bind_order)
+                let sub_eq = known_eq.clone()
+                sub_eq.merge(a, b)
+                let body = build_block(rs, is_multi, move selected, states, sub_eq)
+                steps.push(TrieStep {
+                    bind_order: move bind_order,
+                    check: .Equal { a, b, body: move body },
+                })
+            },
+            .Loop { source } => {
+                collect_bind_order(rs, mut states, source, mut bind_order)
+                let iter_b = match rs.find_binding(.Iterator { source }) {
+                    .Some(ib) => ib,
+                    .None => source,
+                }
+                let sub_states = states.clone()
+                sub_states[iter_b.index.to_u64()] = .Emitted
+                refresh_available(rs, mut sub_states)
+                let body = build_block(rs, is_multi, move selected, sub_states, known_eq)
+                steps.push(TrieStep {
+                    bind_order: move bind_order,
+                    check: .Loop { result: iter_b, body: move body },
+                })
+            },
+        }
+        remaining = move deferred
+    }
+
+    TrieBlock { steps }
+}
+
+priv fn build_match_arms(
+    rs: RuleSet,
+    is_multi: bool,
+    source: BindingId,
+    selected: Vec<u64>,
+    states: Vec<BState>,
+    known_eq: DisjointSets,
+) -> Vec<TrieArm> {
+    let distinct: Vec<Constraint> = []
+    for idx in selected {
+        if rs.rules[idx].get_constraint(source) is .Some(c) {
+            if !distinct.contains(c) {
+                distinct.push(c)
+            }
+        }
+    }
+    distinct.sort()
+    let arms: Vec<TrieArm> = []
+    for c in distinct {
+        let arm_rules: Vec<u64> = []
+        for idx in selected {
+            if rs.rules[idx].get_constraint(source) is .Some(rc) && rc == c {
+                arm_rules.push(idx)
+            }
+        }
+        let sub_states = states.clone()
+        sub_states[source.index.to_u64()] = .Matched
+        let arm_bindings: Vec<Option<BindingId>> = []
+        for pb in c.bindings_for(source) {
+            if rs.find_binding(pb) is .Some(bid) {
+                sub_states[bid.index.to_u64()] = .Emitted
+                if binding_used_in_rules(rs, arm_rules, bid) {
+                    arm_bindings.push(.Some(bid))
+                } else {
+                    arm_bindings.push(.None)
+                }
+            } else {
+                arm_bindings.push(.None)
+            }
+        }
+        refresh_available(rs, mut sub_states)
+        let body = build_block(rs, is_multi, move arm_rules, sub_states, known_eq)
+        arms.push(TrieArm {
+            constraint: c,
+            bindings: move arm_bindings,
+            body: move body,
+        })
+    }
+    arms
+}

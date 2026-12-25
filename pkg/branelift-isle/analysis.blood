@@ -1,0 +1,119 @@
+/// Rule overlap, shadowing, and recursion-cycle analysis for compiled ISLE rule sets.
+namespace branelift_isle
+
+/// Check every non-multi `RuleSet` for same-priority overlaps and shadowed rules.
+pub fn check_overlaps_and_shadowing(sets: Vec<RuleSet>, termenv: TermEnv) fails { IsleError } {
+    for rs in sets {
+        if termenv.terms[rs.term.index.to_u64()].is_multi() {
+            continue
+        }
+        let n = rs.rules.len()
+        let i: u64 = 0u64
+        while i < n {
+            let j = i + 1u64
+            while j < n {
+                let a = rs.rules[i]
+                let b = rs.rules[j]
+                if a.may_overlap(b) is .Yes { subset } {
+                    if a.prio == b.prio {
+                        fail IsleError.overlap(
+                            "rules have the same priority (${a.prio}) and overlap on some input",
+                            [a.pos, b.pos],
+                        )
+                    } else if subset {
+                        let a_is_hi = a.prio > b.prio
+                        let hi_total = if a_is_hi { a.total_constraints() } else { b.total_constraints() }
+                        let lo_total = if a_is_hi { b.total_constraints() } else { a.total_constraints() }
+                        let lo_pos = if a_is_hi { b.pos } else { a.pos }
+                        if hi_total <= lo_total {
+                            fail IsleError.unreachable_rule(
+                                lo_pos,
+                                "rule is shadowed by a more general higher-priority rule",
+                            )
+                        }
+                    }
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+/// Check that every term participating in a recursion cycle has the `rec` modifier.
+pub fn check_recursion(sets: Vec<RuleSet>, termenv: TermEnv) fails { IsleError } {
+    let edges: Map<TermId, Vec<TermId>> = Map.new()
+    for rs in sets {
+        let deps: Vec<TermId> = []
+        for b in rs.bindings {
+            match b {
+                .Constructor { term, .. } => {
+                    if !deps.contains(term) {
+                        deps.push(term)
+                    }
+                },
+                .Extractor { term, .. } => {
+                    if !deps.contains(term) {
+                        deps.push(term)
+                    }
+                },
+                _ => {},
+            }
+        }
+        edges.insert(rs.term, move deps)
+    }
+    // 0 = unvisited, 1 = visiting, 2 = visited
+    let state: Map<TermId, u8> = Map.new()
+    let path: Vec<TermId> = []
+    for rs in sets {
+        dfs_cycle(rs.term, edges, mut state, mut path, termenv)?
+    }
+}
+
+priv fn dfs_cycle(
+    node: TermId,
+    edges: Map<TermId, Vec<TermId>>,
+    mut state: Map<TermId, u8>,
+    mut path: Vec<TermId>,
+    termenv: TermEnv,
+) fails { IsleError } {
+    if state.get_view(node) is .Some(st) {
+        let s = st.to_owned()
+        if s == 2u8 {
+            return
+        }
+        if s == 1u8 {
+            let i: u64 = 0u64
+            while i < path.len() {
+                if path[i] == node {
+                    let k = i
+                    while k < path.len() {
+                        let t = termenv.terms[path[k].index.to_u64()]
+                        if !t.is_recursive() {
+                            fail IsleError.recursion(
+                                t.decl_pos,
+                                "term is recursive without the 'rec' modifier",
+                            )
+                        }
+                        k = k + 1u64
+                    }
+                    return
+                }
+                i = i + 1u64
+            }
+            return
+        }
+    }
+    state.insert(node, 1u8)
+    path.push(node)
+    if edges.get_view(node) is .Some(deps) {
+        let di: u64 = 0u64
+        while di < deps.len() {
+            dfs_cycle(deps[di], edges, mut state, mut path, termenv)?
+            di = di + 1u64
+        }
+    }
+    let last = path.len() - 1u64
+    path.truncate(last)
+    state.insert(node, 2u8)
+}

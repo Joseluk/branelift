@@ -1,0 +1,523 @@
+/// Rule type checking, extractor macro expansion, and implicit converter insertion.
+namespace branelift_isle
+
+/// Maximum nested extractor macro expansion depth to guard against cyclic macros.
+priv const MAX_MACRO_DEPTH: u32 = 64u32
+
+/// Type-check all `(rule ...)` definitions and populate `env.rules`.
+priv fn check_all_rules(mut tyenv: TypeEnv, mut env: TermEnv, defs: Vec<Def>) fails { IsleError } {
+    // First mark all root terms that have rules as having an internal constructor.
+    for def in defs {
+        if def is .Rule { def: r } {
+            let .Some(root_ident) = r.pattern.root_term() else {
+                fail IsleError.type_err(r.pos, "rule LHS must be a term pattern '(term ...)'")
+            }
+            let .Some(root_tid) = env.lookup_term(tyenv, root_ident.name) else {
+                fail IsleError.type_err(root_ident.pos, "unknown root term '${root_ident.name}' in rule")
+            }
+            let idx = root_tid.index.to_u64()
+            match env.terms[idx].kind {
+                .Decl { constructor_kind, .. } => {
+                    match constructor_kind {
+                        .None => set_constructor_kind(mut env.terms[idx], .Internal),
+                        .Some(.Internal) => {},
+                        .Some(.External { .. }) => {
+                            fail IsleError.type_err(
+                                r.pos,
+                                "cannot define rule for term '${root_ident.name}' which already has an extern constructor",
+                            )
+                        },
+                    }
+                },
+                _ => {
+                    fail IsleError.type_err(
+                        r.pos,
+                        "cannot define rule for non-decl term '${root_ident.name}'",
+                    )
+                },
+            }
+        }
+    }
+
+    // Now type-check each rule's LHS, if-let guards, and RHS.
+    for def in defs {
+        if def is .Rule { def: r } {
+            let srule = check_single_rule(mut tyenv, env, r)?
+            env.rules.push(move srule)
+        }
+    }
+}
+
+priv fn check_single_rule(
+    mut tyenv: TypeEnv,
+    env: TermEnv,
+    r: RuleDef,
+) -> SemaRule fails { IsleError } {
+    let .Term { sym: root_ident, args: root_args, pos: root_pos } = r.pattern else {
+        fail IsleError.type_err(r.pos, "rule LHS must be a term pattern")
+    }
+    let .Some(root_tid) = env.lookup_term(tyenv, root_ident.name) else {
+        fail IsleError.type_err(root_ident.pos, "unknown root term '${root_ident.name}'")
+    }
+    let root_term = env.terms[root_tid.index.to_u64()]
+    let expected_arg_tys = root_term.arg_tys().clone()
+    let expected_ret_ty = root_term.ret_ty()
+    if root_args.len() != expected_arg_tys.len() {
+        fail IsleError.type_err(
+            root_pos,
+            "rule for '${root_ident.name}' expects ${expected_arg_tys.len()} args, got ${root_args.len()}",
+        )
+    }
+
+    let scope = scope_new()
+    let checked_args: Vec<SemaPattern> = []
+    let i: u64 = 0u64
+    while i < root_args.len() {
+        let p = check_pattern(mut tyenv, env, mut scope, root_args[i], expected_arg_tys[i], 0u32)?
+        checked_args.push(move p)
+        i = i + 1u64
+    }
+
+    let checked_iflets: Vec<SemaIfLet> = []
+    for il in r.iflets {
+        let cil = check_iflet(mut tyenv, env, mut scope, il)?
+        checked_iflets.push(move cil)
+    }
+
+    let rhs = check_expr(mut tyenv, env, mut scope, r.expr, expected_ret_ty)?
+    let rule_name: Option<Sym> = match r.name {
+        .Some(id) => .Some(tyenv.intern_sym(id.name)),
+        .None => .None,
+    }
+    let prio = match r.prio {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    SemaRule {
+        id: RuleId { index: env.rules.len().to_u32() },
+        name: rule_name,
+        prio,
+        root_term: root_tid,
+        args: move checked_args,
+        iflets: move checked_iflets,
+        rhs: move rhs,
+        vars: move scope.vars,
+        pos: r.pos,
+    }
+}
+
+priv fn check_iflet(
+    mut tyenv: TypeEnv,
+    env: TermEnv,
+    mut scope: RuleScope,
+    il: IfLet,
+) -> SemaIfLet fails { IsleError } {
+    let inferred = infer_expr_type(tyenv, env, scope, il.expr)
+    let expr_ty = match inferred {
+        .Some(ty) => ty,
+        .None => {
+            let pat_ty = infer_pattern_type(tyenv, env, scope, il.pattern)
+            match pat_ty {
+                .Some(ty) => ty,
+                .None => fail IsleError.type_err(il.pos, "cannot infer type for if-let guard"),
+            }
+        },
+    }
+    let cexpr = check_expr(mut tyenv, env, mut scope, il.expr, expr_ty)?
+    let cpat = check_pattern(mut tyenv, env, mut scope, il.pattern, expr_ty, 0u32)?
+    SemaIfLet {
+        pattern: move cpat,
+        expr: move cexpr,
+        pos: il.pos,
+    }
+}
+
+/// Apply an implicit converter in extractor (LHS) position if `(inner_ty, outer_ty)` is registered.
+priv fn wrap_pattern_with_converter(
+    mut tyenv: TypeEnv,
+    env: TermEnv,
+    mut scope: RuleScope,
+    pat: Pattern,
+    inner_ty: TypeId,
+    outer_ty: TypeId,
+    pos: Pos,
+    depth: u32,
+) -> SemaPattern fails { IsleError } {
+    if depth >= MAX_MACRO_DEPTH {
+        fail IsleError.type_err(pos, "maximum extractor/converter expansion depth exceeded")
+    }
+    let .Some(conv_tid_v) = env.converters.get_view((inner_ty, outer_ty)) else {
+        let got_name = tyenv.type_name(inner_ty)
+        let want_name = tyenv.type_name(outer_ty)
+        fail IsleError.type_err(pos, "type mismatch in pattern: expected '$want_name', found '$got_name'")
+    }
+    let conv_tid = conv_tid_v.to_owned()
+    let conv_term = env.terms[conv_tid.index.to_u64()]
+    match conv_term.kind {
+        .Decl { extractor_kind: .Some(.Internal { template, arg_count }), .. } => {
+            if arg_count != 1u32 {
+                fail IsleError.type_err(pos, "converter extractor must take 1 argument")
+            }
+            let .Some(expanded) = template.subst_macro_args([pat.clone()]) else {
+                fail IsleError.type_err(pos, "failed to expand converter extractor macro")
+            }
+            check_pattern(mut tyenv, env, mut scope, expanded, outer_ty, depth + 1u32)?
+        },
+        .Decl { extractor_kind: .Some(.External { infallible, .. }), multi, .. } => {
+            let inner_checked = check_pattern(mut tyenv, env, mut scope, pat, inner_ty, depth + 1u32)?
+            .Term {
+                term: conv_tid,
+                args: [move inner_checked],
+                arg_tys: [inner_ty],
+                ret_ty: outer_ty,
+                infallible,
+                multi,
+            }
+        },
+        .EnumVariant { variant, .. } => {
+            let inner_checked = check_pattern(mut tyenv, env, mut scope, pat, inner_ty, depth + 1u32)?
+            .Variant {
+                ty: outer_ty,
+                variant,
+                args: [move inner_checked],
+            }
+        },
+        .Struct { .. } => {
+            let inner_checked = check_pattern(mut tyenv, env, mut scope, pat, inner_ty, depth + 1u32)?
+            .Struct {
+                ty: outer_ty,
+                args: [move inner_checked],
+            }
+        },
+        _ => {
+            let cname = tyenv.sym_name(conv_term.name)
+            fail IsleError.type_err(pos, "converter term '$cname' cannot be used as an extractor")
+        },
+    }
+}
+
+priv fn check_pattern(
+    mut tyenv: TypeEnv,
+    env: TermEnv,
+    mut scope: RuleScope,
+    pat: Pattern,
+    expected_ty: TypeId,
+    depth: u32,
+) -> SemaPattern fails { IsleError } {
+    if depth >= MAX_MACRO_DEPTH {
+        fail IsleError.type_err(pat.pos(), "maximum extractor macro expansion depth exceeded")
+    }
+    match pat {
+        .Wildcard { .. } => .Wildcard { ty: expected_ty },
+        .ConstBool { val, pos } => {
+            if expected_ty != TYPE_BOOL {
+                let want = tyenv.type_name(expected_ty)
+                fail IsleError.type_err(pos, "boolean literal cannot match expected type '$want'")
+            }
+            .ConstBool { val, ty: TYPE_BOOL }
+        },
+        .ConstInt { val, pos } => {
+            check_int_lit_type(tyenv, val, expected_ty, pos)?
+            .ConstInt { val, ty: expected_ty }
+        },
+        .ConstPrim { val, pos } => {
+            let .Some(sym) = tyenv.lookup_sym(val.name) else {
+                fail IsleError.type_err(pos, "unknown extern const '$$${val.name}'")
+            }
+            let .Some(cty_v) = tyenv.const_types.get_view(sym) else {
+                fail IsleError.type_err(pos, "unknown extern const '$$${val.name}'")
+            }
+            let cty = cty_v.to_owned()
+            if cty != expected_ty {
+                return wrap_pattern_with_converter(
+                    mut tyenv,
+                    env,
+                    mut scope,
+                    .ConstPrim { val: val.clone(), pos },
+                    cty,
+                    expected_ty,
+                    pos,
+                    depth,
+                )?
+            }
+            .ConstPrim { val: sym, ty: expected_ty }
+        },
+        .Var { var, pos } => {
+            let sym = tyenv.intern_sym(var.name)
+            if scope_lookup(scope, sym) is .Some(existing) {
+                if existing.ty != expected_ty {
+                    let want = tyenv.type_name(expected_ty)
+                    let got = tyenv.type_name(existing.ty)
+                    fail IsleError.type_err(
+                        pos,
+                        "variable '${var.name}' has type '$got', expected '$want'",
+                    )
+                }
+                .MatchEqual { var: existing.id, ty: expected_ty }
+            } else {
+                let vid = scope_bind_new(mut scope, sym, expected_ty)
+                .Var { var: vid, ty: expected_ty }
+            }
+        },
+        .BindPattern { var, subpat, pos } => {
+            let sym = tyenv.intern_sym(var.name)
+            if scope_lookup(scope, sym) is .Some(existing) {
+                if existing.ty != expected_ty {
+                    let want = tyenv.type_name(expected_ty)
+                    let got = tyenv.type_name(existing.ty)
+                    fail IsleError.type_err(
+                        pos,
+                        "variable '${var.name}' has type '$got', expected '$want'",
+                    )
+                }
+                let sp = check_pattern(mut tyenv, env, mut scope, subpat, expected_ty, depth)?
+                .And {
+                    subpats: [.MatchEqual { var: existing.id, ty: expected_ty }, move sp],
+                    ty: expected_ty,
+                }
+            } else {
+                let vid = scope_bind_new(mut scope, sym, expected_ty)
+                let sp = check_pattern(mut tyenv, env, mut scope, subpat, expected_ty, depth)?
+                .BindPattern { var: vid, subpat: move sp, ty: expected_ty }
+            }
+        },
+        .And { subpats, .. } => {
+            let out: Vec<SemaPattern> = []
+            for sp in subpats {
+                out.push(check_pattern(mut tyenv, env, mut scope, sp, expected_ty, depth)?)
+            }
+            .And { subpats: move out, ty: expected_ty }
+        },
+        .Term { sym, args, pos } => {
+            check_term_pattern(mut tyenv, env, mut scope, sym, args, expected_ty, pos, depth)?
+        },
+        .MacroArg { pos, .. } => {
+            fail IsleError.type_err(pos, "internal macro argument placeholder leaked into pattern")
+        },
+    }
+}
+
+priv fn check_term_pattern(
+    mut tyenv: TypeEnv,
+    env: TermEnv,
+    mut scope: RuleScope,
+    sym: Ident,
+    args: Vec<Pattern>,
+    expected_ty: TypeId,
+    pos: Pos,
+    depth: u32,
+) -> SemaPattern fails { IsleError } {
+    let .Some(tid) = env.lookup_term(tyenv, sym.name) else {
+        fail IsleError.type_err(pos, "unknown term '${sym.name}' in pattern")
+    }
+    let term = env.terms[tid.index.to_u64()]
+    let term_ret = term.ret_ty()
+    if term_ret != expected_ty {
+        return wrap_pattern_with_converter(
+            mut tyenv,
+            env,
+            mut scope,
+            .Term { sym: sym.clone(), args: args.clone(), pos },
+            term_ret,
+            expected_ty,
+            pos,
+            depth,
+        )?
+    }
+    let arg_tys = term.arg_tys().to_owned()
+    if args.len() != arg_tys.len() {
+        fail IsleError.type_err(
+            pos,
+            "term '${sym.name}' expects ${arg_tys.len()} args, got ${args.len()}",
+        )
+    }
+    match term.kind {
+        .EnumVariant { variant, .. } => {
+            let cargs: Vec<SemaPattern> = []
+            let i: u64 = 0u64
+            while i < args.len() {
+                cargs.push(check_pattern(mut tyenv, env, mut scope, args[i], arg_tys[i], depth)?)
+                i = i + 1u64
+            }
+            .Variant { ty: expected_ty, variant, args: move cargs }
+        },
+        .Struct { .. } => {
+            let cargs: Vec<SemaPattern> = []
+            let i: u64 = 0u64
+            while i < args.len() {
+                cargs.push(check_pattern(mut tyenv, env, mut scope, args[i], arg_tys[i], depth)?)
+                i = i + 1u64
+            }
+            .Struct { ty: expected_ty, args: move cargs }
+        },
+        .Decl { multi, extractor_kind, .. } => {
+            match extractor_kind {
+                .Some(.Internal { template, .. }) => {
+                    let .Some(expanded) = template.subst_macro_args(args) else {
+                        fail IsleError.type_err(pos, "failed to substitute extractor macro '${sym.name}'")
+                    }
+                    check_pattern(mut tyenv, env, mut scope, expanded, expected_ty, depth + 1u32)?
+                },
+                .Some(.External { infallible, .. }) => {
+                    let cargs: Vec<SemaPattern> = []
+                    let i: u64 = 0u64
+                    while i < args.len() {
+                        cargs.push(check_pattern(mut tyenv, env, mut scope, args[i], arg_tys[i], depth)?)
+                        i = i + 1u64
+                    }
+                    .Term {
+                        term: tid,
+                        args: move cargs,
+                        arg_tys: move arg_tys,
+                        ret_ty: expected_ty,
+                        infallible,
+                        multi,
+                    }
+                },
+                .None => {
+                    fail IsleError.type_err(pos, "term '${sym.name}' cannot be used as an extractor")
+                },
+            }
+        },
+    }
+}
+
+/// Apply an implicit converter in constructor (RHS) position if `(inner_ty, outer_ty)` is registered.
+priv fn coerce_expr(
+    tyenv: TypeEnv,
+    env: TermEnv,
+    move expr: SemaExpr,
+    outer_ty: TypeId,
+    pos: Pos,
+) -> SemaExpr fails { IsleError } {
+    let inner_ty = expr.ty()
+    if inner_ty == outer_ty {
+        return expr
+    }
+    let .Some(conv_tid_v) = env.converters.get_view((inner_ty, outer_ty)) else {
+        let got_name = tyenv.type_name(inner_ty)
+        let want_name = tyenv.type_name(outer_ty)
+        fail IsleError.type_err(pos, "type mismatch in expression: expected '$want_name', found '$got_name'")
+    }
+    let conv_tid = conv_tid_v.to_owned()
+    let conv_term = env.terms[conv_tid.index.to_u64()]
+    match conv_term.kind {
+        .EnumVariant { variant, .. } => {
+            .Variant { ty: outer_ty, variant, args: [move expr] }
+        },
+        .Struct { .. } => {
+            .Struct { ty: outer_ty, args: [move expr] }
+        },
+        .Decl { pure, multi, partial, constructor_kind, .. } => {
+            if constructor_kind.is_none() {
+                let cname = tyenv.sym_name(conv_term.name)
+                fail IsleError.type_err(pos, "converter term '$cname' has no constructor")
+            }
+            .Term {
+                term: conv_tid,
+                args: [move expr],
+                ty: outer_ty,
+                pure,
+                infallible: !partial,
+                multi,
+            }
+        },
+    }
+}
+
+priv fn check_expr(
+    mut tyenv: TypeEnv,
+    env: TermEnv,
+    mut scope: RuleScope,
+    expr: Expr,
+    expected_ty: TypeId,
+) -> SemaExpr fails { IsleError } {
+    match expr {
+        .ConstBool { val, pos } => {
+            let raw: SemaExpr = .ConstBool { val, ty: TYPE_BOOL }
+            coerce_expr(tyenv, env, move raw, expected_ty, pos)?
+        },
+        .ConstInt { val, pos } => {
+            check_int_lit_type(tyenv, val, expected_ty, pos)?
+            .ConstInt { val, ty: expected_ty }
+        },
+        .ConstPrim { val, pos } => {
+            let .Some(sym) = tyenv.lookup_sym(val.name) else {
+                fail IsleError.type_err(pos, "unknown extern const '$$${val.name}'")
+            }
+            let .Some(cty_v) = tyenv.const_types.get_view(sym) else {
+                fail IsleError.type_err(pos, "unknown extern const '$$${val.name}'")
+            }
+            let cty = cty_v.to_owned()
+            let raw: SemaExpr = .ConstPrim { val: sym, ty: cty }
+            coerce_expr(tyenv, env, move raw, expected_ty, pos)?
+        },
+        .Var { name, pos } => {
+            let .Some(sym) = tyenv.lookup_sym(name.name) else {
+                fail IsleError.type_err(pos, "unbound variable '${name.name}'")
+            }
+            let .Some(bv) = scope_lookup(scope, sym) else {
+                fail IsleError.type_err(pos, "unbound variable '${name.name}'")
+            }
+            let raw: SemaExpr = .Var { var: bv.id, ty: bv.ty }
+            coerce_expr(tyenv, env, move raw, expected_ty, pos)?
+        },
+        .Let { defs, body, pos } => {
+            let saved_map = scope.var_map.clone()
+            let checked_defs: Vec<SemaLetDef> = []
+            for d in defs {
+                let .Some(dty) = tyenv.lookup_type(d.ty.name) else {
+                    fail IsleError.type_err(d.ty.pos, "unknown type '${d.ty.name}' in let binding")
+                }
+                let cval = check_expr(mut tyenv, env, mut scope, d.val, dty)?
+                let vsym = tyenv.intern_sym(d.var.name)
+                let vid = scope_bind_new(mut scope, vsym, dty)
+                checked_defs.push(SemaLetDef { var: vid, ty: dty, val: move cval })
+            }
+            let cbody = check_expr(mut tyenv, env, mut scope, body, expected_ty)?
+            scope.var_map = move saved_map
+            .Let { defs: move checked_defs, body: move cbody, ty: expected_ty }
+        },
+        .Term { sym, args, pos } => {
+            let .Some(tid) = env.lookup_term(tyenv, sym.name) else {
+                fail IsleError.type_err(pos, "unknown term '${sym.name}' in expression")
+            }
+            let term = env.terms[tid.index.to_u64()]
+            let arg_tys = term.arg_tys().to_owned()
+            if args.len() != arg_tys.len() {
+                fail IsleError.type_err(
+                    pos,
+                    "term '${sym.name}' expects ${arg_tys.len()} args, got ${args.len()}",
+                )
+            }
+            let cargs: Vec<SemaExpr> = []
+            let i: u64 = 0u64
+            while i < args.len() {
+                cargs.push(check_expr(mut tyenv, env, mut scope, args[i], arg_tys[i])?)
+                i = i + 1u64
+            }
+            let raw: SemaExpr = match term.kind {
+                .EnumVariant { variant, ret_ty, .. } => {
+                    .Variant { ty: ret_ty, variant, args: move cargs }
+                },
+                .Struct { ret_ty, .. } => {
+                    .Struct { ty: ret_ty, args: move cargs }
+                },
+                .Decl { ret_ty, pure, multi, partial, constructor_kind, .. } => {
+                    if constructor_kind.is_none() {
+                        fail IsleError.type_err(pos, "term '${sym.name}' has no constructor")
+                    }
+                    .Term {
+                        term: tid,
+                        args: move cargs,
+                        ty: ret_ty,
+                        pure,
+                        infallible: !partial,
+                        multi,
+                    }
+                },
+            }
+            coerce_expr(tyenv, env, move raw, expected_ty, pos)?
+        },
+    }
+}

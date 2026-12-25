@@ -1,0 +1,173 @@
+/// Diagnostic error types and human-readable formatting for ISLE compilation.
+namespace branelift_isle
+
+/// Error produced during lexing, parsing, semantic analysis, or rule checking.
+@derive(Eq)
+pub enum IsleError {
+    /// Lexical or syntactic error in ISLE source.
+    ParseError {
+        pub msg: str,
+        pub span: Span,
+    },
+    /// Type-checking or name-resolution error.
+    TypeError {
+        pub msg: str,
+        pub span: Span,
+    },
+    /// Two or more rules at the same priority overlap on some input.
+    OverlapError {
+        pub msg: str,
+        pub rules: Vec<Span>,
+    },
+    /// A rule can never match (contradictory constraints or shadowed by a higher-priority rule).
+    UnreachableError {
+        pub msg: str,
+        pub span: Span,
+    },
+    /// A term participates in a recursion cycle without being declared `rec`.
+    RecursionError {
+        pub msg: str,
+        pub span: Span,
+    },
+}
+
+/// Construct a `ParseError` at a single source position.
+pub fn IsleError.parse(pos: Pos, move msg: str) -> IsleError {
+    .ParseError {
+        msg,
+        span: Span.single(pos),
+    }
+}
+
+/// Construct a `TypeError` at a single source position.
+pub fn IsleError.type_err(pos: Pos, move msg: str) -> IsleError {
+    .TypeError {
+        msg,
+        span: Span.single(pos),
+    }
+}
+
+/// Construct an `OverlapError` from a list of overlapping rule positions.
+pub fn IsleError.overlap(move msg: str, positions: Vec<Pos>) -> IsleError {
+    let rules: Vec<Span> = []
+    for p in positions {
+        rules.push(Span.single(p))
+    }
+    .OverlapError { msg, rules }
+}
+
+/// Construct an `UnreachableError` at a single source position.
+pub fn IsleError.unreachable_rule(pos: Pos, move msg: str) -> IsleError {
+    .UnreachableError {
+        msg,
+        span: Span.single(pos),
+    }
+}
+
+/// Construct a `RecursionError` at a single source position.
+pub fn IsleError.recursion(pos: Pos, move msg: str) -> IsleError {
+    .RecursionError {
+        msg,
+        span: Span.single(pos),
+    }
+}
+
+/// Append a concise representation of `err` to `s` (used by `std.Show`).
+impl std.Show for IsleError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .ParseError { msg, span } => {
+                s.push("parse error (file ")
+                s.push_u64(span.from.file.to_u64())
+                s.push(" offset ")
+                s.push_u64(span.from.offset.to_u64())
+                s.push("): ")
+                s.push(msg)
+            },
+            .TypeError { msg, span } => {
+                s.push("type error (file ")
+                s.push_u64(span.from.file.to_u64())
+                s.push(" offset ")
+                s.push_u64(span.from.offset.to_u64())
+                s.push("): ")
+                s.push(msg)
+            },
+            .OverlapError { msg, rules } => {
+                s.push("overlap error (")
+                s.push_u64(rules.len())
+                s.push(" rules): ")
+                s.push(msg)
+            },
+            .UnreachableError { msg, span } => {
+                s.push("unreachable rule (file ")
+                s.push_u64(span.from.file.to_u64())
+                s.push(" offset ")
+                s.push_u64(span.from.offset.to_u64())
+                s.push("): ")
+                s.push(msg)
+            },
+            .RecursionError { msg, span } => {
+                s.push("recursion error (file ")
+                s.push_u64(span.from.file.to_u64())
+                s.push(" offset ")
+                s.push_u64(span.from.offset.to_u64())
+                s.push("): ")
+                s.push(msg)
+            },
+        }
+    }
+}
+
+/// Append one source-annotated location line to `buf`.
+priv fn push_location_line(mut buf: std.bytes.Bytes, files: Files, span: Span) {
+    let loc = files.format_pos(span.from)
+    let line = files.line_text(span.from)
+    buf.push_str("  --> ")
+    buf.push_str(loc)
+    buf.push_byte(10u8)
+    if !line.is_empty() {
+        buf.push_str("   | ")
+        buf.push_str(line)
+        buf.push_byte(10u8)
+    }
+}
+
+/// Format an `IsleError` with resolved `filename:line:col` and source line context.
+pub fn IsleError.format_with_files(err: IsleError, files: Files) -> str {
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    match err {
+        .ParseError { msg, span } => {
+            buf.push_str("parse error: ")
+            buf.push_str(msg)
+            buf.push_byte(10u8)
+            push_location_line(mut buf, files, span)
+        },
+        .TypeError { msg, span } => {
+            buf.push_str("type error: ")
+            buf.push_str(msg)
+            buf.push_byte(10u8)
+            push_location_line(mut buf, files, span)
+        },
+        .OverlapError { msg, rules } => {
+            buf.push_str("overlap error: ")
+            buf.push_str(msg)
+            buf.push_byte(10u8)
+            for sp in rules {
+                push_location_line(mut buf, files, sp)
+            }
+        },
+        .UnreachableError { msg, span } => {
+            buf.push_str("unreachable rule: ")
+            buf.push_str(msg)
+            buf.push_byte(10u8)
+            push_location_line(mut buf, files, span)
+        },
+        .RecursionError { msg, span } => {
+            buf.push_str("recursion error: ")
+            buf.push_str(msg)
+            buf.push_byte(10u8)
+            push_location_line(mut buf, files, span)
+        },
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}

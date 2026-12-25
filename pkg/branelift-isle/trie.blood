@@ -1,0 +1,595 @@
+/// Rule-set lowering, hash-consed bindings, overlap detection, and recursion checking.
+namespace branelift_isle
+
+/// Hash-consed binding identifier inside a `RuleSet`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct BindingId {
+    pub index: u32,
+}
+
+/// A value computed or bound during rule matching and RHS construction.
+@derive(Eq, Hash, Show)
+pub enum Binding {
+    ConstBool { pub val: bool, pub ty: TypeId },
+    ConstInt { pub val: IntLit, pub ty: TypeId },
+    ConstPrim { pub val: Sym, pub ty: TypeId },
+    Argument { pub index: u32 },
+    Extractor { pub term: TermId, pub parameter: BindingId },
+    Constructor { pub term: TermId, pub parameters: Vec<BindingId>, pub instance: u32 },
+    Iterator { pub source: BindingId },
+    MakeVariant { pub ty: TypeId, pub variant: VariantId, pub fields: Vec<BindingId> },
+    MatchVariant { pub source: BindingId, pub variant: VariantId, pub field: u32 },
+    MakeStruct { pub ty: TypeId, pub fields: Vec<BindingId> },
+    ExtractStruct { pub source: BindingId, pub field: u32 },
+    MakeSome { pub inner: BindingId },
+    MatchSome { pub source: BindingId },
+    MatchTuple { pub source: BindingId, pub field: u32 },
+}
+
+/// Return all prerequisite `BindingId`s that must be evaluated before `b`.
+pub fn Binding.sources(b: Binding) -> Vec<BindingId> {
+    match b {
+        .ConstBool { .. } => [],
+        .ConstInt { .. } => [],
+        .ConstPrim { .. } => [],
+        .Argument { .. } => [],
+        .Extractor { parameter, .. } => [parameter],
+        .Constructor { parameters, .. } => parameters.clone(),
+        .Iterator { source } => [source],
+        .MakeVariant { fields, .. } => fields.clone(),
+        .MatchVariant { source, .. } => [source],
+        .MakeStruct { fields, .. } => fields.clone(),
+        .ExtractStruct { source, .. } => [source],
+        .MakeSome { inner } => [inner],
+        .MatchSome { source } => [source],
+        .MatchTuple { source, .. } => [source],
+    }
+}
+
+/// A fallible pattern constraint tested against a `BindingId`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum Constraint {
+    MatchVariant { pub ty: TypeId, pub variant: VariantId, pub fields: u32 },
+    MatchStruct { pub ty: TypeId, pub fields: u32 },
+    MatchBool { pub val: bool, pub ty: TypeId },
+    MatchInt { pub val: IntLit, pub ty: TypeId },
+    MatchPrim { pub val: Sym },
+    MatchSome,
+}
+
+/// Return the projected sub-bindings introduced when `c` succeeds on `source`.
+pub fn Constraint.bindings_for(c: Constraint, source: BindingId) -> Vec<Binding> {
+    match c {
+        .MatchBool { .. } => [],
+        .MatchInt { .. } => [],
+        .MatchPrim { .. } => [],
+        .MatchSome => [.MatchSome { source }],
+        .MatchVariant { variant, fields, .. } => {
+            let out: Vec<Binding> = []
+            let i: u32 = 0u32
+            while i < fields {
+                out.push(.MatchVariant { source, variant, field: i })
+                i = i + 1u32
+            }
+            out
+        },
+        .MatchStruct { fields, .. } => {
+            let out: Vec<Binding> = []
+            let i: u32 = 0u32
+            while i < fields {
+                out.push(.ExtractStruct { source, field: i })
+                i = i + 1u32
+            }
+            out
+        },
+    }
+}
+
+/// Disjoint-set union-find over `BindingId`s using minimum element as canonical root.
+@derive(Eq, Show)
+pub struct DisjointSets {
+    pub parent: Map<BindingId, BindingId>,
+}
+
+/// Create an empty `DisjointSets`.
+pub fn DisjointSets.new() -> DisjointSets {
+    DisjointSets { parent: Map.new() }
+}
+
+/// Return true if no equality constraints are stored.
+pub fn DisjointSets.is_empty(ds: DisjointSets) -> bool {
+    ds.parent.len() == 0u64
+}
+
+/// Return the number of binding sites participating in equality constraints.
+pub fn DisjointSets.len(ds: DisjointSets) -> u64 {
+    ds.parent.len()
+}
+
+/// Find the canonical minimum root of `x`'s equivalence class, if present.
+pub fn DisjointSets.find(ds: DisjointSets, x: BindingId) -> Option<BindingId> {
+    if !ds.parent.contains(x) {
+        return .None
+    }
+    let cur = x
+    loop {
+        let .Some(p) = ds.parent.get_view(cur) else { break .Some(cur) }
+        let next = p.to_owned()
+        if next == cur {
+            break .Some(cur)
+        }
+        cur = next
+    }
+}
+
+/// Return true if `a` and `b` are in the same equivalence class (or identical).
+pub fn DisjointSets.in_same_set(ds: DisjointSets, a: BindingId, b: BindingId) -> bool {
+    if a == b {
+        return true
+    }
+    let .Some(ra) = ds.find(a) else { return false }
+    let .Some(rb) = ds.find(b) else { return false }
+    ra == rb
+}
+
+/// Merge `a` and `b` into a single equivalence class.
+pub fn DisjointSets.merge(mut ds: DisjointSets, a: BindingId, b: BindingId) {
+    if a == b {
+        return
+    }
+    let ra = match ds.find(a) {
+        .Some(r) => r,
+        .None => {
+            ds.parent.insert(a, a)
+            a
+        },
+    }
+    let rb = match ds.find(b) {
+        .Some(r) => r,
+        .None => {
+            ds.parent.insert(b, b)
+            b
+        },
+    }
+    if ra == rb {
+        return
+    }
+    if ra < rb {
+        ds.parent.insert(rb, ra)
+    } else {
+        ds.parent.insert(ra, rb)
+    }
+}
+
+/// Remove and return all sorted members of `x`'s equivalence class.
+pub fn DisjointSets.remove_set_of(mut ds: DisjointSets, x: BindingId) -> Vec<BindingId> {
+    let .Some(root) = ds.find(x) else { return [] }
+    let members: Vec<BindingId> = []
+    let keys = ds.parent.keys_view()
+    for k in keys {
+        if ds.find(k) is .Some(r) && r == root {
+            members.push(k)
+        }
+    }
+    for m in members {
+        let _ = ds.parent.remove(m)
+    }
+    members.sort()
+    members
+}
+
+/// Return all canonical `(root, member)` equality pairs with `root < member`.
+pub fn DisjointSets.canonical_pairs(ds: DisjointSets) -> Vec<(BindingId, BindingId)> {
+    let out: Vec<(BindingId, BindingId)> = []
+    let keys = ds.parent.keys_view()
+    for k in keys {
+        if ds.find(k) is .Some(r) && r < k {
+            out.push((r, k))
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Overlap verdict between two rules.
+@derive(Copy, Eq, Show)
+pub enum Overlap {
+    No,
+    Yes { pub subset: bool },
+}
+
+/// Normalized rule inside a `RuleSet`.
+pub struct TrieRule {
+    pub id: RuleId,
+    pub pos: Pos,
+    pub prio: i64,
+    pub name: Option<Sym>,
+    pub constraints: Map<BindingId, Constraint>,
+    pub equals: DisjointSets,
+    pub iterators: Vec<BindingId>,
+    pub impure: Vec<BindingId>,
+    pub result: BindingId,
+}
+
+/// Return the constraint on `b`, if any.
+pub fn TrieRule.get_constraint(r: TrieRule, b: BindingId) -> Option<Constraint> {
+    match r.constraints.get_view(b) {
+        .Some(c) => .Some(c.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Return the total count of concrete and equality constraints in `r`.
+pub fn TrieRule.total_constraints(r: TrieRule) -> u64 {
+    r.constraints.len() + r.equals.len()
+}
+
+/// Determine whether two rules can overlap on some input.
+pub fn TrieRule.may_overlap(a: TrieRule, b: TrieRule) -> Overlap {
+    let small_is_a = a.constraints.len() <= b.constraints.len()
+    let subset = a.equals.is_empty() && b.equals.is_empty()
+    let small_keys = if small_is_a { a.constraints.keys_view() } else { b.constraints.keys_view() }
+    for bid in small_keys {
+        let ca = if small_is_a { a.get_constraint(bid) } else { b.get_constraint(bid) }
+        let cb = if small_is_a { b.get_constraint(bid) } else { a.get_constraint(bid) }
+        if ca is .Some(c1) {
+            if cb is .Some(c2) {
+                if c1 != c2 {
+                    return .No
+                }
+            } else {
+                subset = false
+            }
+        }
+    }
+    .Yes { subset }
+}
+
+/// All normalized rules and hash-consed bindings for one root term.
+pub struct RuleSet {
+    pub term: TermId,
+    pub rules: Vec<TrieRule>,
+    pub bindings: Vec<Binding>,
+    pub binding_map: Map<Binding, BindingId>,
+}
+
+/// Look up an existing `BindingId` for `b`.
+pub fn RuleSet.find_binding(rs: RuleSet, b: Binding) -> Option<BindingId> {
+    match rs.binding_map.get_view(b) {
+        .Some(id) => .Some(id.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn RuleSet.dedup_binding(mut rs: RuleSet, move b: Binding) -> BindingId {
+    if rs.binding_map.get_view(b) is .Some(id) {
+        return id.to_owned()
+    }
+    let id = BindingId { index: rs.bindings.len().to_u32() }
+    rs.bindings.push(b.clone())
+    rs.binding_map.insert(move b, id)
+    id
+}
+
+/// Lower all rules in `termenv`, checking reachability, overlap, shadowing, and recursion.
+pub fn build_rulesets(termenv: TermEnv) -> Vec<RuleSet> fails { IsleError } {
+    let term_to_idx: Map<TermId, u64> = Map.new()
+    let sets: Vec<RuleSet> = []
+    for r in termenv.rules {
+        let idx = if term_to_idx.get_view(r.root_term) is .Some(i) {
+            i.to_owned()
+        } else {
+            let next = sets.len()
+            sets.push(RuleSet {
+                term: r.root_term,
+                rules: [],
+                bindings: [],
+                binding_map: Map.new(),
+            })
+            term_to_idx.insert(r.root_term, next)
+            next
+        }
+        add_rule_to_ruleset(mut sets[idx], r, termenv)?
+    }
+    sets.sort_by { a, b => std.Ord.cmp(a.term, b.term) }
+    check_overlaps_and_shadowing(sets, termenv)?
+    check_recursion(sets, termenv)?
+    sets
+}
+
+priv struct LowerCtx {
+    pub vars: Map<VarId, BindingId>,
+    pub impure_instance: u32,
+    pub rule: TrieRule,
+}
+
+priv fn LowerCtx.set_constraint(
+    mut ctx: LowerCtx,
+    mut rs: RuleSet,
+    source: BindingId,
+    c: Constraint,
+) -> Vec<BindingId> fails { IsleError } {
+    if ctx.rule.get_constraint(source) is .Some(existing) {
+        if existing != c {
+            fail IsleError.unreachable_rule(
+                ctx.rule.pos,
+                "rule requires binding to match conflicting constraints $existing and $c",
+            )
+        }
+    } else {
+        ctx.rule.constraints.insert(source, c)
+    }
+    let projected: Vec<BindingId> = []
+    let raw_bindings = c.bindings_for(source)
+    for b in move raw_bindings {
+        projected.push(rs.dedup_binding(move b))
+    }
+    projected
+}
+
+priv fn LowerCtx.add_iterator(mut ctx: LowerCtx, source: BindingId) {
+    if !ctx.rule.iterators.contains(source) {
+        ctx.rule.iterators.push(source)
+    }
+}
+
+priv fn add_rule_to_ruleset(mut rs: RuleSet, r: SemaRule, termenv: TermEnv) fails { IsleError } {
+    let ctx = LowerCtx {
+        vars: Map.new(),
+        impure_instance: 0u32,
+        rule: TrieRule {
+            id: r.id,
+            pos: r.pos,
+            prio: r.prio,
+            name: r.name,
+            constraints: Map.new(),
+            equals: DisjointSets.new(),
+            iterators: [],
+            impure: [],
+            result: BindingId { index: 0u32 },
+        },
+    }
+    let i: u64 = 0u64
+    while i < r.args.len() {
+        let arg_b = rs.dedup_binding(.Argument { index: i.to_u32() })
+        lower_pattern(mut ctx, mut rs, r.args[i], arg_b)?
+        i = i + 1u64
+    }
+    for il in r.iflets {
+        let eb = lower_expr(mut ctx, mut rs, il.expr)?
+        mark_expr_as_pattern(mut ctx, mut rs, eb)?
+        lower_pattern(mut ctx, mut rs, il.pattern, eb)?
+    }
+    let res_b = lower_expr(mut ctx, mut rs, r.rhs)?
+    let final_b = if termenv.terms[r.root_term.index.to_u64()].is_partial() {
+        rs.dedup_binding(.MakeSome { inner: res_b })
+    } else {
+        res_b
+    }
+    ctx.rule.result = final_b
+    normalize_equivalence_classes(mut ctx, mut rs)?
+    rs.rules.push(move ctx.rule)
+}
+
+priv fn mark_expr_as_pattern(
+    mut ctx: LowerCtx,
+    mut rs: RuleSet,
+    root: BindingId,
+) fails { IsleError } {
+    let stack: Vec<BindingId> = [root]
+    let visited: Set<BindingId> = Set.new()
+    while !stack.is_empty() {
+        let last = stack.len() - 1u64
+        let cur = stack[last]
+        stack.truncate(last)
+        if visited.contains(cur) {
+            continue
+        }
+        visited.insert(cur)
+        let b = rs.bindings[cur.index.to_u64()].clone()
+        for s in b.sources() {
+            stack.push(s)
+        }
+        if b is .MatchSome { source } {
+            let _ = ctx.set_constraint(mut rs, source, .MatchSome)?
+        }
+    }
+}
+
+priv fn lower_pattern(
+    mut ctx: LowerCtx,
+    mut rs: RuleSet,
+    pat: SemaPattern,
+    input: BindingId,
+) fails { IsleError } {
+    match pat {
+        .Wildcard { .. } => {},
+        .Var { var, .. } => {
+            ctx.vars.insert(var, input)
+        },
+        .BindPattern { var, subpat, .. } => {
+            ctx.vars.insert(var, input)
+            lower_pattern(mut ctx, mut rs, subpat, input)?
+        },
+        .MatchEqual { var, .. } => {
+            if ctx.vars.get_view(var) is .Some(prev) {
+                let pb = prev.to_owned()
+                if pb != input {
+                    ctx.rule.equals.merge(pb, input)
+                }
+            }
+        },
+        .ConstBool { val, ty } => {
+            let _ = ctx.set_constraint(mut rs, input, .MatchBool { val, ty })?
+        },
+        .ConstInt { val, ty } => {
+            let _ = ctx.set_constraint(mut rs, input, .MatchInt { val, ty })?
+        },
+        .ConstPrim { val, .. } => {
+            let _ = ctx.set_constraint(mut rs, input, .MatchPrim { val })?
+        },
+        .Variant { ty, variant, args } => {
+            let fields = ctx.set_constraint(
+                mut rs,
+                input,
+                .MatchVariant { ty, variant, fields: args.len().to_u32() },
+            )?
+            let i: u64 = 0u64
+            while i < args.len() {
+                lower_pattern(mut ctx, mut rs, args[i], fields[i])?
+                i = i + 1u64
+            }
+        },
+        .Struct { ty, args } => {
+            let fields = ctx.set_constraint(
+                mut rs,
+                input,
+                .MatchStruct { ty, fields: args.len().to_u32() },
+            )?
+            let i: u64 = 0u64
+            while i < args.len() {
+                lower_pattern(mut ctx, mut rs, args[i], fields[i])?
+                i = i + 1u64
+            }
+        },
+        .Term { term, args, infallible, multi, .. } => {
+            let src = rs.dedup_binding(.Extractor { term, parameter: input })
+            let out_b = if multi {
+                ctx.add_iterator(src)
+                rs.dedup_binding(.Iterator { source: src })
+            } else if infallible {
+                src
+            } else {
+                let inner = ctx.set_constraint(mut rs, src, .MatchSome)?
+                inner[0u64]
+            }
+            if args.len() == 1u64 {
+                lower_pattern(mut ctx, mut rs, args[0u64], out_b)?
+            } else if args.len() > 1u64 {
+                let i: u64 = 0u64
+                while i < args.len() {
+                    let elem = rs.dedup_binding(.MatchTuple { source: out_b, field: i.to_u32() })
+                    lower_pattern(mut ctx, mut rs, args[i], elem)?
+                    i = i + 1u64
+                }
+            }
+        },
+        .And { subpats, .. } => {
+            for sp in subpats {
+                lower_pattern(mut ctx, mut rs, sp, input)?
+            }
+        },
+    }
+}
+
+priv fn lower_expr(
+    mut ctx: LowerCtx,
+    mut rs: RuleSet,
+    expr: SemaExpr,
+) -> BindingId fails { IsleError } {
+    match expr {
+        .ConstBool { val, ty } => rs.dedup_binding(.ConstBool { val, ty }),
+        .ConstInt { val, ty } => rs.dedup_binding(.ConstInt { val, ty }),
+        .ConstPrim { val, ty } => rs.dedup_binding(.ConstPrim { val, ty }),
+        .Var { var, .. } => {
+            if ctx.vars.get_view(var) is .Some(b) {
+                b.to_owned()
+            } else {
+                fail IsleError.type_err(ctx.rule.pos, "internal error: unbound variable during lowering")
+            }
+        },
+        .Variant { ty, variant, args } => {
+            let fields: Vec<BindingId> = []
+            for a in args {
+                fields.push(lower_expr(mut ctx, mut rs, a)?)
+            }
+            rs.dedup_binding(.MakeVariant { ty, variant, fields: move fields })
+        },
+        .Struct { ty, args } => {
+            let fields: Vec<BindingId> = []
+            for a in args {
+                fields.push(lower_expr(mut ctx, mut rs, a)?)
+            }
+            rs.dedup_binding(.MakeStruct { ty, fields: move fields })
+        },
+        .Term { term, args, pure, infallible, multi, .. } => {
+            let params: Vec<BindingId> = []
+            for a in args {
+                params.push(lower_expr(mut ctx, mut rs, a)?)
+            }
+            let inst: u32 = if pure {
+                0u32
+            } else {
+                ctx.impure_instance = ctx.impure_instance + 1u32
+                ctx.impure_instance
+            }
+            let src = rs.dedup_binding(.Constructor {
+                term,
+                parameters: move params,
+                instance: inst,
+            })
+            let out_b = if multi {
+                ctx.add_iterator(src)
+                rs.dedup_binding(.Iterator { source: src })
+            } else if infallible {
+                src
+            } else {
+                rs.dedup_binding(.MatchSome { source: src })
+            }
+            if !pure {
+                ctx.rule.impure.push(out_b)
+            }
+            out_b
+        },
+        .Let { defs, body, .. } => {
+            for d in defs {
+                let vb = lower_expr(mut ctx, mut rs, d.val)?
+                ctx.vars.insert(d.var, vb)
+            }
+            lower_expr(mut ctx, mut rs, body)?
+        },
+    }
+}
+
+priv fn normalize_equivalence_classes(mut ctx: LowerCtx, mut rs: RuleSet) fails { IsleError } {
+    let deferred: Vec<(BindingId, Constraint)> = []
+    let ckeys = ctx.rule.constraints.keys_view()
+    for bid in ckeys {
+        if ctx.rule.equals.find(bid) is .Some(root) {
+            if ctx.rule.get_constraint(bid) is .Some(c) {
+                deferred.push((root, c))
+            }
+        }
+    }
+    while !deferred.is_empty() {
+        let last = deferred.len() - 1u64
+        let pair = deferred[last]
+        deferred.truncate(last)
+        let cur = pair.0
+        let c = pair.1
+        let members = ctx.rule.equals.remove_set_of(cur)
+        if members.is_empty() {
+            continue
+        }
+        let base = members[0u64]
+        let base_fields = ctx.set_constraint(mut rs, base, c)?
+        for bf in base_fields {
+            if ctx.rule.get_constraint(bf) is .Some(bc) {
+                deferred.push((bf, bc))
+            }
+        }
+        let mi: u64 = 1u64
+        while mi < members.len() {
+            let other_fields = ctx.set_constraint(mut rs, members[mi], c)?
+            let fi: u64 = 0u64
+            while fi < base_fields.len() && fi < other_fields.len() {
+                if ctx.rule.get_constraint(other_fields[fi]) is .Some(oc) {
+                    deferred.push((other_fields[fi], oc))
+                }
+                ctx.rule.equals.merge(base_fields[fi], other_fields[fi])
+                fi = fi + 1u64
+            }
+            mi = mi + 1u64
+        }
+    }
+}

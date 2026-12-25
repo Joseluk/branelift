@@ -1,0 +1,401 @@
+/// Comprehensive unit and end-to-end tests for `branelift_isle`.
+namespace branelift_isle
+
+priv fn expect_compile_error(src: str) -> Option<IsleError> {
+    try {
+        let _ = compile_sources([("test.isle", src.clone())], CodegenOptions.default())?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn expect_lex_error(src: str) -> Option<IsleError> {
+    try {
+        let _ = lex_all(0u32, src.clone())?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn expect_parse_error(src: str) -> Option<IsleError> {
+    try {
+        let _ = parse(0u32, src.clone())?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "line map resolves multi-line byte offsets to 1-based line and col" {
+    let files = Files.from_names_and_contents([
+        ("rules.isle", "line0\nline1\n  line2"),
+    ])
+    assert files.len() == 1u64
+    let p0 = Pos.new(0u32, 0u32)
+    let p1 = Pos.new(0u32, 6u32)
+    let p2 = Pos.new(0u32, 14u32)
+    assert files.format_pos(p0) == "rules.isle:1:1"
+    assert files.format_pos(p1) == "rules.isle:2:1"
+    assert files.format_pos(p2) == "rules.isle:3:3"
+    assert files.pretty_print_line(p2) == "rules.isle line 3"
+    assert files.line_text(p1) == "line1"
+    assert files.line_text(p2) == "  line2"
+}
+
+test "error formatting includes file name, line, column, and source line" {
+    let files = Files.from_names_and_contents([
+        ("lower.isle", "(decl foo (u32) u32)\n(rule (foo x) bad)"),
+    ])
+    let err = IsleError.type_err(Pos.new(0u32, 35u32), "unbound variable 'bad'")
+    let rendered = err.format_with_files(files)
+    assert rendered.contains("type error: unbound variable 'bad'")
+    assert rendered.contains("lower.isle:2:15")
+    assert rendered.contains("(rule (foo x) bad)")
+    let shown = std.text.show(err)
+    assert shown.contains("type error")
+}
+
+test "lexer tokenizes parens, at-sign, comments, nested block comments, and symbols" {
+    let src = ";; line comment\n(rule x @ (; outer (; inner ;) ;) (foo $$BAR _))\n"
+    let toks = lex_all(0u32, move src)?
+    assert toks.len() == 10u64
+    assert toks[0u64].token == .LParen
+    assert toks[1u64].token == .Symbol { name: "rule" }
+    assert toks[2u64].token == .Symbol { name: "x" }
+    assert toks[3u64].token == .At
+    assert toks[4u64].token == .LParen
+    assert toks[5u64].token == .Symbol { name: "foo" }
+    assert toks[6u64].token == .Symbol { name: "$$BAR" }
+    assert toks[7u64].token == .Symbol { name: "_" }
+    assert toks[8u64].token == .RParen
+    assert toks[9u64].token == .RParen
+}
+
+test "lexer parses decimal, negative, hex, binary, octal, and underscore integers" {
+    let toks = lex_all(0u32, "0 -0 42 -123 0x1_ff -0x10 0b1010_0101 0o755 18_446_744_073_709_551_615")?
+    assert toks.len() == 9u64
+    assert toks[0u64].token == .Int { value: IntLit.from_u64(0u64) }
+    assert toks[1u64].token == .Int { value: IntLit.from_u64(0u64) }
+    assert toks[2u64].token == .Int { value: IntLit.from_u64(42u64) }
+    assert toks[3u64].token == .Int { value: IntLit.from_i64(-123i64) }
+    assert toks[4u64].token == .Int { value: IntLit.from_u64(511u64) }
+    assert toks[5u64].token == .Int { value: IntLit.from_i64(-16i64) }
+    assert toks[6u64].token == .Int { value: IntLit.from_u64(165u64) }
+    assert toks[7u64].token == .Int { value: IntLit.from_u64(493u64) }
+    assert toks[8u64].token == .Int { value: IntLit.from_u64(18446744073709551615u64) }
+}
+
+test "lexer classifies keywords and rejects unterminated block comments and bad literals" {
+    let toks = lex_all(0u32, "type primitive enum decl pure partial multi rule extern constructor extractor infallible convert if-let if let pragma")?
+    assert toks.len() == 17u64
+    assert toks[0u64].token.as_keyword() == .Some(.Type)
+    assert toks[1u64].token.as_keyword() == .Some(.Primitive)
+    assert toks[11u64].token.as_keyword() == .Some(.Infallible)
+    assert toks[12u64].token.as_keyword() == .Some(.Convert)
+    assert toks[13u64].token.as_keyword() == .Some(.IfLet)
+    assert toks[16u64].token.as_keyword() == .Some(.Pragma)
+
+    assert expect_lex_error("(; unterminated") is .Some(.ParseError { .. })
+    assert expect_lex_error("0b102") is .Some(.ParseError { .. })
+    assert expect_lex_error("0x") is .Some(.ParseError { .. })
+    assert expect_lex_error("99999999999999999999999999") is .Some(.ParseError { .. })
+}
+
+test "parser handles primitive, enum, struct, extern, and nodebug types" {
+    let src = "
+        (type Reg (primitive Reg))
+        (type ExtTy extern (enum A (B (x u32) (y Reg))))
+        (type Node nodebug (enum Leaf (Pair u32 u32)))
+        (type PairTy (struct (first u32) (second u32)))
+    "
+    let defs = parse_without_pos(0u32, move src)?
+    assert defs.len() == 4u64
+    assert defs[0u64] is .Type { def: TypeDef { is_extern: false, ty: .Primitive { .. }, .. } }
+    assert defs[1u64] is .Type { def: TypeDef { is_extern: true, ty: .Enum { .. }, .. } }
+    assert defs[2u64] is .Type { def: TypeDef { is_nodebug: true, ty: .Enum { .. }, .. } }
+    assert defs[3u64] is .Type { def: TypeDef { ty: .Struct { .. }, .. } }
+}
+
+test "parser handles decls, externs, extractors, converts, pragmas, and full rule syntax" {
+    let src = "
+        (pragma custom_flag)
+        (type Reg (primitive Reg))
+        (decl pure partial rec foo (u32 bool) Reg)
+        (decl multi bar (u32) Reg)
+        (extern constructor foo ext_foo)
+        (extern extractor infallible bar ext_bar)
+        (extern const $$MAGIC u32)
+        (convert u32 Reg foo)
+        (extractor (zero_arg x) (and x 0))
+        (rule my_rule 10 (foo x @ (and $$MAGIC _) true)
+            (if-let 0x10 y)
+            (if (bar x))
+            (let ((tmp Reg (foo -1 false))) tmp))
+    "
+    let defs = parse(0u32, move src)?
+    assert defs.len() == 10u64
+    assert defs[0u64] is .Pragma { .. }
+    assert defs[2u64] is .Decl { def: DeclDef { pure: true, partial: true, rec: true, .. } }
+    assert defs[3u64] is .Decl { def: DeclDef { multi: true, .. } }
+    assert defs[4u64] is .Extern { def: .Constructor { .. } }
+    assert defs[5u64] is .Extern { def: .Extractor { infallible: true, .. } }
+    assert defs[6u64] is .Extern { def: .Const { .. } }
+    assert defs[7u64] is .Convert { .. }
+    assert defs[8u64] is .Extractor { .. }
+    if defs[9u64] is .Rule { def: r } {
+        assert r.prio == .Some(10i64)
+        assert r.name.is_some()
+        assert r.iflets.len() == 2u64
+        assert r.expr is .Let { .. }
+    } else {
+        assert false
+    }
+    assert expect_parse_error("(unknown_form 1 2)") is .Some(.ParseError { .. })
+    assert expect_parse_error("(decl incomplete") is .Some(.ParseError { .. })
+}
+
+test "sema rejects unknown type, arity mismatch, type mismatch, and unbound var" {
+    let err_ty = expect_compile_error("(decl f (NoSuchType) u32)")
+    assert err_ty is .Some(.TypeError { .. })
+
+    let err_arity = expect_compile_error("
+        (decl f (u32 u32) u32)
+        (rule (f x) x)
+    ")
+    assert err_arity is .Some(.TypeError { .. })
+
+    let err_mismatch = expect_compile_error("
+        (decl f (u32) bool)
+        (rule (f x) x)
+    ")
+    assert err_mismatch is .Some(.TypeError { .. })
+
+    let err_var = expect_compile_error("
+        (decl f (u32) u32)
+        (rule (f x) y)
+    ")
+    assert err_var is .Some(.TypeError { .. })
+
+    let err_const = expect_compile_error("
+        (decl f (u32) u32)
+        (rule (f $$MISSING) 0)
+    ")
+    assert err_const is .Some(.TypeError { .. })
+}
+
+test "sema rejects overlapping same-priority rules and shadowed lower-priority rules" {
+    let err_overlap = expect_compile_error("
+        (decl f (u32 u32) u32)
+        (rule (f 0 y) y)
+        (rule (f x 0) x)
+    ")
+    assert err_overlap is .Some(.OverlapError { .. })
+
+    let err_shadow = expect_compile_error("
+        (decl f (u32) u32)
+        (rule 10 (f x) x)
+        (rule 0 (f 0) 1)
+    ")
+    assert err_shadow is .Some(.UnreachableError { .. })
+
+    let err_conflict = expect_compile_error("
+        (decl f (u32 u32) u32)
+        (rule (f x @ 1 (and x 2)) 0)
+    ")
+    assert err_conflict is .Some(.UnreachableError { .. })
+}
+
+test "analysis rejects undeclared recursive term and accepts rec term" {
+    let err_rec = expect_compile_error("
+        (decl partial eval (u32) u32)
+        (rule 1 (eval 0) 0)
+        (rule 0 (eval x) (eval x))
+    ")
+    assert err_rec is .Some(.RecursionError { .. })
+
+    let ok_rec = compile_sources([
+        ("rec.isle", "
+            (decl partial rec eval (u32) u32)
+            (rule 1 (eval 0) 0)
+            (rule 0 (eval x) (eval x))
+        "),
+    ], CodegenOptions.default())?
+    assert ok_rec.contains("pub fn constructor_eval")
+    assert ok_rec.contains("constructor_eval(mut ctx, arg0)")
+}
+
+test "e2e compiles algebraic simplification rules (iadd zero, isub self, const fold)" {
+    let src = "
+        (type Expr (enum
+            (Const (val i64))
+            (Var (id u32))
+            (IAdd (lhs Expr) (rhs Expr))
+            (ISub (lhs Expr) (rhs Expr))))
+
+        (decl pure i64_add (i64 i64) i64)
+        (extern constructor i64_add ext_i64_add)
+
+        (decl partial simplify (Expr) Expr)
+
+        ; Constant folding: iadd(Const(a), Const(b)) => Const(a + b)
+        (rule fold_iadd 20
+            (simplify (Expr.IAdd (Expr.Const a) (Expr.Const b)))
+            (Expr.Const (i64_add a b)))
+
+        ; Additive identity: iadd(x, 0) => x
+        (rule iadd_zero_right 10
+            (simplify (Expr.IAdd x (Expr.Const 0)))
+            x)
+
+        ; Self subtraction: isub(x, x) => 0
+        (rule isub_self 10
+            (simplify (Expr.ISub x x))
+            (Expr.Const 0))
+
+        ; Fallback: identity
+        (rule simplify_fallback 0
+            (simplify e)
+            e)
+    "
+    let code = compile_sources([("alg.isle", move src)], CodegenOptions.default())?
+    // Recursive enum omits Copy
+    assert code.contains("@derive(Eq, Show)\npub enum Expr")
+    assert code.contains("pub trait Context")
+    assert code.contains("fn ext_i64_add(mut ctx: Self, arg0: i64, arg1: i64) -> i64;")
+    assert code.contains("pub fn constructor_simplify<C: Context>(mut ctx: C, arg0: Expr) -> Option<Expr>")
+    // Shared match on Expr variants
+    assert code.contains(".IAdd { lhs:")
+    assert code.contains(".ISub { lhs:")
+    // Non-linear equality check for isub(x, x)
+    assert code.contains(" == ")
+    // Constant folding calls extern constructor and runs before fallback
+    assert code.contains("ctx.ext_i64_add(")
+    assert code.contains("Rule fold_iadd")
+    assert code.contains("Rule iadd_zero_right")
+    assert code.contains("Rule isub_self")
+    assert code.contains("Rule simplify_fallback")
+}
+
+test "e2e compiles x64 add-imm vs add-reg lowering with priority, convert, macro, and backtracking" {
+    let src = "
+        (type Value (primitive Value))
+        (type Reg (primitive Reg))
+        (type MInst (enum
+            Nop
+            (AddImm (dst Reg) (src Reg) (imm i32))
+            (AddReg (dst Reg) (lhs Reg) (rhs Reg))))
+
+        (decl iadd (Value Value) Value)
+        (extern extractor iadd ext_iadd)
+
+        (decl imm32 (i32) Value)
+        (extern extractor imm32 ext_imm32)
+
+        (decl pure put_in_reg (Value) Reg)
+        (extern constructor put_in_reg ext_put_in_reg)
+        (convert Value Reg put_in_reg)
+
+        (decl alloc_dst (Value) Reg)
+        (extern constructor alloc_dst ext_alloc_dst)
+
+        (decl add_imm (Value i32) Value)
+        (extractor (add_imm x imm) (iadd x (imm32 imm)))
+
+        (decl partial lower (Value) MInst)
+
+        (rule lower_add_imm 10
+            (lower v @ (add_imm x imm))
+            (let ((dst Reg (alloc_dst v)))
+                (MInst.AddImm dst x imm)))
+
+        (rule lower_add_reg 0
+            (lower v @ (iadd x y))
+            (MInst.AddReg (alloc_dst v) x y))
+    "
+    let code = compile_sources([("x64.isle", move src)], CodegenOptions.default())?
+    // Non-recursive enum derives Copy, Eq, Show
+    assert code.contains("@derive(Copy, Eq, Show)\npub enum MInst")
+    // Context trait lists all extern extractors and constructors
+    assert code.contains("fn ext_iadd(mut ctx: Self, arg0: Value) -> Option<(Value, Value)>;")
+    assert code.contains("fn ext_imm32(mut ctx: Self, arg0: Value) -> Option<i32>;")
+    assert code.contains("fn ext_put_in_reg(mut ctx: Self, arg0: Value) -> Reg;")
+    assert code.contains("fn ext_alloc_dst(mut ctx: Self, arg0: Value) -> Reg;")
+    // Internal constructor signature
+    assert code.contains("pub fn constructor_lower<C: Context>(mut ctx: C, arg0: Value) -> Option<MInst>")
+    // Shared prefix: ext_iadd is called once, and inside its `.Some` branch ext_imm32 is tried first
+    assert std.text.count(code, "ctx.ext_iadd(") == 1u64
+    assert code.contains("is .Some(")
+    // Priority ordering & backtracking: AddImm appears before AddReg
+    let pos_imm = code.find("MInst.AddImm")?
+    let pos_reg = code.find("MInst.AddReg")?
+    assert pos_imm < pos_reg
+    // Implicit converter `Value -> Reg` emitted automatically
+    assert code.contains("ctx.ext_put_in_reg(")
+}
+
+test "e2e compiles infallible constructor, multi constructor, if-let guard, and extern const" {
+    let src = "
+        (extern const $$LIMIT u32)
+
+        (decl pure is_small (u32) bool)
+        (extern constructor is_small ext_is_small)
+
+        (decl pure infallible_id (u32) u32)
+        (rule 1 (infallible_id $$LIMIT) 0)
+        (rule 0 (infallible_id x)
+            (if-let true (is_small x))
+            x)
+        (rule -1 (infallible_id _) 42)
+
+        (decl multi expand (u32) u32)
+        (decl multi split (u32) u32)
+        (extern extractor split ext_split)
+        (rule (expand (split a)) a)
+    "
+    let opts = CodegenOptions {
+        namespace_name: "my_lowering",
+        emit_comments: true,
+        exclude_header: false,
+    }
+    let code = compile_sources([("misc.isle", move src)], opts)?
+    assert code.contains("namespace my_lowering")
+    // Infallible constructor returns direct `u32`, not `Option<u32>`
+    assert code.contains("pub fn constructor_infallible_id<C: Context>(mut ctx: C, arg0: u32) -> u32")
+    assert code.contains("LIMIT =>")
+    assert code.contains("ctx.ext_is_small(")
+    // Multi constructor returns `Vec<u32>` and loops over `ext_split`
+    assert code.contains("pub fn constructor_expand<C: Context>(mut ctx: C, arg0: u32) -> Vec<u32>")
+    assert code.contains("for ")
+    assert code.contains("returns.push(")
+}
+
+test "e2e compiles multi-file sources with struct types, lhs convert, and partial if guard" {
+    let types_src = "
+        (type Pair (struct (a u32) (b u32)))
+        (type Wrapped (enum (Boxed (inner Pair))))
+        (decl unwrap_pair (Pair) Wrapped)
+        (extern extractor unwrap_pair ext_unwrap_pair)
+        (convert Pair Wrapped unwrap_pair)
+        (decl pure partial non_zero (u32) u32)
+        (extern constructor non_zero ext_non_zero)
+    "
+    let rules_src = "
+        (decl partial swap_pair (Wrapped) Pair)
+        (rule (swap_pair (Pair x y))
+            (if (non_zero x))
+            (Pair y x))
+    "
+    let code = compile_sources(
+        [("types.isle", move types_src), ("rules.isle", move rules_src)],
+        CodegenOptions.default(),
+    )?
+    assert code.contains("/// - types.isle")
+    assert code.contains("/// - rules.isle")
+    assert code.contains("@derive(Copy, Eq, Show)\npub struct Pair")
+    assert code.contains("ctx.ext_unwrap_pair(arg0)")
+    assert code.contains("let Pair { a:")
+    assert code.contains("ctx.ext_non_zero(")
+    assert code.contains("Pair { a:")
+}

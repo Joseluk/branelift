@@ -1,0 +1,239 @@
+/// Source file table and byte-offset to `(line, col)` location tracking for ISLE.
+namespace branelift_isle
+
+/// A byte position inside one of the input ISLE source files.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct Pos {
+    pub file: u32,
+    pub offset: u32,
+}
+
+/// Create a new source position.
+pub fn Pos.new(file: u32, offset: u32) -> Pos {
+    Pos { file, offset }
+}
+
+/// Return the default unknown source position (`file: 0, offset: 0`).
+pub fn Pos.unknown() -> Pos {
+    Pos { file: 0u32, offset: 0u32 }
+}
+
+/// Report whether this position is the default unknown position.
+pub fn Pos.is_unknown(p: Pos) -> bool {
+    p.file == 0u32 && p.offset == 0u32
+}
+
+/// A half-open byte span `[from, to)` inside a source file.
+@derive(Copy, Eq, Hash, Show)
+pub struct Span {
+    pub from: Pos,
+    pub to: Pos,
+}
+
+/// Construct a span from two positions.
+pub fn Span.new(from: Pos, to: Pos) -> Span {
+    Span { from, to }
+}
+
+/// Construct a single-byte span starting at `pos`.
+pub fn Span.single(pos: Pos) -> Span {
+    Span {
+        from: pos,
+        to: Pos {
+            file: pos.file,
+            offset: pos.offset + 1u32,
+        },
+    }
+}
+
+/// One-indexed line and column pair resolved from a byte offset.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct LineCol {
+    pub line: u32,
+    pub col: u32,
+}
+
+/// Line-start byte offset index for a single source file.
+@derive(Eq, Show)
+pub struct LineMap {
+    /// Byte offset of the start of each line (`line_starts[0] == 0`).
+    pub line_starts: Vec<u32>,
+}
+
+/// Build a `LineMap` by scanning `text` for `\n` line breaks.
+pub fn LineMap.from_str(text: str) -> LineMap {
+    let starts: Vec<u32> = [0u32]
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == 10u8 {
+            starts.push((i + 1u64).to_u32())
+        }
+        i = i + 1u64
+    }
+    LineMap { line_starts: starts }
+}
+
+/// Return the 0-based line index containing byte `offset`.
+pub fn LineMap.line_index(m: LineMap, offset: u32) -> u32 {
+    let lo: u64 = 0u64
+    let hi: u64 = m.line_starts.len()
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if m.line_starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo.to_u32()
+}
+
+/// Return the 1-based `(line, col)` for byte `offset`.
+pub fn LineMap.line_col(m: LineMap, offset: u32) -> LineCol {
+    let idx = m.line_index(offset)
+    let start = m.line_starts[idx.to_u64()]
+    let col = if offset >= start { offset - start + 1u32 } else { 1u32 }
+    LineCol {
+        line: idx + 1u32,
+        col,
+    }
+}
+
+/// Return the starting byte offset of 0-based `line_idx`.
+pub fn LineMap.line_start(m: LineMap, line_idx: u32) -> u32 {
+    let i = line_idx.to_u64()
+    if i < m.line_starts.len() {
+        m.line_starts[i]
+    } else {
+        0u32
+    }
+}
+
+/// Return the total number of lines indexed by this map.
+pub fn LineMap.line_count(m: LineMap) -> u64 {
+    m.line_starts.len()
+}
+
+/// Arena of input ISLE source files, indexed by `Pos.file`.
+@derive(Eq, Show)
+pub struct Files {
+    pub file_names: Vec<str>,
+    pub file_texts: Vec<str>,
+    pub file_line_maps: Vec<LineMap>,
+}
+
+/// Create an empty `Files` table.
+pub fn Files.new() -> Files {
+    Files {
+        file_names: [],
+        file_texts: [],
+        file_line_maps: [],
+    }
+}
+
+/// Create a `Files` table from `(name, source)` pairs.
+pub fn Files.from_names_and_contents(entries: Vec<(str, str)>) -> Files {
+    let f = Files.new()
+    for entry in entries {
+        f.add_file(entry.0.clone(), entry.1.clone())
+    }
+    f
+}
+
+/// Add a single file to the table and return its file ID.
+pub fn Files.add_file(mut f: Files, move name: str, move text: str) -> u32 {
+    let id = f.file_names.len().to_u32()
+    let lmap = LineMap.from_str(text)
+    f.file_names.push(move name)
+    f.file_texts.push(move text)
+    f.file_line_maps.push(move lmap)
+    id
+}
+
+/// Return the number of stored files.
+pub fn Files.len(f: Files) -> u64 {
+    f.file_names.len()
+}
+
+/// Look up a file's name by ID.
+pub fn Files.file_name(f: Files, file: u32) -> Option<view str> {
+    let i = file.to_u64()
+    if i < f.file_names.len() {
+        .Some(f.file_names[i])
+    } else {
+        .None
+    }
+}
+
+/// Look up a file's source text by ID.
+pub fn Files.file_text(f: Files, file: u32) -> Option<view str> {
+    let i = file.to_u64()
+    if i < f.file_texts.len() {
+        .Some(f.file_texts[i])
+    } else {
+        .None
+    }
+}
+
+/// Resolve a `Pos` to a 1-based `LineCol`.
+pub fn Files.line_col(f: Files, pos: Pos) -> Option<LineCol> {
+    let i = pos.file.to_u64()
+    if i < f.file_line_maps.len() {
+        .Some(f.file_line_maps[i].line_col(pos.offset))
+    } else {
+        .None
+    }
+}
+
+/// Format a `Pos` as `filename:line:col`.
+pub fn Files.format_pos(f: Files, pos: Pos) -> str {
+    let i = pos.file.to_u64()
+    if i < f.file_names.len() {
+        let lc = f.file_line_maps[i].line_col(pos.offset)
+        let name = f.file_names[i]
+        "$name:${lc.line}:${lc.col}"
+    } else {
+        "<unknown>:${pos.file}:${pos.offset}"
+    }
+}
+
+/// Format a `Pos` as `filename line N` for comments in generated code.
+pub fn Files.pretty_print_line(f: Files, pos: Pos) -> str {
+    let i = pos.file.to_u64()
+    if i < f.file_names.len() {
+        let lc = f.file_line_maps[i].line_col(pos.offset)
+        let name = f.file_names[i]
+        "$name line ${lc.line}"
+    } else {
+        "<unknown> line 0"
+    }
+}
+
+/// Extract the source line text containing `pos` (without trailing newline).
+pub fn Files.line_text(f: Files, pos: Pos) -> str {
+    let i = pos.file.to_u64()
+    if i >= f.file_texts.len() {
+        return ""
+    }
+    let text = f.file_texts[i]
+    let lmap = f.file_line_maps[i]
+    let line_idx = lmap.line_index(pos.offset)
+    let start = lmap.line_start(line_idx).to_u64()
+    let next_idx = line_idx.to_u64() + 1u64
+    let end = if next_idx < lmap.line_starts.len() {
+        lmap.line_starts[next_idx].to_u64()
+    } else {
+        text.len()
+    }
+    let bytes: [u8] = text
+    let trim_end = end
+    if trim_end > start && bytes[trim_end - 1u64] == 10u8 {
+        trim_end = trim_end - 1u64
+    }
+    if trim_end > start && bytes[trim_end - 1u64] == 13u8 {
+        trim_end = trim_end - 1u64
+    }
+    text[start..trim_end].clone()
+}

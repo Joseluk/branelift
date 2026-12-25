@@ -1,0 +1,495 @@
+/// Semantic analysis: interned IDs, `TypeEnv`, and `TermEnv` registration.
+namespace branelift_isle
+
+/// Interned symbol identifier inside `TypeEnv`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct Sym {
+    pub index: u32,
+}
+
+/// Interned type identifier inside `TypeEnv`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct TypeId {
+    pub index: u32,
+}
+
+/// Enum variant index within its parent `SemaType.Enum`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct VariantId {
+    pub index: u32,
+}
+
+/// Interned term identifier inside `TermEnv`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct TermId {
+    pub index: u32,
+}
+
+/// Rule index inside `TermEnv.rules`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct RuleId {
+    pub index: u32,
+}
+
+/// Variable index inside a single `SemaRule`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct VarId {
+    pub index: u32,
+}
+
+pub const TYPE_BOOL: TypeId = TypeId { index: 0u32 }
+pub const TYPE_U8: TypeId = TypeId { index: 1u32 }
+pub const TYPE_U16: TypeId = TypeId { index: 2u32 }
+pub const TYPE_U32: TypeId = TypeId { index: 3u32 }
+pub const TYPE_U64: TypeId = TypeId { index: 4u32 }
+pub const TYPE_USIZE: TypeId = TypeId { index: 5u32 }
+pub const TYPE_I8: TypeId = TypeId { index: 6u32 }
+pub const TYPE_I16: TypeId = TypeId { index: 7u32 }
+pub const TYPE_I32: TypeId = TypeId { index: 8u32 }
+pub const TYPE_I64: TypeId = TypeId { index: 9u32 }
+pub const TYPE_ISIZE: TypeId = TypeId { index: 10u32 }
+pub const BUILTIN_TYPE_COUNT: u32 = 11u32
+
+/// Return true if `id` is a built-in type.
+pub fn TypeId.is_builtin(id: TypeId) -> bool {
+    id.index < BUILTIN_TYPE_COUNT
+}
+
+/// Return true if `id` is `bool`.
+pub fn TypeId.is_bool(id: TypeId) -> bool {
+    id.index == 0u32
+}
+
+/// Return true if `id` is a built-in integer type.
+pub fn TypeId.is_int(id: TypeId) -> bool {
+    id.index >= 1u32 && id.index < BUILTIN_TYPE_COUNT
+}
+
+/// Return true if `id` is a built-in signed integer type.
+pub fn TypeId.is_signed_int(id: TypeId) -> bool {
+    id.index >= 6u32 && id.index < BUILTIN_TYPE_COUNT
+}
+
+/// A resolved field of an enum variant or struct.
+@derive(Copy, Eq, Show)
+pub struct SemaField {
+    pub name: Sym,
+    pub ty: TypeId,
+    pub pos: Pos,
+}
+
+/// A resolved enum variant.
+@derive(Eq, Show)
+pub struct SemaVariant {
+    pub name: Sym,
+    pub fullname: Sym,
+    pub id: VariantId,
+    pub fields: Vec<SemaField>,
+    pub is_tuple: bool,
+    pub pos: Pos,
+}
+
+/// A resolved ISLE type definition.
+@derive(Eq, Show)
+pub enum SemaType {
+    Builtin {
+        pub id: TypeId,
+        pub name: Sym,
+    },
+    Primitive {
+        pub id: TypeId,
+        pub name: Sym,
+        pub prim_name: Sym,
+        pub pos: Pos,
+    },
+    Enum {
+        pub id: TypeId,
+        pub name: Sym,
+        pub is_extern: bool,
+        pub is_nodebug: bool,
+        pub variants: Vec<SemaVariant>,
+        pub pos: Pos,
+    },
+    Struct {
+        pub id: TypeId,
+        pub name: Sym,
+        pub is_extern: bool,
+        pub is_nodebug: bool,
+        pub fields: Vec<SemaField>,
+        pub is_tuple: bool,
+        pub pos: Pos,
+    },
+}
+
+/// Return the symbol name of a `SemaType`.
+pub fn SemaType.name_sym(ty: SemaType) -> Sym {
+    match ty {
+        .Builtin { name, .. } => name,
+        .Primitive { name, .. } => name,
+        .Enum { name, .. } => name,
+        .Struct { name, .. } => name,
+    }
+}
+
+/// Environment holding interned symbols, types, and external constants.
+pub struct TypeEnv {
+    pub syms: Vec<str>,
+    pub sym_map: Map<str, Sym>,
+    pub types: Vec<SemaType>,
+    pub type_map: Map<Sym, TypeId>,
+    pub const_types: Map<Sym, TypeId>,
+}
+
+/// Create a `TypeEnv` pre-populated with ISLE's built-in scalar types.
+pub fn TypeEnv.new() -> TypeEnv {
+    let env = TypeEnv {
+        syms: [],
+        sym_map: Map.new(),
+        types: [],
+        type_map: Map.new(),
+        const_types: Map.new(),
+    }
+    let builtins: Vec<str> = [
+        "bool", "u8", "u16", "u32", "u64", "usize",
+        "i8", "i16", "i32", "i64", "isize",
+    ]
+    for name in builtins {
+        let sym = env.intern_sym(name)
+        let id = TypeId { index: env.types.len().to_u32() }
+        env.types.push(.Builtin { id, name: sym })
+        env.type_map.insert(sym, id)
+    }
+    env
+}
+
+/// Intern `s` and return its `Sym` identifier.
+pub fn TypeEnv.intern_sym(mut env: TypeEnv, s: str) -> Sym {
+    if env.sym_map.get_view(s) is .Some(sym) {
+        return sym.to_owned()
+    }
+    let id = Sym { index: env.syms.len().to_u32() }
+    env.syms.push(s.clone())
+    env.sym_map.insert(s.clone(), id)
+    id
+}
+
+/// Look up an already-interned symbol without mutating `env`.
+pub fn TypeEnv.lookup_sym(env: TypeEnv, s: str) -> Option<Sym> {
+    match env.sym_map.get_view(s) {
+        .Some(sym) => .Some(sym.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Return the string name of `sym`.
+pub fn TypeEnv.sym_name(env: TypeEnv, sym: Sym) -> view str {
+    env.syms[sym.index.to_u64()]
+}
+
+/// Look up a `TypeId` by name.
+pub fn TypeEnv.lookup_type(env: TypeEnv, name: str) -> Option<TypeId> {
+    let .Some(sym) = env.lookup_sym(name) else { return .None }
+    match env.type_map.get_view(sym) {
+        .Some(tid) => .Some(tid.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Return the display name of `ty`.
+pub fn TypeEnv.type_name(env: TypeEnv, ty: TypeId) -> view str {
+    let sym = env.types[ty.index.to_u64()].name_sym()
+    env.syms[sym.index.to_u64()]
+}
+
+/// Return true if `ty` is a primitive or built-in scalar type.
+pub fn TypeEnv.is_primitive_or_builtin(env: TypeEnv, ty: TypeId) -> bool {
+    match env.types[ty.index.to_u64()] {
+        .Builtin { .. } => true,
+        .Primitive { .. } => true,
+        .Enum { .. } => false,
+        .Struct { .. } => false,
+    }
+}
+
+priv fn resolve_field_list(
+    mut env: TypeEnv,
+    fl: FieldList,
+) -> (Vec<SemaField>, bool) fails { IsleError } {
+    match fl {
+        .Unit => ([], false),
+        .Struct { fields, .. } => {
+            let out: Vec<SemaField> = []
+            let seen: Set<Sym> = Set.new()
+            for f in fields {
+                let fname = env.intern_sym(f.name.name)
+                if seen.contains(fname) {
+                    fail IsleError.type_err(f.pos, "duplicate field '${f.name.name}'")
+                }
+                seen.insert(fname)
+                let .Some(fty) = env.lookup_type(f.ty.name) else {
+                    fail IsleError.type_err(f.ty.pos, "unknown field type '${f.ty.name}'")
+                }
+                out.push(SemaField { name: fname, ty: fty, pos: f.pos })
+            }
+            (out, false)
+        },
+        .Tuple { fields, .. } => {
+            let out: Vec<SemaField> = []
+            for f in fields {
+                let fname = env.intern_sym("f${f.index}")
+                let .Some(fty) = env.lookup_type(f.ty.name) else {
+                    fail IsleError.type_err(f.ty.pos, "unknown tuple field type '${f.ty.name}'")
+                }
+                out.push(SemaField { name: fname, ty: fty, pos: f.pos })
+            }
+            (out, true)
+        },
+    }
+}
+
+/// Build a `TypeEnv` from parsed AST definitions.
+pub fn TypeEnv.from_ast(defs: Vec<Def>) -> TypeEnv fails { IsleError } {
+    let env = TypeEnv.new()
+    let type_defs: Vec<(TypeId, u64)> = []
+    let di: u64 = 0u64
+    while di < defs.len() {
+        if defs[di] is .Type { def } {
+            let name_sym = env.intern_sym(def.name.name)
+            if env.type_map.contains(name_sym) {
+                fail IsleError.type_err(def.pos, "duplicate type '${def.name.name}'")
+            }
+            if def.is_extern && def.is_nodebug {
+                fail IsleError.type_err(def.pos, "extern type '${def.name.name}' cannot also be nodebug")
+            }
+            let tid = TypeId { index: env.types.len().to_u32() }
+            env.type_map.insert(name_sym, tid)
+            let placeholder: SemaType = match def.ty {
+                .Primitive { ident, pos } => {
+                    let psym = env.intern_sym(ident.name)
+                    .Primitive { id: tid, name: name_sym, prim_name: psym, pos }
+                },
+                .Enum { pos, .. } => {
+                    .Enum {
+                        id: tid,
+                        name: name_sym,
+                        is_extern: def.is_extern,
+                        is_nodebug: def.is_nodebug,
+                        variants: [],
+                        pos,
+                    }
+                },
+                .Struct { pos, .. } => {
+                    .Struct {
+                        id: tid,
+                        name: name_sym,
+                        is_extern: def.is_extern,
+                        is_nodebug: def.is_nodebug,
+                        fields: [],
+                        is_tuple: false,
+                        pos,
+                    }
+                },
+            }
+            env.types.push(move placeholder)
+            type_defs.push((tid, di))
+        }
+        di = di + 1u64
+    }
+
+    for pair in type_defs {
+        let tid = pair.0
+        let idx = pair.1
+        if defs[idx] is .Type { def } {
+            match def.ty {
+                .Primitive { .. } => {},
+                .Enum { variants, pos } => {
+                    let name_sym = env.intern_sym(def.name.name)
+                    let sema_vars: Vec<SemaVariant> = []
+                    let seen_vars: Set<Sym> = Set.new()
+                    for v in variants {
+                        let vsym = env.intern_sym(v.name.name)
+                        if seen_vars.contains(vsym) {
+                            fail IsleError.type_err(v.pos, "duplicate variant '${v.name.name}' in enum '${def.name.name}'")
+                        }
+                        seen_vars.insert(vsym)
+                        let full = Variant.full_name(def.name, v.name)
+                        let fsym = env.intern_sym(full.name)
+                        let res = resolve_field_list(mut env, v.fields)?
+                        let vid = VariantId { index: sema_vars.len().to_u32() }
+                        sema_vars.push(SemaVariant {
+                            name: vsym,
+                            fullname: fsym,
+                            id: vid,
+                            fields: move res.0,
+                            is_tuple: res.1,
+                            pos: v.pos,
+                        })
+                    }
+                    env.types[tid.index.to_u64()] = .Enum {
+                        id: tid,
+                        name: name_sym,
+                        is_extern: def.is_extern,
+                        is_nodebug: def.is_nodebug,
+                        variants: move sema_vars,
+                        pos,
+                    }
+                },
+                .Struct { fields, pos } => {
+                    let name_sym = env.intern_sym(def.name.name)
+                    let res = resolve_field_list(mut env, fields)?
+                    env.types[tid.index.to_u64()] = .Struct {
+                        id: tid,
+                        name: name_sym,
+                        is_extern: def.is_extern,
+                        is_nodebug: def.is_nodebug,
+                        fields: move res.0,
+                        is_tuple: res.1,
+                        pos,
+                    }
+                },
+            }
+        }
+    }
+
+    for def in defs {
+        if def is .Extern { def: edef } {
+            if edef is .Const { name, ty, pos } {
+                let csym = env.intern_sym(name.name)
+                if env.const_types.contains(csym) {
+                    fail IsleError.type_err(pos, "duplicate extern const '$$${name.name}'")
+                }
+                let .Some(tid) = env.lookup_type(ty.name) else {
+                    fail IsleError.type_err(ty.pos, "unknown type '${ty.name}' for extern const '$$${name.name}'")
+                }
+                env.const_types.insert(csym, tid)
+            }
+        }
+    }
+
+    env
+}
+
+/// Environment holding all declared terms, implicit converters, and typed rules.
+pub struct TermEnv {
+    pub terms: Vec<SemaTerm>,
+    pub term_map: Map<Sym, TermId>,
+    pub converters: Map<(TypeId, TypeId), TermId>,
+    pub rules: Vec<SemaRule>,
+}
+
+/// Look up a `TermId` by symbol name.
+pub fn TermEnv.lookup_term(env: TermEnv, tyenv: TypeEnv, name: str) -> Option<TermId> {
+    let .Some(sym) = tyenv.lookup_sym(name) else { return .None }
+    match env.term_map.get_view(sym) {
+        .Some(tid) => .Some(tid.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Build `TermEnv` by registering variants, declarations, externs, extractors, converters, and rules.
+pub fn TermEnv.from_ast(mut tyenv: TypeEnv, defs: Vec<Def>) -> TermEnv fails { IsleError } {
+    let env = TermEnv {
+        terms: [],
+        term_map: Map.new(),
+        converters: Map.new(),
+        rules: [],
+    }
+    register_type_terms(tyenv, mut env)?
+    register_decls(mut tyenv, mut env, defs)?
+    register_externs_and_extractors(tyenv, mut env, defs)?
+    register_converters(tyenv, mut env, defs)?
+    check_all_rules(mut tyenv, mut env, defs)?
+    env
+}
+
+priv fn register_type_terms(tyenv: TypeEnv, mut env: TermEnv) fails { IsleError } {
+    for ty in tyenv.types {
+        match ty {
+            .Enum { id, variants, .. } => {
+                for v in variants {
+                    if env.term_map.contains(v.fullname) {
+                        let nm = tyenv.sym_name(v.fullname)
+                        fail IsleError.type_err(v.pos, "duplicate term '$nm'")
+                    }
+                    let arg_tys: Vec<TypeId> = []
+                    for f in v.fields {
+                        arg_tys.push(f.ty)
+                    }
+                    let tid = TermId { index: env.terms.len().to_u32() }
+                    env.terms.push(SemaTerm {
+                        id: tid,
+                        name: v.fullname,
+                        decl_pos: v.pos,
+                        kind: .EnumVariant {
+                            variant: v.id,
+                            arg_tys: move arg_tys,
+                            ret_ty: id,
+                        },
+                    })
+                    env.term_map.insert(v.fullname, tid)
+                }
+            },
+            .Struct { id, name, fields, pos, .. } => {
+                if env.term_map.contains(name) {
+                    let nm = tyenv.sym_name(name)
+                    fail IsleError.type_err(pos, "duplicate term '$nm'")
+                }
+                let arg_tys: Vec<TypeId> = []
+                for f in fields {
+                    arg_tys.push(f.ty)
+                }
+                let tid = TermId { index: env.terms.len().to_u32() }
+                env.terms.push(SemaTerm {
+                    id: tid,
+                    name,
+                    decl_pos: pos,
+                    kind: .Struct {
+                        arg_tys: move arg_tys,
+                        ret_ty: id,
+                    },
+                })
+                env.term_map.insert(name, tid)
+            },
+            .Builtin { .. } => {},
+            .Primitive { .. } => {},
+        }
+    }
+}
+
+priv fn register_decls(mut tyenv: TypeEnv, mut env: TermEnv, defs: Vec<Def>) fails { IsleError } {
+    for def in defs {
+        if def is .Decl { def: d } {
+            let sym = tyenv.intern_sym(d.term.name)
+            if env.term_map.contains(sym) {
+                fail IsleError.type_err(d.pos, "duplicate term declaration '${d.term.name}'")
+            }
+            let arg_tys: Vec<TypeId> = []
+            for at in d.arg_tys {
+                let .Some(tid) = tyenv.lookup_type(at.name) else {
+                    fail IsleError.type_err(at.pos, "unknown argument type '${at.name}'")
+                }
+                arg_tys.push(tid)
+            }
+            let .Some(ret_ty) = tyenv.lookup_type(d.ret_ty.name) else {
+                fail IsleError.type_err(d.ret_ty.pos, "unknown return type '${d.ret_ty.name}'")
+            }
+            let term_id = TermId { index: env.terms.len().to_u32() }
+            env.terms.push(SemaTerm {
+                id: term_id,
+                name: sym,
+                decl_pos: d.pos,
+                kind: .Decl {
+                    arg_tys: move arg_tys,
+                    ret_ty,
+                    pure: d.pure,
+                    multi: d.multi,
+                    partial: d.partial,
+                    rec: d.rec,
+                    constructor_kind: .None,
+                    extractor_kind: .None,
+                },
+            })
+            env.term_map.insert(sym, term_id)
+        }
+    }
+}

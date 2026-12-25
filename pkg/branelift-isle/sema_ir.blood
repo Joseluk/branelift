@@ -1,0 +1,590 @@
+/// Typed semantic IR for terms, signatures, patterns, expressions, and rules.
+namespace branelift_isle
+
+/// Return convention of a constructor or extractor function.
+@derive(Copy, Eq, Hash, Show)
+pub enum ReturnKind {
+    Plain,
+    Option,
+    Iterator,
+}
+
+/// Signature of an external or generated constructor/extractor function.
+@derive(Eq, Show)
+pub struct ExternalSig {
+    pub func_name: str,
+    pub param_tys: Vec<TypeId>,
+    pub ret_tys: Vec<TypeId>,
+    pub ret_kind: ReturnKind,
+}
+
+/// How a term's constructor is implemented.
+@derive(Eq, Show)
+pub enum ConstructorKind {
+    Internal,
+    External { pub func_name: str },
+}
+
+/// How a term's extractor is implemented.
+@derive(Eq, Show)
+pub enum ExtractorKind {
+    Internal { pub template: Pattern, pub arg_count: u32 },
+    External { pub func_name: str, pub infallible: bool },
+}
+
+/// Kind of a declared term in `TermEnv`.
+@derive(Eq, Show)
+pub enum TermKind {
+    EnumVariant {
+        pub variant: VariantId,
+        pub arg_tys: Vec<TypeId>,
+        pub ret_ty: TypeId,
+    },
+    Struct {
+        pub arg_tys: Vec<TypeId>,
+        pub ret_ty: TypeId,
+    },
+    Decl {
+        pub arg_tys: Vec<TypeId>,
+        pub ret_ty: TypeId,
+        pub pure: bool,
+        pub multi: bool,
+        pub partial: bool,
+        pub rec: bool,
+        pub constructor_kind: Option<ConstructorKind>,
+        pub extractor_kind: Option<ExtractorKind>,
+    },
+}
+
+/// One term entry in `TermEnv`.
+@derive(Eq, Show)
+pub struct SemaTerm {
+    pub id: TermId,
+    pub name: Sym,
+    pub decl_pos: Pos,
+    pub kind: TermKind,
+}
+
+/// Return the argument types of `term`.
+pub fn SemaTerm.arg_tys(t: SemaTerm) -> view Vec<TypeId> {
+    match t.kind {
+        .EnumVariant { arg_tys, .. } => arg_tys,
+        .Struct { arg_tys, .. } => arg_tys,
+        .Decl { arg_tys, .. } => arg_tys,
+    }
+}
+
+/// Return the return type of `term`.
+pub fn SemaTerm.ret_ty(t: SemaTerm) -> TypeId {
+    match t.kind {
+        .EnumVariant { ret_ty, .. } => ret_ty,
+        .Struct { ret_ty, .. } => ret_ty,
+        .Decl { ret_ty, .. } => ret_ty,
+    }
+}
+
+/// Return true if `term` is declared `partial`.
+pub fn SemaTerm.is_partial(t: SemaTerm) -> bool {
+    match t.kind {
+        .Decl { partial, .. } => partial,
+        _ => false,
+    }
+}
+
+/// Return true if `term` is declared `multi`.
+pub fn SemaTerm.is_multi(t: SemaTerm) -> bool {
+    match t.kind {
+        .Decl { multi, .. } => multi,
+        _ => false,
+    }
+}
+
+/// Return true if `term` is declared `pure`.
+pub fn SemaTerm.is_pure(t: SemaTerm) -> bool {
+    match t.kind {
+        .Decl { pure, .. } => pure,
+        _ => true,
+    }
+}
+
+/// Return true if `term` is declared `rec`.
+pub fn SemaTerm.is_recursive(t: SemaTerm) -> bool {
+    match t.kind {
+        .Decl { rec, .. } => rec,
+        _ => false,
+    }
+}
+
+/// Return true if `term` has an external constructor.
+pub fn SemaTerm.has_external_constructor(t: SemaTerm) -> bool {
+    match t.kind {
+        .Decl { constructor_kind: .Some(.External { .. }), .. } => true,
+        _ => false,
+    }
+}
+
+/// Return true if `term` has an external extractor.
+pub fn SemaTerm.has_external_extractor(t: SemaTerm) -> bool {
+    match t.kind {
+        .Decl { extractor_kind: .Some(.External { .. }), .. } => true,
+        _ => false,
+    }
+}
+
+/// Return the constructor function signature for `term`, if it has one.
+pub fn SemaTerm.constructor_sig(t: SemaTerm, tyenv: TypeEnv) -> Option<ExternalSig> {
+    match t.kind {
+        .Decl { arg_tys, ret_ty, multi, partial, constructor_kind, .. } => {
+            let .Some(ck) = constructor_kind else { return .None }
+            let func_name: str = match ck {
+                .Internal => {
+                    let tname = tyenv.sym_name(t.name)
+                    "constructor_$tname"
+                },
+                .External { func_name } => func_name.clone(),
+            }
+            let ret_kind: ReturnKind = if multi {
+                .Iterator
+            } else if partial {
+                .Option
+            } else {
+                .Plain
+            }
+            .Some(ExternalSig {
+                func_name,
+                param_tys: arg_tys.clone(),
+                ret_tys: [ret_ty],
+                ret_kind,
+            })
+        },
+        _ => .None,
+    }
+}
+
+/// Return the external extractor function signature for `term`, if it has one.
+pub fn SemaTerm.extractor_sig(t: SemaTerm) -> Option<ExternalSig> {
+    match t.kind {
+        .Decl { arg_tys, ret_ty, multi, extractor_kind, .. } => {
+            let .Some(.External { func_name, infallible }) = extractor_kind else { return .None }
+            let ret_kind: ReturnKind = if multi {
+                .Iterator
+            } else if infallible {
+                .Plain
+            } else {
+                .Option
+            }
+            .Some(ExternalSig {
+                func_name: func_name.clone(),
+                param_tys: [ret_ty],
+                ret_tys: arg_tys.clone(),
+                ret_kind,
+            })
+        },
+        _ => .None,
+    }
+}
+
+priv fn set_constructor_kind(mut term: SemaTerm, move ck: ConstructorKind) {
+    if term.kind is .Decl { arg_tys, ret_ty, pure, multi, partial, rec, extractor_kind, .. } {
+        let new_kind: TermKind = .Decl {
+            arg_tys: arg_tys.clone(),
+            ret_ty,
+            pure,
+            multi,
+            partial,
+            rec,
+            constructor_kind: .Some(move ck),
+            extractor_kind: extractor_kind.clone(),
+        }
+        term.kind = move new_kind
+    }
+}
+
+priv fn set_extractor_kind(mut term: SemaTerm, move ek: ExtractorKind) {
+    if term.kind is .Decl { arg_tys, ret_ty, pure, multi, partial, rec, constructor_kind, .. } {
+        let new_kind: TermKind = .Decl {
+            arg_tys: arg_tys.clone(),
+            ret_ty,
+            pure,
+            multi,
+            partial,
+            rec,
+            constructor_kind: constructor_kind.clone(),
+            extractor_kind: .Some(move ek),
+        }
+        term.kind = move new_kind
+    }
+}
+
+/// A type-checked LHS pattern node.
+@derive(Eq, Show)
+pub enum SemaPattern {
+    Var { pub var: VarId, pub ty: TypeId },
+    BindPattern { pub var: VarId, pub subpat: SemaPattern, pub ty: TypeId },
+    Wildcard { pub ty: TypeId },
+    MatchEqual { pub var: VarId, pub ty: TypeId },
+    ConstBool { pub val: bool, pub ty: TypeId },
+    ConstInt { pub val: IntLit, pub ty: TypeId },
+    ConstPrim { pub val: Sym, pub ty: TypeId },
+    Variant { pub ty: TypeId, pub variant: VariantId, pub args: Vec<SemaPattern> },
+    Struct { pub ty: TypeId, pub args: Vec<SemaPattern> },
+    Term {
+        pub term: TermId,
+        pub args: Vec<SemaPattern>,
+        pub arg_tys: Vec<TypeId>,
+        pub ret_ty: TypeId,
+        pub infallible: bool,
+        pub multi: bool,
+    },
+    And { pub subpats: Vec<SemaPattern>, pub ty: TypeId },
+}
+
+/// A type-checked RHS expression node.
+@derive(Eq, Show)
+pub enum SemaExpr {
+    Term {
+        pub term: TermId,
+        pub args: Vec<SemaExpr>,
+        pub ty: TypeId,
+        pub pure: bool,
+        pub infallible: bool,
+        pub multi: bool,
+    },
+    Variant { pub ty: TypeId, pub variant: VariantId, pub args: Vec<SemaExpr> },
+    Struct { pub ty: TypeId, pub args: Vec<SemaExpr> },
+    Var { pub var: VarId, pub ty: TypeId },
+    ConstBool { pub val: bool, pub ty: TypeId },
+    ConstInt { pub val: IntLit, pub ty: TypeId },
+    ConstPrim { pub val: Sym, pub ty: TypeId },
+    Let { pub defs: Vec<SemaLetDef>, pub body: SemaExpr, pub ty: TypeId },
+}
+
+/// Return the resolved type of `e`.
+pub fn SemaExpr.ty(e: SemaExpr) -> TypeId {
+    match e {
+        .Term { ty, .. } => ty,
+        .Variant { ty, .. } => ty,
+        .Struct { ty, .. } => ty,
+        .Var { ty, .. } => ty,
+        .ConstBool { ty, .. } => ty,
+        .ConstInt { ty, .. } => ty,
+        .ConstPrim { ty, .. } => ty,
+        .Let { ty, .. } => ty,
+    }
+}
+
+/// One typed `(let ...)` binding.
+@derive(Eq, Show)
+pub struct SemaLetDef {
+    pub var: VarId,
+    pub ty: TypeId,
+    pub val: SemaExpr,
+}
+
+/// One typed `(if-let ...)` guard.
+@derive(Eq, Show)
+pub struct SemaIfLet {
+    pub pattern: SemaPattern,
+    pub expr: SemaExpr,
+    pub pos: Pos,
+}
+
+/// Metadata for a variable bound inside a rule.
+@derive(Copy, Eq, Show)
+pub struct BoundVar {
+    pub id: VarId,
+    pub name: Sym,
+    pub ty: TypeId,
+}
+
+/// A fully type-checked ISLE rewrite rule.
+@derive(Eq, Show)
+pub struct SemaRule {
+    pub id: RuleId,
+    pub name: Option<Sym>,
+    pub prio: i64,
+    pub root_term: TermId,
+    pub args: Vec<SemaPattern>,
+    pub iflets: Vec<SemaIfLet>,
+    pub rhs: SemaExpr,
+    pub vars: Vec<BoundVar>,
+    pub pos: Pos,
+}
+
+/// Register `(extern constructor/extractor ...)` and `(extractor ...)` macro definitions.
+priv fn register_externs_and_extractors(
+    tyenv: TypeEnv,
+    mut env: TermEnv,
+    defs: Vec<Def>,
+) fails { IsleError } {
+    for def in defs {
+        match def {
+            .Extern { def: edef } => {
+                match edef {
+                    .Constructor { term, func, pos } => {
+                        let .Some(tid) = env.lookup_term(tyenv, term.name) else {
+                            fail IsleError.type_err(pos, "unknown term '${term.name}' in extern constructor")
+                        }
+                        let idx = tid.index.to_u64()
+                        match env.terms[idx].kind {
+                            .Decl { constructor_kind, .. } => {
+                                if constructor_kind.is_some() {
+                                    fail IsleError.type_err(pos, "duplicate constructor for term '${term.name}'")
+                                }
+                                set_constructor_kind(mut env.terms[idx], .External { func_name: func.name.clone() })
+                            },
+                            _ => fail IsleError.type_err(pos, "cannot attach extern constructor to non-decl term '${term.name}'"),
+                        }
+                    },
+                    .Extractor { term, func, infallible, pos } => {
+                        let .Some(tid) = env.lookup_term(tyenv, term.name) else {
+                            fail IsleError.type_err(pos, "unknown term '${term.name}' in extern extractor")
+                        }
+                        let idx = tid.index.to_u64()
+                        match env.terms[idx].kind {
+                            .Decl { extractor_kind, .. } => {
+                                if extractor_kind.is_some() {
+                                    fail IsleError.type_err(pos, "duplicate extractor for term '${term.name}'")
+                                }
+                                set_extractor_kind(
+                                    mut env.terms[idx],
+                                    .External { func_name: func.name.clone(), infallible },
+                                )
+                            },
+                            _ => fail IsleError.type_err(pos, "cannot attach extern extractor to non-decl term '${term.name}'"),
+                        }
+                    },
+                    .Const { .. } => {},
+                }
+            },
+            .Extractor { def: xdef } => {
+                let .Some(tid) = env.lookup_term(tyenv, xdef.term.name) else {
+                    fail IsleError.type_err(xdef.pos, "unknown term '${xdef.term.name}' in extractor macro")
+                }
+                let idx = tid.index.to_u64()
+                match env.terms[idx].kind {
+                    .Decl { arg_tys, extractor_kind, .. } => {
+                        if extractor_kind.is_some() {
+                            fail IsleError.type_err(xdef.pos, "duplicate extractor for term '${xdef.term.name}'")
+                        }
+                        if arg_tys.len() != xdef.args.len() {
+                            fail IsleError.type_err(
+                                xdef.pos,
+                                "extractor '${xdef.term.name}' expects ${arg_tys.len()} args, got ${xdef.args.len()}",
+                            )
+                        }
+                        let tmpl = xdef.template.to_macro_template(xdef.args)
+                        set_extractor_kind(
+                            mut env.terms[idx],
+                            .Internal {
+                                template: move tmpl,
+                                arg_count: xdef.args.len().to_u32(),
+                            },
+                        )
+                    },
+                    _ => fail IsleError.type_err(xdef.pos, "cannot define extractor macro for non-decl term '${xdef.term.name}'"),
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Register `(convert inner outer term)` implicit coercion definitions.
+priv fn register_converters(tyenv: TypeEnv, mut env: TermEnv, defs: Vec<Def>) fails { IsleError } {
+    for def in defs {
+        if def is .Convert { def: c } {
+            let .Some(inner) = tyenv.lookup_type(c.inner_ty.name) else {
+                fail IsleError.type_err(c.inner_ty.pos, "unknown inner type '${c.inner_ty.name}' in convert")
+            }
+            let .Some(outer) = tyenv.lookup_type(c.outer_ty.name) else {
+                fail IsleError.type_err(c.outer_ty.pos, "unknown outer type '${c.outer_ty.name}' in convert")
+            }
+            if inner == outer {
+                fail IsleError.type_err(c.pos, "converter inner and outer types must differ")
+            }
+            let .Some(tid) = env.lookup_term(tyenv, c.term.name) else {
+                fail IsleError.type_err(c.term.pos, "unknown converter term '${c.term.name}'")
+            }
+            let term = env.terms[tid.index.to_u64()]
+            if term.arg_tys().len() != 1u64 {
+                fail IsleError.type_err(c.pos, "converter term '${c.term.name}' must take exactly 1 argument")
+            }
+            if term.arg_tys()[0u64] != inner || term.ret_ty() != outer {
+                fail IsleError.type_err(
+                    c.pos,
+                    "converter term '${c.term.name}' signature does not match (${c.inner_ty.name}) -> ${c.outer_ty.name}",
+                )
+            }
+            if env.converters.contains((inner, outer)) {
+                fail IsleError.type_err(
+                    c.pos,
+                    "duplicate converter from '${c.inner_ty.name}' to '${c.outer_ty.name}'",
+                )
+            }
+            env.converters.insert((inner, outer), tid)
+        }
+    }
+}
+
+/// Validate integer literal `val` fits in `ty` (or allow for opaque primitive types).
+priv fn check_int_lit_type(tyenv: TypeEnv, val: IntLit, ty: TypeId, pos: Pos) fails { IsleError } {
+    if ty == TYPE_BOOL {
+        fail IsleError.type_err(pos, "integer literal $val cannot have type 'bool'")
+    }
+    if !ty.is_int() {
+        if tyenv.types[ty.index.to_u64()] is .Primitive { .. } {
+            return
+        }
+        let tname = tyenv.type_name(ty)
+        fail IsleError.type_err(pos, "integer literal $val cannot have non-integer type '$tname'")
+    }
+    if !ty.is_signed_int() {
+        if val.negative {
+            let tname = tyenv.type_name(ty)
+            fail IsleError.type_err(pos, "negative literal $val invalid for unsigned type '$tname'")
+        }
+        let max_u: u64 = if ty == TYPE_U8 {
+            255u64
+        } else if ty == TYPE_U16 {
+            65535u64
+        } else if ty == TYPE_U32 {
+            4294967295u64
+        } else {
+            18446744073709551615u64
+        }
+        if val.value > max_u {
+            let tname = tyenv.type_name(ty)
+            fail IsleError.type_err(pos, "integer literal $val out of range for '$tname'")
+        }
+    } else {
+        let max_pos: u64 = if ty == TYPE_I8 {
+            127u64
+        } else if ty == TYPE_I16 {
+            32767u64
+        } else if ty == TYPE_I32 {
+            2147483647u64
+        } else {
+            9223372036854775807u64
+        }
+        let max_neg: u64 = max_pos + 1u64
+        if val.negative {
+            if val.value > max_neg {
+                let tname = tyenv.type_name(ty)
+                fail IsleError.type_err(pos, "integer literal $val out of range for '$tname'")
+            }
+        } else if val.value > max_pos {
+            let tname = tyenv.type_name(ty)
+            fail IsleError.type_err(pos, "integer literal $val out of range for '$tname'")
+        }
+    }
+}
+
+/// Variable scope active while type-checking a single rule.
+priv struct RuleScope {
+    pub var_map: Map<Sym, VarId>,
+    pub vars: Vec<BoundVar>,
+}
+
+priv fn RuleScope.new() -> RuleScope {
+    RuleScope {
+        var_map: Map.new(),
+        vars: [],
+    }
+}
+
+priv fn RuleScope.bind_new(mut sc: RuleScope, name: Sym, ty: TypeId) -> VarId {
+    let id = VarId { index: sc.vars.len().to_u32() }
+    sc.vars.push(BoundVar { id, name, ty })
+    sc.var_map.insert(name, id)
+    id
+}
+
+priv fn RuleScope.lookup(sc: RuleScope, name: Sym) -> Option<BoundVar> {
+    let .Some(vid) = sc.var_map.get_view(name) else { return .None }
+    .Some(sc.vars[vid.index.to_u64()])
+}
+
+/// Free-function helper for sibling files to allocate a fresh binding in `sc`.
+priv fn scope_new() -> RuleScope {
+    RuleScope.new()
+}
+
+/// Free-function helper for sibling files to bind a new variable in `sc`.
+priv fn scope_bind_new(mut sc: RuleScope, name: Sym, ty: TypeId) -> VarId {
+    sc.bind_new(name, ty)
+}
+
+/// Free-function helper for sibling files to look up a variable in `sc`.
+priv fn scope_lookup(sc: RuleScope, name: Sym) -> Option<BoundVar> {
+    sc.lookup(name)
+}
+
+/// Infer the type of an expression when unambiguous (used for `if-let` guards).
+priv fn infer_expr_type(tyenv: TypeEnv, env: TermEnv, scope: RuleScope, e: Expr) -> Option<TypeId> {
+    match e {
+        .Term { sym, .. } => {
+            let .Some(tid) = env.lookup_term(tyenv, sym.name) else { return .None }
+            .Some(env.terms[tid.index.to_u64()].ret_ty())
+        },
+        .Var { name, .. } => {
+            let .Some(sym) = tyenv.lookup_sym(name.name) else { return .None }
+            match scope.lookup(sym) {
+                .Some(bv) => .Some(bv.ty),
+                .None => .None,
+            }
+        },
+        .ConstBool { .. } => .Some(TYPE_BOOL),
+        .ConstPrim { val, .. } => {
+            let .Some(sym) = tyenv.lookup_sym(val.name) else { return .None }
+            match tyenv.const_types.get_view(sym) {
+                .Some(tid) => .Some(tid.to_owned()),
+                .None => .None,
+            }
+        },
+        .Let { body, .. } => infer_expr_type(tyenv, env, scope, body),
+        .ConstInt { .. } => .None,
+    }
+}
+
+/// Infer the type of a pattern when unambiguous (fallback for `if-let` guards).
+priv fn infer_pattern_type(
+    tyenv: TypeEnv,
+    env: TermEnv,
+    scope: RuleScope,
+    p: Pattern,
+) -> Option<TypeId> {
+    match p {
+        .Term { sym, .. } => {
+            let .Some(tid) = env.lookup_term(tyenv, sym.name) else { return .None }
+            .Some(env.terms[tid.index.to_u64()].ret_ty())
+        },
+        .Var { var, .. } => {
+            let .Some(sym) = tyenv.lookup_sym(var.name) else { return .None }
+            match scope.lookup(sym) {
+                .Some(bv) => .Some(bv.ty),
+                .None => .None,
+            }
+        },
+        .BindPattern { subpat, .. } => infer_pattern_type(tyenv, env, scope, subpat),
+        .ConstBool { .. } => .Some(TYPE_BOOL),
+        .ConstPrim { val, .. } => {
+            let .Some(sym) = tyenv.lookup_sym(val.name) else { return .None }
+            match tyenv.const_types.get_view(sym) {
+                .Some(tid) => .Some(tid.to_owned()),
+                .None => .None,
+            }
+        },
+        .And { subpats, .. } => {
+            for sp in subpats {
+                if infer_pattern_type(tyenv, env, scope, sp) is .Some(t) {
+                    return .Some(t)
+                }
+            }
+            .None
+        },
+        .Wildcard { .. } => .None,
+        .ConstInt { .. } => .None,
+        .MacroArg { .. } => .None,
+    }
+}

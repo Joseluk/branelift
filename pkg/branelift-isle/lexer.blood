@@ -1,0 +1,433 @@
+/// S-expression lexer for ISLE source files.
+namespace branelift_isle
+
+/// Signed/unsigned integer literal supporting full `i64` and `u64` ranges.
+/// Negative zero is normalized to `{ value: 0, negative: false }`.
+@derive(Copy, Eq, Hash, Ord)
+pub struct IntLit {
+    pub value: u64,
+    pub negative: bool,
+}
+
+/// Construct a non-negative `IntLit` from a `u64`.
+pub fn IntLit.from_u64(v: u64) -> IntLit {
+    IntLit { value: v, negative: false }
+}
+
+/// Construct an `IntLit` from a signed `i64` without overflow on `i64` min.
+pub fn IntLit.from_i64(v: i64) -> IntLit {
+    if v < 0i64 {
+        let mag = 0u64.wrapping_sub(v.to_u64())
+        IntLit { value: mag, negative: true }
+    } else {
+        IntLit { value: v.to_u64(), negative: false }
+    }
+}
+
+/// Convert `lit` to `i64` if it lies within `[i64::MIN, i64::MAX]`.
+pub fn IntLit.to_i64_checked(lit: IntLit) -> Option<i64> {
+    if lit.negative {
+        if lit.value <= 9223372036854775807u64 {
+            .Some(-(lit.value.to_i64()))
+        } else if lit.value == 9223372036854775808u64 {
+            .Some(-9223372036854775807i64 - 1i64)
+        } else {
+            .None
+        }
+    } else if lit.value <= 9223372036854775807u64 {
+        .Some(lit.value.to_i64())
+    } else {
+        .None
+    }
+}
+
+/// Write `lit` in decimal form into `buf`.
+pub fn IntLit.push_into(lit: IntLit, mut buf: std.bytes.Bytes) {
+    if lit.negative && lit.value != 0u64 {
+        buf.push_byte(45u8)
+    }
+    buf.push_u64(lit.value)
+}
+
+impl std.Show for IntLit {
+    fn show(x: Self, mut s: str) {
+        if x.negative && x.value != 0u64 {
+            s.push("-")
+        }
+        s.push_u64(x.value)
+    }
+}
+
+/// Recognized ISLE language keywords.
+@derive(Copy, Eq, Hash, Show)
+pub enum Keyword {
+    Type,
+    Primitive,
+    Enum,
+    Struct,
+    Decl,
+    Pure,
+    Partial,
+    Multi,
+    Rec,
+    Rule,
+    Extern,
+    Constructor,
+    Extractor,
+    Infallible,
+    Const,
+    Convert,
+    IfLet,
+    If,
+    Let,
+    And,
+    Pragma,
+    True,
+    False,
+    Nodebug,
+}
+
+/// Classify a symbol string as a keyword, if it matches one.
+pub fn Keyword.from_str(s: str) -> Option<Keyword> {
+    if s == "type" {
+        .Some(.Type)
+    } else if s == "primitive" {
+        .Some(.Primitive)
+    } else if s == "enum" {
+        .Some(.Enum)
+    } else if s == "struct" {
+        .Some(.Struct)
+    } else if s == "decl" {
+        .Some(.Decl)
+    } else if s == "pure" {
+        .Some(.Pure)
+    } else if s == "partial" {
+        .Some(.Partial)
+    } else if s == "multi" {
+        .Some(.Multi)
+    } else if s == "rec" {
+        .Some(.Rec)
+    } else if s == "rule" {
+        .Some(.Rule)
+    } else if s == "extern" {
+        .Some(.Extern)
+    } else if s == "constructor" {
+        .Some(.Constructor)
+    } else if s == "extractor" {
+        .Some(.Extractor)
+    } else if s == "infallible" {
+        .Some(.Infallible)
+    } else if s == "const" {
+        .Some(.Const)
+    } else if s == "convert" {
+        .Some(.Convert)
+    } else if s == "if-let" {
+        .Some(.IfLet)
+    } else if s == "if" {
+        .Some(.If)
+    } else if s == "let" {
+        .Some(.Let)
+    } else if s == "and" {
+        .Some(.And)
+    } else if s == "pragma" {
+        .Some(.Pragma)
+    } else if s == "true" {
+        .Some(.True)
+    } else if s == "false" {
+        .Some(.False)
+    } else if s == "nodebug" {
+        .Some(.Nodebug)
+    } else {
+        .None
+    }
+}
+
+/// A single ISLE lexical token.
+@derive(Eq, Show)
+pub enum Token {
+    /// `(`
+    LParen,
+    /// `)`
+    RParen,
+    /// `@`
+    At,
+    /// Symbol or keyword identifier.
+    Symbol { pub name: str },
+    /// Integer literal (decimal, hex, binary, octal, optional leading `-`).
+    Int { pub value: IntLit },
+}
+
+/// Return true if this token is an integer literal.
+pub fn Token.is_int(t: Token) -> bool {
+    t is .Int { .. }
+}
+
+/// Return true if this token is a symbol.
+pub fn Token.is_sym(t: Token) -> bool {
+    t is .Symbol { .. }
+}
+
+/// Return the keyword if this token is a symbol matching an ISLE keyword.
+pub fn Token.as_keyword(t: Token) -> Option<Keyword> {
+    match t {
+        .Symbol { name } => Keyword.from_str(name),
+        _ => .None,
+    }
+}
+
+/// A token paired with its starting source position.
+@derive(Eq, Show)
+pub struct SpannedToken {
+    pub pos: Pos,
+    pub token: Token,
+}
+
+/// Stateful ISLE lexer with one-token lookahead.
+pub struct Lexer {
+    priv file: u32,
+    priv src: str,
+    priv offset: u64,
+    priv lookahead: Option<SpannedToken>,
+}
+
+/// Create a new lexer positioned at the start of `src`.
+pub fn Lexer.new(file: u32, move src: str) -> Lexer fails { IsleError } {
+    let lex = Lexer {
+        file,
+        src,
+        offset: 0u64,
+        lookahead: .None,
+    }
+    lex.reload()?
+    lex
+}
+
+/// Return the lexer's current byte position.
+pub fn Lexer.pos(l: Lexer) -> Pos {
+    Pos.new(l.file, l.offset.to_u32())
+}
+
+/// Peek at the next token without consuming it.
+pub fn Lexer.peek(l: Lexer) -> Option<view SpannedToken> {
+    match l.lookahead {
+        .Some(tok) => .Some(tok),
+        .None => .None,
+    }
+}
+
+/// Return true if there are no remaining tokens.
+pub fn Lexer.eof(l: Lexer) -> bool {
+    l.lookahead.is_none()
+}
+
+/// Consume and return the next token, or `.None` at EOF.
+pub fn Lexer.next(mut l: Lexer) -> Option<SpannedToken> fails { IsleError } {
+    let tok = std.mem.replace(mut l.lookahead, .None)
+    l.reload()?
+    tok
+}
+
+/// Lex an entire source string into a `Vec<SpannedToken>`.
+pub fn lex_all(file: u32, move src: str) -> Vec<SpannedToken> fails { IsleError } {
+    let lex = Lexer.new(file, move src)?
+    let out: Vec<SpannedToken> = []
+    while !lex.eof() {
+        if lex.next()? is .Some(tok) {
+            out.push(move tok)
+        }
+    }
+    out
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_sym_first_byte(b: u8) -> bool {
+    if is_ascii_ws(b) {
+        return false
+    }
+    if b == 45u8 || b == 40u8 || b == 41u8 || b == 59u8 || b == 64u8 {
+        return false
+    }
+    if b >= 48u8 && b <= 57u8 {
+        return false
+    }
+    true
+}
+
+priv fn is_sym_other_byte(b: u8) -> bool {
+    if is_ascii_ws(b) {
+        return false
+    }
+    b != 40u8 && b != 41u8 && b != 59u8 && b != 64u8
+}
+
+priv fn is_int_body_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 97u8 && b <= 102u8)
+        || (b >= 65u8 && b <= 70u8)
+        || b == 95u8
+}
+
+priv fn digit_value(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u64())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u64())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn Lexer.reload(mut l: Lexer) fails { IsleError } {
+    if l.lookahead.is_none() && l.offset < l.src.len() {
+        l.lookahead = l.read_next_token()?
+    }
+}
+
+priv fn Lexer.skip_ws_and_comments(mut l: Lexer) fails { IsleError } {
+    let bytes: [u8] = l.src
+    let n = bytes.len()
+    while l.offset < n {
+        let c = bytes[l.offset]
+        if is_ascii_ws(c) {
+            l.offset = l.offset + 1u64
+        } else if c == 59u8 {
+            // Line comment `; ...`
+            while l.offset < n {
+                let ch = bytes[l.offset]
+                if ch == 10u8 || ch == 13u8 {
+                    break
+                }
+                l.offset = l.offset + 1u64
+            }
+        } else if c == 40u8 && l.offset + 1u64 < n && bytes[l.offset + 1u64] == 59u8 {
+            // Nested block comment `(; ... ;)`
+            let start_pos = Pos.new(l.file, l.offset.to_u32())
+            l.offset = l.offset + 2u64
+            let depth: u64 = 1u64
+            while depth > 0u64 {
+                if l.offset >= n {
+                    fail IsleError.parse(start_pos, "unterminated block comment")
+                }
+                let ch = bytes[l.offset]
+                if ch == 40u8 && l.offset + 1u64 < n && bytes[l.offset + 1u64] == 59u8 {
+                    l.offset = l.offset + 2u64
+                    depth = depth + 1u64
+                } else if ch == 59u8 && l.offset + 1u64 < n && bytes[l.offset + 1u64] == 41u8 {
+                    l.offset = l.offset + 2u64
+                    depth = depth - 1u64
+                } else {
+                    l.offset = l.offset + 1u64
+                }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Lexer.read_next_token(mut l: Lexer) -> Option<SpannedToken> fails { IsleError } {
+    l.skip_ws_and_comments()?
+    let bytes: [u8] = l.src
+    let n = bytes.len()
+    if l.offset >= n {
+        return .None
+    }
+    let start_pos = Pos.new(l.file, l.offset.to_u32())
+    let c = bytes[l.offset]
+    if c == 40u8 {
+        l.offset = l.offset + 1u64
+        return .Some(SpannedToken { pos: start_pos, token: .LParen })
+    }
+    if c == 41u8 {
+        l.offset = l.offset + 1u64
+        return .Some(SpannedToken { pos: start_pos, token: .RParen })
+    }
+    if c == 64u8 {
+        l.offset = l.offset + 1u64
+        return .Some(SpannedToken { pos: start_pos, token: .At })
+    }
+    if is_sym_first_byte(c) {
+        let start = l.offset
+        while l.offset < n && is_sym_other_byte(bytes[l.offset]) {
+            l.offset = l.offset + 1u64
+        }
+        let sym = l.src[start..l.offset].clone()
+        return .Some(SpannedToken {
+            pos: start_pos,
+            token: .Symbol { name: move sym },
+        })
+    }
+    if (c >= 48u8 && c <= 57u8) || c == 45u8 {
+        let lit = l.read_int_lit(start_pos)?
+        return .Some(SpannedToken {
+            pos: start_pos,
+            token: .Int { value: lit },
+        })
+    }
+    fail IsleError.parse(start_pos, "unexpected byte $c")
+}
+
+priv fn Lexer.read_int_lit(mut l: Lexer, start_pos: Pos) -> IntLit fails { IsleError } {
+    let bytes: [u8] = l.src
+    let n = bytes.len()
+    let neg = false
+    if bytes[l.offset] == 45u8 {
+        neg = true
+        l.offset = l.offset + 1u64
+    }
+    let radix: u64 = 10u64
+    if l.offset + 1u64 < n && bytes[l.offset] == 48u8 {
+        let p = bytes[l.offset + 1u64]
+        if p == 120u8 || p == 88u8 {
+            radix = 16u64
+            l.offset = l.offset + 2u64
+        } else if p == 111u8 || p == 79u8 {
+            radix = 8u64
+            l.offset = l.offset + 2u64
+        } else if p == 98u8 || p == 66u8 {
+            radix = 2u64
+            l.offset = l.offset + 2u64
+        }
+    }
+    let start = l.offset
+    while l.offset < n && is_int_body_byte(bytes[l.offset]) {
+        l.offset = l.offset + 1u64
+    }
+    let end = l.offset
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    let max_div = 18446744073709551615u64 / radix
+    let max_rem = 18446744073709551615u64 % radix
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        i = i + 1u64
+        if b == 95u8 {
+            continue
+        }
+        let .Some(d) = digit_value(b) else {
+            fail IsleError.parse(start_pos, "invalid digit in integer literal")
+        }
+        if d >= radix {
+            fail IsleError.parse(start_pos, "digit out of range for base-$radix literal")
+        }
+        if acc > max_div || (acc == max_div && d > max_rem) {
+            fail IsleError.parse(start_pos, "integer literal overflows 64-bit range")
+        }
+        acc = acc * radix + d
+        digits = digits + 1u64
+    }
+    if digits == 0u64 {
+        fail IsleError.parse(start_pos, "empty integer literal")
+    }
+    if acc == 0u64 {
+        IntLit { value: 0u64, negative: false }
+    } else {
+        IntLit { value: acc, negative: neg }
+    }
+}

@@ -1,0 +1,531 @@
+/// Recursive-descent parser converting ISLE tokens into an AST.
+namespace branelift_isle
+
+/// Parser for top-level ISLE forms.
+pub struct Parser {
+    priv lexer: Lexer,
+    priv disable_pos: bool,
+}
+
+/// Helper distinguishing `(if-let ...)` / `(if ...)` guards from the final RHS expression.
+priv enum IfLetOrExpr {
+    Guard { pub item: IfLet },
+    Body { pub expr: Expr },
+}
+
+/// Parse an ISLE source string into top-level AST definitions.
+pub fn parse(file: u32, move src: str) -> Vec<Def> fails { IsleError } {
+    let lex = Lexer.new(file, move src)?
+    parse_lexer(move lex)?
+}
+
+/// Parse all top-level definitions from an existing `Lexer`.
+pub fn parse_lexer(move lexer: Lexer) -> Vec<Def> fails { IsleError } {
+    let p = Parser { lexer, disable_pos: false }
+    p.parse_defs()?
+}
+
+/// Parse without recording source positions (useful for structural AST comparison in tests).
+pub fn parse_without_pos(file: u32, move src: str) -> Vec<Def> fails { IsleError } {
+    let lex = Lexer.new(file, move src)?
+    let p = Parser { lexer: move lex, disable_pos: true }
+    p.parse_defs()?
+}
+
+priv fn Parser.pos(p: Parser) -> Pos {
+    if p.disable_pos {
+        return Pos.unknown()
+    }
+    match p.lexer.peek() {
+        .Some(st) => st.pos,
+        .None => p.lexer.pos(),
+    }
+}
+
+priv fn Parser.is_lparen(p: Parser) -> bool {
+    match p.lexer.peek() {
+        .Some(st) => st.token is .LParen,
+        .None => false,
+    }
+}
+
+priv fn Parser.is_rparen(p: Parser) -> bool {
+    match p.lexer.peek() {
+        .Some(st) => st.token is .RParen,
+        .None => false,
+    }
+}
+
+priv fn Parser.is_at(p: Parser) -> bool {
+    match p.lexer.peek() {
+        .Some(st) => st.token is .At,
+        .None => false,
+    }
+}
+
+priv fn Parser.is_sym(p: Parser) -> bool {
+    match p.lexer.peek() {
+        .Some(st) => st.token.is_sym(),
+        .None => false,
+    }
+}
+
+priv fn Parser.is_int(p: Parser) -> bool {
+    match p.lexer.peek() {
+        .Some(st) => st.token.is_int(),
+        .None => false,
+    }
+}
+
+priv fn Parser.is_const(p: Parser) -> bool {
+    match p.lexer.peek() {
+        .Some(st) => match st.token {
+            .Symbol { name } => name.starts_with("$"),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn Parser.expect_lparen(mut p: Parser) fails { IsleError } {
+    let pos = p.pos()
+    let .Some(st) = p.lexer.next()? else {
+        fail IsleError.parse(pos, "unexpected EOF, expected '('")
+    }
+    if !(st.token is .LParen) {
+        fail IsleError.parse(st.pos, "expected '(', found ${st.token}")
+    }
+}
+
+priv fn Parser.expect_rparen(mut p: Parser) fails { IsleError } {
+    let pos = p.pos()
+    let .Some(st) = p.lexer.next()? else {
+        fail IsleError.parse(pos, "unexpected EOF, expected ')'")
+    }
+    if !(st.token is .RParen) {
+        fail IsleError.parse(st.pos, "expected ')', found ${st.token}")
+    }
+}
+
+priv fn Parser.expect_at(mut p: Parser) fails { IsleError } {
+    let pos = p.pos()
+    let .Some(st) = p.lexer.next()? else {
+        fail IsleError.parse(pos, "unexpected EOF, expected '@'")
+    }
+    if !(st.token is .At) {
+        fail IsleError.parse(st.pos, "expected '@', found ${st.token}")
+    }
+}
+
+priv fn Parser.expect_symbol(mut p: Parser) -> str fails { IsleError } {
+    let pos = p.pos()
+    let .Some(st) = p.lexer.next()? else {
+        fail IsleError.parse(pos, "unexpected EOF, expected symbol")
+    }
+    match move st.token {
+        .Symbol { name } => name,
+        other => fail IsleError.parse(st.pos, "expected symbol, found $other"),
+    }
+}
+
+priv fn Parser.expect_int(mut p: Parser) -> IntLit fails { IsleError } {
+    let pos = p.pos()
+    let .Some(st) = p.lexer.next()? else {
+        fail IsleError.parse(pos, "unexpected EOF, expected integer")
+    }
+    match st.token {
+        .Int { value } => value,
+        other => fail IsleError.parse(st.pos, "expected integer, found $other"),
+    }
+}
+
+priv fn Parser.eat_sym(mut p: Parser, expected: str) -> bool fails { IsleError } {
+    let matched = match p.lexer.peek() {
+        .Some(st) => match st.token {
+            .Symbol { name } => name == expected,
+            _ => false,
+        },
+        .None => false,
+    }
+    if matched {
+        let _ = p.lexer.next()?
+        true
+    } else {
+        false
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn validate_ident(pos: Pos, s: str) fails { IsleError } {
+    let bytes: [u8] = s
+    if bytes.is_empty() {
+        fail IsleError.parse(pos, "empty identifier")
+    }
+    let first = bytes[0u64]
+    if !is_ascii_alpha(first) && first != 95u8 && first != 36u8 {
+        fail IsleError.parse(pos, "identifier '$s' must start with a letter, '_', or '$'")
+    }
+    let i: u64 = 1u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if !is_ascii_alnum(b) && b != 95u8 && b != 46u8 && b != 36u8 {
+            fail IsleError.parse(pos, "identifier '$s' contains invalid character")
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn Parser.parse_ident(mut p: Parser) -> Ident fails { IsleError } {
+    let pos = p.pos()
+    let s = p.expect_symbol()?
+    validate_ident(pos, s)?
+    Ident.new(move s, pos)
+}
+
+priv fn Parser.parse_const(mut p: Parser) -> Ident fails { IsleError } {
+    let pos = p.pos()
+    let id = p.parse_ident()?
+    if id.name.starts_with("$") && id.name.len() > 1u64 {
+        let stripped = id.name[1u64..id.name.len()].clone()
+        Ident.new(move stripped, pos)
+    } else {
+        fail IsleError.parse(pos, "constant identifier '${id.name}' must start with '$' and be non-empty")
+    }
+}
+
+priv fn Parser.parse_defs(mut p: Parser) -> Vec<Def> fails { IsleError } {
+    let defs: Vec<Def> = []
+    while !p.lexer.eof() {
+        defs.push(p.parse_def()?)
+    }
+    defs
+}
+
+priv fn Parser.parse_def(mut p: Parser) -> Def fails { IsleError } {
+    p.expect_lparen()?
+    let pos = p.pos()
+    let head = p.expect_symbol()?
+    let def: Def = if head == "pragma" {
+        .Pragma { def: p.parse_pragma(pos)? }
+    } else if head == "type" {
+        .Type { def: p.parse_type(pos)? }
+    } else if head == "decl" {
+        .Decl { def: p.parse_decl(pos)? }
+    } else if head == "rule" {
+        .Rule { def: p.parse_rule(pos)? }
+    } else if head == "extractor" {
+        .Extractor { def: p.parse_extractor(pos)? }
+    } else if head == "extern" {
+        .Extern { def: p.parse_extern(pos)? }
+    } else if head == "convert" {
+        .Convert { def: p.parse_convert(pos)? }
+    } else {
+        fail IsleError.parse(pos, "unexpected top-level form '$head'")
+    }
+    p.expect_rparen()?
+    def
+}
+
+priv fn Parser.parse_pragma(mut p: Parser, pos: Pos) -> PragmaDef fails { IsleError } {
+    let name = p.parse_ident()?
+    PragmaDef { name, pos }
+}
+
+priv fn Parser.parse_type(mut p: Parser, pos: Pos) -> TypeDef fails { IsleError } {
+    let name = p.parse_ident()?
+    let is_extern = false
+    let is_nodebug = false
+    while p.is_sym() {
+        let mpos = p.pos()
+        let sym = p.expect_symbol()?
+        if sym == "extern" {
+            is_extern = true
+        } else if sym == "nodebug" {
+            is_nodebug = true
+        } else {
+            fail IsleError.parse(mpos, "unknown type modifier '$sym'")
+        }
+    }
+    let ty = p.parse_type_value()?
+    TypeDef { name, is_extern, is_nodebug, ty, pos }
+}
+
+priv fn Parser.parse_type_value(mut p: Parser) -> TypeValue fails { IsleError } {
+    let pos = p.pos()
+    p.expect_lparen()?
+    if p.eat_sym("primitive")? {
+        let ident = p.parse_ident()?
+        p.expect_rparen()?
+        .Primitive { ident, pos }
+    } else if p.eat_sym("enum")? {
+        let variants: Vec<Variant> = []
+        while !p.is_rparen() {
+            variants.push(p.parse_variant()?)
+        }
+        p.expect_rparen()?
+        .Enum { variants, pos }
+    } else if p.eat_sym("struct")? {
+        let fields = p.parse_fields()?
+        p.expect_rparen()?
+        .Struct { fields, pos }
+    } else {
+        fail IsleError.parse(pos, "expected 'primitive', 'enum', or 'struct' in type definition")
+    }
+}
+
+priv fn Parser.parse_variant(mut p: Parser) -> Variant fails { IsleError } {
+    if p.is_sym() {
+        let pos = p.pos()
+        let name = p.parse_ident()?
+        Variant { name, fields: .Unit, pos }
+    } else {
+        let pos = p.pos()
+        p.expect_lparen()?
+        let name = p.parse_ident()?
+        let fields = p.parse_fields()?
+        p.expect_rparen()?
+        Variant { name, fields, pos }
+    }
+}
+
+priv fn Parser.parse_fields(mut p: Parser) -> FieldList fails { IsleError } {
+    if p.is_rparen() {
+        .Unit
+    } else if p.is_lparen() {
+        let pos = p.pos()
+        let fields: Vec<StructField> = []
+        while !p.is_rparen() {
+            let fpos = p.pos()
+            p.expect_lparen()?
+            let fname = p.parse_ident()?
+            let fty = p.parse_ident()?
+            p.expect_rparen()?
+            fields.push(StructField { name: move fname, ty: move fty, pos: fpos })
+        }
+        .Struct { fields, pos }
+    } else {
+        let pos = p.pos()
+        let fields: Vec<TupleField> = []
+        while !p.is_rparen() {
+            let fpos = p.pos()
+            let fty = p.parse_ident()?
+            let idx = fields.len().to_u32()
+            fields.push(TupleField { index: idx, ty: move fty, pos: fpos })
+        }
+        .Tuple { fields, pos }
+    }
+}
+
+priv fn Parser.parse_decl(mut p: Parser, pos: Pos) -> DeclDef fails { IsleError } {
+    let pure = p.eat_sym("pure")?
+    let multi = p.eat_sym("multi")?
+    let partial = p.eat_sym("partial")?
+    let rec = p.eat_sym("rec")?
+    let term = p.parse_ident()?
+    p.expect_lparen()?
+    let arg_tys: Vec<Ident> = []
+    while !p.is_rparen() {
+        arg_tys.push(p.parse_ident()?)
+    }
+    p.expect_rparen()?
+    let ret_ty = p.parse_ident()?
+    DeclDef { term, arg_tys, ret_ty, pure, multi, partial, rec, pos }
+}
+
+priv fn Parser.parse_extern(mut p: Parser, pos: Pos) -> ExternDef fails { IsleError } {
+    if p.eat_sym("constructor")? {
+        let term = p.parse_ident()?
+        let func = p.parse_ident()?
+        .Constructor { term, func, pos }
+    } else if p.eat_sym("extractor")? {
+        let infallible = p.eat_sym("infallible")?
+        let term = p.parse_ident()?
+        let func = p.parse_ident()?
+        .Extractor { term, func, infallible, pos }
+    } else if p.eat_sym("const")? {
+        let cpos = p.pos()
+        let name = p.parse_const()?
+        let ty = p.parse_ident()?
+        .Const { name, ty, pos: cpos }
+    } else {
+        fail IsleError.parse(pos, "expected 'constructor', 'extractor', or 'const' after 'extern'")
+    }
+}
+
+priv fn Parser.parse_extractor(mut p: Parser, pos: Pos) -> ExtractorDef fails { IsleError } {
+    p.expect_lparen()?
+    let term = p.parse_ident()?
+    let args: Vec<Ident> = []
+    while !p.is_rparen() {
+        args.push(p.parse_ident()?)
+    }
+    p.expect_rparen()?
+    let template = p.parse_pattern()?
+    ExtractorDef { term, args, template, pos }
+}
+
+priv fn Parser.parse_convert(mut p: Parser, pos: Pos) -> ConvertDef fails { IsleError } {
+    let inner_ty = p.parse_ident()?
+    let outer_ty = p.parse_ident()?
+    let term = p.parse_ident()?
+    ConvertDef { inner_ty, outer_ty, term, pos }
+}
+
+priv fn Parser.parse_rule(mut p: Parser, pos: Pos) -> RuleDef fails { IsleError } {
+    let name: Option<Ident> = if p.is_sym() {
+        .Some(p.parse_ident()?)
+    } else {
+        .None
+    }
+    let prio: Option<i64> = if p.is_int() {
+        let ppos = p.pos()
+        let lit = p.expect_int()?
+        let .Some(v) = lit.to_i64_checked() else {
+            fail IsleError.parse(ppos, "rule priority out of i64 range")
+        }
+        .Some(v)
+    } else {
+        .None
+    }
+    let pattern = p.parse_pattern()?
+    let iflets: Vec<IfLet> = []
+    loop {
+        match p.parse_iflet_or_expr()? {
+            .Guard { item } => iflets.push(move item),
+            .Body { expr } => break RuleDef { name, prio, pattern, iflets, expr, pos },
+        }
+    }
+}
+
+priv fn Parser.parse_pattern(mut p: Parser) -> Pattern fails { IsleError } {
+    let pos = p.pos()
+    if p.is_int() {
+        let val = p.expect_int()?
+        .ConstInt { val, pos }
+    } else if p.is_const() {
+        let val = p.parse_const()?
+        .ConstPrim { val, pos }
+    } else if p.eat_sym("_")? {
+        .Wildcard { pos }
+    } else if p.eat_sym("true")? {
+        .ConstBool { val: true, pos }
+    } else if p.eat_sym("false")? {
+        .ConstBool { val: false, pos }
+    } else if p.is_sym() {
+        let var = p.parse_ident()?
+        if p.is_at() {
+            p.expect_at()?
+            let subpat = p.parse_pattern()?
+            .BindPattern { var, subpat, pos }
+        } else {
+            .Var { var, pos }
+        }
+    } else if p.is_lparen() {
+        p.expect_lparen()?
+        if p.eat_sym("and")? {
+            let subpats: Vec<Pattern> = []
+            while !p.is_rparen() {
+                subpats.push(p.parse_pattern()?)
+            }
+            p.expect_rparen()?
+            .And { subpats, pos }
+        } else {
+            let sym = p.parse_ident()?
+            let args: Vec<Pattern> = []
+            while !p.is_rparen() {
+                args.push(p.parse_pattern()?)
+            }
+            p.expect_rparen()?
+            .Term { sym, args, pos }
+        }
+    } else {
+        fail IsleError.parse(pos, "unexpected token in pattern")
+    }
+}
+
+priv fn Parser.parse_iflet_or_expr(mut p: Parser) -> IfLetOrExpr fails { IsleError } {
+    let pos = p.pos()
+    if p.is_lparen() {
+        p.expect_lparen()?
+        let res: IfLetOrExpr = if p.eat_sym("if-let")? {
+            let pat = p.parse_pattern()?
+            let expr = p.parse_expr()?
+            .Guard { item: IfLet { pattern: move pat, expr: move expr, pos } }
+        } else if p.eat_sym("if")? {
+            let expr = p.parse_expr()?
+            .Guard {
+                item: IfLet {
+                    pattern: .Wildcard { pos },
+                    expr: move expr,
+                    pos,
+                },
+            }
+        } else {
+            let expr = p.parse_expr_in_parens(pos)?
+            .Body { expr }
+        }
+        p.expect_rparen()?
+        res
+    } else {
+        let expr = p.parse_expr()?
+        .Body { expr }
+    }
+}
+
+priv fn Parser.parse_expr(mut p: Parser) -> Expr fails { IsleError } {
+    let pos = p.pos()
+    if p.is_lparen() {
+        p.expect_lparen()?
+        let res = p.parse_expr_in_parens(pos)?
+        p.expect_rparen()?
+        res
+    } else if p.is_const() {
+        let val = p.parse_const()?
+        .ConstPrim { val, pos }
+    } else if p.eat_sym("true")? {
+        .ConstBool { val: true, pos }
+    } else if p.eat_sym("false")? {
+        .ConstBool { val: false, pos }
+    } else if p.is_sym() {
+        let name = p.parse_ident()?
+        .Var { name, pos }
+    } else if p.is_int() {
+        let val = p.expect_int()?
+        .ConstInt { val, pos }
+    } else {
+        fail IsleError.parse(pos, "unexpected token in expression")
+    }
+}
+
+priv fn Parser.parse_expr_in_parens(mut p: Parser, pos: Pos) -> Expr fails { IsleError } {
+    if p.eat_sym("let")? {
+        p.expect_lparen()?
+        let defs: Vec<LetDef> = []
+        while !p.is_rparen() {
+            let dpos = p.pos()
+            p.expect_lparen()?
+            let var = p.parse_ident()?
+            let ty = p.parse_ident()?
+            let val = p.parse_expr()?
+            p.expect_rparen()?
+            defs.push(LetDef { var: move var, ty: move ty, val: move val, pos: dpos })
+        }
+        p.expect_rparen()?
+        let body = p.parse_expr()?
+        .Let { defs, body, pos }
+    } else {
+        let sym = p.parse_ident()?
+        let args: Vec<Expr> = []
+        while !p.is_rparen() {
+            args.push(p.parse_expr()?)
+        }
+        .Term { sym, args, pos }
+    }
+}

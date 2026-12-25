@@ -1,0 +1,416 @@
+/// Constructor function and decision-tree body emission for Blood 0.0.23 codegen.
+namespace branelift_isle
+
+priv fn emit_constructor_fn(
+    mut buf: std.bytes.Bytes,
+    files: Files,
+    tyenv: TypeEnv,
+    termenv: TermEnv,
+    trie: RuleTrie,
+    options: CodegenOptions,
+) {
+    let term = termenv.terms[trie.term.index.to_u64()]
+    let .Some(sig) = term.constructor_sig(tyenv) else { return }
+    let tname = tyenv.sym_name(term.name)
+    buf.push_byte(10u8)
+    if options.emit_comments {
+        buf.push_str("/// Generated internal constructor for ISLE term `")
+        buf.push_str(tname)
+        buf.push_str("`.\n")
+    }
+    buf.push_str("pub fn ")
+    buf.push_str(sig.func_name)
+    buf.push_str("<C: Context>(mut ctx: C")
+    let i: u64 = 0u64
+    while i < sig.param_tys.len() {
+        buf.push_str(", arg")
+        buf.push_u64(i)
+        buf.push_str(": ")
+        push_blood_type(mut buf, tyenv, sig.param_tys[i])
+        i = i + 1u64
+    }
+    buf.push_str(") -> ")
+    emit_return_type(mut buf, tyenv, sig.ret_tys, sig.ret_kind)
+    buf.push_str(" {\n")
+    if sig.ret_kind == .Iterator {
+        push_indent(mut buf, 1u32)
+        buf.push_str("let returns: Vec<")
+        push_blood_type(mut buf, tyenv, sig.ret_tys[0u64])
+        buf.push_str("> = []\n")
+    }
+    emit_block(mut buf, files, tyenv, termenv, trie.ruleset, trie.root, sig.ret_kind, 1u32, options)
+    let has_fallback = !trie.root.steps.is_empty()
+        && (trie.root.steps[trie.root.steps.len() - 1u64].check is .Return { .. })
+    match sig.ret_kind {
+        .Iterator => {
+            push_indent(mut buf, 1u32)
+            buf.push_str("returns\n")
+        },
+        .Option => {
+            if !has_fallback {
+                push_indent(mut buf, 1u32)
+                buf.push_str(".None\n")
+            }
+        },
+        .Plain => {
+            if !has_fallback {
+                push_indent(mut buf, 1u32)
+                buf.push_str("assert false\n")
+            }
+        },
+    }
+    buf.push_str("}\n")
+}
+
+priv fn emit_block(
+    mut buf: std.bytes.Bytes,
+    files: Files,
+    tyenv: TypeEnv,
+    termenv: TermEnv,
+    rs: RuleSet,
+    block: TrieBlock,
+    ret_kind: ReturnKind,
+    depth: u32,
+    options: CodegenOptions,
+) {
+    for step in block.steps {
+        for bid in step.bind_order {
+            emit_binding(mut buf, tyenv, termenv, rs, bid, ret_kind, depth)
+        }
+        match step.check {
+            .Match { source, arms } => {
+                emit_match(mut buf, files, tyenv, termenv, rs, source, arms, ret_kind, depth, options)
+            },
+            .Equal { a, b, body } => {
+                push_indent(mut buf, depth)
+                buf.push_str("if ")
+                push_binding_name(mut buf, rs, a)
+                buf.push_str(" == ")
+                push_binding_name(mut buf, rs, b)
+                buf.push_str(" {\n")
+                emit_block(mut buf, files, tyenv, termenv, rs, body, ret_kind, depth + 1u32, options)
+                push_indent(mut buf, depth)
+                buf.push_str("}\n")
+            },
+            .Loop { result, body } => {
+                push_indent(mut buf, depth)
+                buf.push_str("for ")
+                push_binding_name(mut buf, rs, result)
+                buf.push_str(" in ")
+                if rs.bindings[result.index.to_u64()] is .Iterator { source } {
+                    push_binding_name(mut buf, rs, source)
+                } else {
+                    push_binding_name(mut buf, rs, result)
+                }
+                buf.push_str(" {\n")
+                emit_block(mut buf, files, tyenv, termenv, rs, body, ret_kind, depth + 1u32, options)
+                push_indent(mut buf, depth)
+                buf.push_str("}\n")
+            },
+            .Return { pos, rule_name, result } => {
+                if options.emit_comments {
+                    push_indent(mut buf, depth)
+                    buf.push_str("// Rule ")
+                    if rule_name is .Some(sym) {
+                        buf.push_str(tyenv.sym_name(sym))
+                        buf.push_byte(32u8)
+                    }
+                    buf.push_str("at ")
+                    buf.push_str(files.pretty_print_line(pos))
+                    buf.push_byte(10u8)
+                }
+                push_indent(mut buf, depth)
+                if ret_kind == .Iterator {
+                    buf.push_str("returns.push(")
+                    push_binding_name(mut buf, rs, result)
+                    buf.push_str(")\n")
+                } else {
+                    buf.push_str("return ")
+                    push_binding_name(mut buf, rs, result)
+                    buf.push_byte(10u8)
+                }
+            },
+        }
+    }
+}
+
+priv fn emit_binding(
+    mut buf: std.bytes.Bytes,
+    tyenv: TypeEnv,
+    termenv: TermEnv,
+    rs: RuleSet,
+    bid: BindingId,
+    ret_kind: ReturnKind,
+    depth: u32,
+) {
+    let b = rs.bindings[bid.index.to_u64()]
+    push_indent(mut buf, depth)
+    if b is .MatchSome { source } {
+        buf.push_str("let .Some(")
+        push_binding_name(mut buf, rs, bid)
+        buf.push_str(") = ")
+        push_binding_name(mut buf, rs, source)
+        match ret_kind {
+            .Option => buf.push_str(" else { return .None }\n"),
+            .Iterator => buf.push_str(" else { return returns }\n"),
+            .Plain => buf.push_str(" else { assert false }\n"),
+        }
+        return
+    }
+    buf.push_str("let ")
+    push_binding_name(mut buf, rs, bid)
+    buf.push_str(" = ")
+    match b {
+        .ConstBool { val, .. } => {
+            buf.push_str(if val { "true" } else { "false" })
+        },
+        .ConstInt { val, ty } => {
+            val.push_into(mut buf)
+            push_int_suffix(mut buf, ty)
+        },
+        .ConstPrim { val, .. } => {
+            buf.push_str(tyenv.sym_name(val))
+        },
+        .Argument { index } => {
+            buf.push_str("arg")
+            buf.push_u64(index.to_u64())
+        },
+        .Extractor { term, parameter } => {
+            let td = termenv.terms[term.index.to_u64()]
+            if td.extractor_sig() is .Some(sig) {
+                buf.push_str("ctx.")
+                buf.push_str(sig.func_name)
+                buf.push_byte(40u8)
+                push_binding_name(mut buf, rs, parameter)
+                buf.push_byte(41u8)
+            }
+        },
+        .Constructor { term, parameters, .. } => {
+            let td = termenv.terms[term.index.to_u64()]
+            if td.constructor_sig(tyenv) is .Some(sig) {
+                if td.has_external_constructor() {
+                    buf.push_str("ctx.")
+                    buf.push_str(sig.func_name)
+                    buf.push_byte(40u8)
+                    let pi: u64 = 0u64
+                    while pi < parameters.len() {
+                        if pi > 0u64 {
+                            buf.push_str(", ")
+                        }
+                        push_binding_name(mut buf, rs, parameters[pi])
+                        pi = pi + 1u64
+                    }
+                    buf.push_byte(41u8)
+                } else {
+                    buf.push_str(sig.func_name)
+                    buf.push_str("(mut ctx")
+                    for p in parameters {
+                        buf.push_str(", ")
+                        push_binding_name(mut buf, rs, p)
+                    }
+                    buf.push_byte(41u8)
+                }
+            }
+        },
+        .MakeVariant { ty, variant, fields } => {
+            if tyenv.types[ty.index.to_u64()] is .Enum { name, variants, .. } {
+                let v = variants[variant.index.to_u64()]
+                buf.push_str(tyenv.sym_name(name))
+                buf.push_byte(46u8)
+                buf.push_str(tyenv.sym_name(v.name))
+                if !fields.is_empty() {
+                    buf.push_str(" { ")
+                    let fi: u64 = 0u64
+                    while fi < fields.len() {
+                        if fi > 0u64 {
+                            buf.push_str(", ")
+                        }
+                        buf.push_str(tyenv.sym_name(v.fields[fi].name))
+                        buf.push_str(": ")
+                        push_binding_name(mut buf, rs, fields[fi])
+                        fi = fi + 1u64
+                    }
+                    buf.push_str(" }")
+                }
+            }
+        },
+        .MakeStruct { ty, fields } => {
+            if tyenv.types[ty.index.to_u64()] is .Struct { name, fields: sfields, .. } {
+                buf.push_str(tyenv.sym_name(name))
+                buf.push_str(" { ")
+                let fi: u64 = 0u64
+                while fi < fields.len() {
+                    if fi > 0u64 {
+                        buf.push_str(", ")
+                    }
+                    buf.push_str(tyenv.sym_name(sfields[fi].name))
+                    buf.push_str(": ")
+                    push_binding_name(mut buf, rs, fields[fi])
+                    fi = fi + 1u64
+                }
+                buf.push_str(" }")
+            }
+        },
+        .MakeSome { inner } => {
+            buf.push_str(".Some(")
+            push_binding_name(mut buf, rs, inner)
+            buf.push_byte(41u8)
+        },
+        .MatchTuple { source, field } => {
+            push_binding_name(mut buf, rs, source)
+            buf.push_byte(46u8)
+            buf.push_u64(field.to_u64())
+        },
+        _ => push_binding_name(mut buf, rs, bid),
+    }
+    buf.push_byte(10u8)
+}
+
+priv fn emit_match(
+    mut buf: std.bytes.Bytes,
+    files: Files,
+    tyenv: TypeEnv,
+    termenv: TermEnv,
+    rs: RuleSet,
+    source: BindingId,
+    arms: Vec<TrieArm>,
+    ret_kind: ReturnKind,
+    depth: u32,
+    options: CodegenOptions,
+) {
+    if arms.len() == 1u64 {
+        let arm = arms[0u64]
+        if arm.constraint is .MatchSome {
+            push_indent(mut buf, depth)
+            buf.push_str("if ")
+            push_binding_name(mut buf, rs, source)
+            buf.push_str(" is .Some(")
+            if !arm.bindings.is_empty() && arm.bindings[0u64] is .Some(bid) {
+                push_binding_name(mut buf, rs, bid)
+            } else {
+                buf.push_byte(95u8)
+            }
+            buf.push_str(") {\n")
+            emit_block(mut buf, files, tyenv, termenv, rs, arm.body, ret_kind, depth + 1u32, options)
+            push_indent(mut buf, depth)
+            buf.push_str("}\n")
+            return
+        }
+        if arm.constraint is .MatchStruct { ty, .. } {
+            if tyenv.types[ty.index.to_u64()] is .Struct { name, fields, .. } {
+                push_indent(mut buf, depth)
+                buf.push_str("let ")
+                buf.push_str(tyenv.sym_name(name))
+                buf.push_str(" { ")
+                let fi: u64 = 0u64
+                while fi < fields.len() {
+                    if fi > 0u64 {
+                        buf.push_str(", ")
+                    }
+                    buf.push_str(tyenv.sym_name(fields[fi].name))
+                    buf.push_str(": ")
+                    if fi < arm.bindings.len() && arm.bindings[fi] is .Some(bid) {
+                        push_binding_name(mut buf, rs, bid)
+                    } else {
+                        buf.push_byte(95u8)
+                    }
+                    fi = fi + 1u64
+                }
+                buf.push_str(" } = ")
+                push_binding_name(mut buf, rs, source)
+                buf.push_byte(10u8)
+                emit_block(mut buf, files, tyenv, termenv, rs, arm.body, ret_kind, depth, options)
+                return
+            }
+        }
+    }
+
+    push_indent(mut buf, depth)
+    buf.push_str("match ")
+    push_binding_name(mut buf, rs, source)
+    buf.push_str(" {\n")
+    for arm in arms {
+        push_indent(mut buf, depth + 1u32)
+        emit_arm_pattern(mut buf, tyenv, rs, arm.constraint, arm.bindings)
+        buf.push_str(" => {\n")
+        emit_block(mut buf, files, tyenv, termenv, rs, arm.body, ret_kind, depth + 2u32, options)
+        push_indent(mut buf, depth + 1u32)
+        buf.push_str("},\n")
+    }
+    push_indent(mut buf, depth + 1u32)
+    buf.push_str("_ => {},\n")
+    push_indent(mut buf, depth)
+    buf.push_str("}\n")
+}
+
+priv fn emit_arm_pattern(
+    mut buf: std.bytes.Bytes,
+    tyenv: TypeEnv,
+    rs: RuleSet,
+    c: Constraint,
+    bindings: Vec<Option<BindingId>>,
+) {
+    match c {
+        .MatchBool { val, .. } => buf.push_str(if val { "true" } else { "false" }),
+        .MatchInt { val, ty } => {
+            val.push_into(mut buf)
+            push_int_suffix(mut buf, ty)
+        },
+        .MatchPrim { val } => buf.push_str(tyenv.sym_name(val)),
+        .MatchSome => {
+            buf.push_str(".Some(")
+            if !bindings.is_empty() && bindings[0u64] is .Some(bid) {
+                push_binding_name(mut buf, rs, bid)
+            } else {
+                buf.push_byte(95u8)
+            }
+            buf.push_byte(41u8)
+        },
+        .MatchVariant { ty, variant, .. } => {
+            if tyenv.types[ty.index.to_u64()] is .Enum { variants, .. } {
+                let v = variants[variant.index.to_u64()]
+                buf.push_byte(46u8)
+                buf.push_str(tyenv.sym_name(v.name))
+                if !v.fields.is_empty() {
+                    buf.push_str(" { ")
+                    let fi: u64 = 0u64
+                    while fi < v.fields.len() {
+                        if fi > 0u64 {
+                            buf.push_str(", ")
+                        }
+                        buf.push_str(tyenv.sym_name(v.fields[fi].name))
+                        buf.push_str(": ")
+                        if fi < bindings.len() && bindings[fi] is .Some(bid) {
+                            push_binding_name(mut buf, rs, bid)
+                        } else {
+                            buf.push_byte(95u8)
+                        }
+                        fi = fi + 1u64
+                    }
+                    buf.push_str(" }")
+                }
+            }
+        },
+        .MatchStruct { ty, .. } => {
+            if tyenv.types[ty.index.to_u64()] is .Struct { name, fields, .. } {
+                buf.push_str(tyenv.sym_name(name))
+                buf.push_str(" { ")
+                let fi: u64 = 0u64
+                while fi < fields.len() {
+                    if fi > 0u64 {
+                        buf.push_str(", ")
+                    }
+                    buf.push_str(tyenv.sym_name(fields[fi].name))
+                    buf.push_str(": ")
+                    if fi < bindings.len() && bindings[fi] is .Some(bid) {
+                        push_binding_name(mut buf, rs, bid)
+                    } else {
+                        buf.push_byte(95u8)
+                    }
+                    fi = fi + 1u64
+                }
+                buf.push_str(" }")
+            }
+        },
+    }
+}
