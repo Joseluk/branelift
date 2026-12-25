@@ -1,0 +1,135 @@
+/// Deterministic chaos-mode control plane for compiler fuzzing, ported from `cranelift-control`.
+namespace branelift_control
+
+/// Controls pseudo-random perturbations introduced during compilation when chaos mode is active.
+/// A default `ControlPlane` holds no bytes and introduces zero perturbations.
+pub struct ControlPlane {
+    priv data: Vec<u8> = []
+    priv cursor: u64 = 0
+    priv fuel: Option<u8> = .None
+}
+
+/// Returns an empty control plane that always yields default decisions and leaves slices unchanged.
+pub fn ControlPlane.default() -> ControlPlane {
+    ControlPlane {}
+}
+
+/// Constructs a chaos-mode control plane backed by arbitrary bytes.
+pub fn ControlPlane.from_bytes(move data: Vec<u8>) -> ControlPlane {
+    ControlPlane { data }
+}
+
+/// Returns true when the control plane has remaining arbitrary bytes.
+pub fn ControlPlane.has_data(cp: ControlPlane) -> bool {
+    cp.cursor < cp.data.len()
+}
+
+/// Returns the number of unread arbitrary bytes remaining.
+pub fn ControlPlane.remaining(cp: ControlPlane) -> u64 {
+    cp.data.len() - cp.cursor
+}
+
+/// Sets the fuel limit for perturbations. Zero deactivates the fuel limit, matching Cranelift's
+/// `control_plane_fuel` setting.
+pub fn ControlPlane.set_fuel(mut cp: ControlPlane, fuel: u8) {
+    cp.fuel = if fuel == 0 { .None } else { .Some(fuel) }
+}
+
+/// Consumes one unit of fuel, returning true if a perturbation is allowed.
+priv fn consume_fuel(mut cp: ControlPlane) -> bool {
+    match cp.fuel {
+        .None => true
+        .Some(0) => false
+        .Some(f) => {
+            cp.fuel = .Some(f - 1)
+            true
+        }
+    }
+}
+
+/// Reads the next byte from the back of the buffer if any remain, mirroring `cranelift-control`'s
+/// `data.pop()` for `get_decision`.
+priv fn pop_byte(mut cp: ControlPlane) -> Option<u8> {
+    if cp.cursor >= cp.data.len() { return .None }
+    let idx = cp.data.len() - 1
+    let b = cp.data[idx]
+    cp.data.truncate(idx)
+    .Some(b)
+}
+
+/// Reads one byte from the front cursor if available.
+priv fn take_byte(mut cp: ControlPlane) -> Option<u8> {
+    if cp.cursor >= cp.data.len() { return .None }
+    let b = cp.data[cp.cursor]
+    cp.cursor = cp.cursor + 1
+    .Some(b)
+}
+
+/// Returns a pseudo-random boolean if arbitrary bytes and fuel remain, otherwise `false`.
+pub fn ControlPlane.get_decision(mut cp: ControlPlane) -> bool {
+    if !consume_fuel(mut cp) { return false }
+    let .Some(b) = pop_byte(mut cp) else { return false }
+    (b & 1u8) == 1u8
+}
+
+/// Returns an arbitrary `u8` (or `0` when exhausted or out of fuel).
+pub fn ControlPlane.get_u8(mut cp: ControlPlane) -> u8 {
+    if !consume_fuel(mut cp) { return 0u8 }
+    take_byte(mut cp) ?? 0u8
+}
+
+/// Returns an arbitrary little-endian `u32` (or `0` when out of fuel; missing bytes zero-pad).
+pub fn ControlPlane.get_u32(mut cp: ControlPlane) -> u32 {
+    if !consume_fuel(mut cp) { return 0u32 }
+    if cp.cursor >= cp.data.len() { return 0u32 }
+    let acc: u32 = 0u32
+    for shift in 0u32..4u32 {
+        let b = (take_byte(mut cp) ?? 0u8).to_u32()
+        acc = acc | (b << (shift * 8u32))
+    }
+    acc
+}
+
+/// Returns an arbitrary little-endian `u64` (or `0` when out of fuel; missing bytes zero-pad).
+pub fn ControlPlane.get_u64(mut cp: ControlPlane) -> u64 {
+    if !consume_fuel(mut cp) { return 0u64 }
+    if cp.cursor >= cp.data.len() { return 0u64 }
+    let acc: u64 = 0u64
+    for shift in 0u64..8u64 {
+        let b = (take_byte(mut cp) ?? 0u8).to_u64()
+        acc = acc | (b << (shift * 8u64))
+    }
+    acc
+}
+
+/// Draws an index in `0..len` without consuming additional fuel (used inside `shuffle`).
+priv fn draw_index(mut cp: ControlPlane, len: u64) -> Option<u64> {
+    if len <= 1 || cp.cursor >= cp.data.len() { return .None }
+    let max_val = len - 1
+    let raw: u64 = 0u64
+    let needed: u64 = if max_val <= 0xFFu64 { 1 }
+        else if max_val <= 0xFFFFu64 { 2 }
+        else if max_val <= 0xFFFF_FFFFu64 { 4 }
+        else { 8 }
+    for shift in 0..needed {
+        let b = (take_byte(mut cp) ?? 0u8).to_u64()
+        raw = raw | (b << (shift * 8u64))
+    }
+    .Some(raw % len)
+}
+
+/// Shuffles `items` in place into a pseudo-random permutation when arbitrary bytes and fuel remain.
+/// Leaves `items` unchanged when empty, exhausted, or out of fuel.
+pub fn ControlPlane.shuffle<T>(mut cp: ControlPlane, mut items: Vec<T>) {
+    if items.len() <= 1 || cp.cursor >= cp.data.len() || !consume_fuel(mut cp) { return }
+    let n = items.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        let rem = n - i
+        let .Some(offset) = draw_index(mut cp, rem) else { break }
+        if offset != 0 {
+            items.swap(i, i + offset)
+        }
+        i = i + 1
+    }
+}

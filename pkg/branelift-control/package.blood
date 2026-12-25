@@ -1,0 +1,8 @@
+/// `branelift-control`: chaos-mode control plane for deterministic fuzzing, ported from `cranelift-control`.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_control"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

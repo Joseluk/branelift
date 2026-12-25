@@ -1,0 +1,47 @@
+/// Unit tests for `branelift_control`.
+namespace branelift_control
+
+test "default control plane never perturbs" {
+    let cp = ControlPlane.default()
+    assert !cp.has_data()
+    assert cp.remaining() == 0
+    assert !cp.get_decision()
+    assert cp.get_u8() == 0u8
+    assert cp.get_u32() == 0u32
+    assert cp.get_u64() == 0u64
+
+    let xs: Vec<u32> = [1, 2, 3, 4]
+    cp.shuffle(mut xs)
+    assert xs == [1, 2, 3, 4]
+}
+
+test "get_decision reads bits from back and respects fuel" {
+    let cp = ControlPlane.from_bytes([0u8, 1u8, 2u8, 3u8])
+    cp.set_fuel(3u8)
+    assert cp.get_decision()
+    assert !cp.get_decision()
+    assert cp.get_decision()
+    assert !cp.get_decision()
+}
+
+test "set_fuel zero deactivates fuel limit" {
+    let cp = ControlPlane.from_bytes([1u8, 1u8, 1u8])
+    cp.set_fuel(1u8)
+    assert cp.get_decision()
+    assert !cp.get_decision()
+    cp.set_fuel(0u8)
+    assert cp.get_decision()
+    assert cp.get_decision()
+    assert !cp.get_decision()
+}
+
+test "shuffle permutes elements without losing values" {
+    let cp = ControlPlane.from_bytes([3u8, 1u8, 1u8, 0u8])
+    let xs: Vec<u32> = [10, 20, 30, 40]
+    cp.shuffle(mut xs)
+    assert xs.len() == 4
+    let sorted = xs.clone()
+    sorted.sort()
+    assert sorted == [10, 20, 30, 40]
+    assert xs != [10, 20, 30, 40]
+}
