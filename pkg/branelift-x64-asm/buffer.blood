@@ -1,0 +1,251 @@
+/// Zero-overhead machine-code emission buffer with labels, relocations, and trap metadata.
+namespace branelift_x64_asm
+
+/// Handle to a code label inside a `CodeBuffer`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Label {
+    pub id: u32
+}
+
+/// Relocation kind emitted for external symbols or PC-relative references.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RelocKind {
+    CallRel32,
+    PcRel32,
+    Abs64,
+}
+
+/// A relocation record targeting a symbol at `offset` within the emitted code buffer.
+@derive(Copy, Eq, Show)
+pub struct Reloc {
+    pub offset: u32
+    pub kind: RelocKind
+    pub symbol: u32
+    pub addend: i64
+}
+
+/// A trap-site record mapping a machine-code offset to a Cranelift-style trap code.
+@derive(Copy, Eq, Show)
+pub struct TrapRecord {
+    pub offset: u32
+    pub code: u16
+}
+
+/// Assembler error returned by `CodeBuffer.finish`.
+@derive(Copy, Eq, Show)
+pub enum AsmError {
+    UnboundLabel { pub label: Label },
+    InvalidLabel { pub label: Label },
+    Rel8OutOfRange { pub label: Label, pub offset: u32, pub delta: i64 },
+    Rel32OutOfRange { pub label: Label, pub offset: u32, pub delta: i64 },
+}
+
+@derive(Copy, Eq, Show)
+priv enum FixupKind {
+    Rel8,
+    Rel32,
+}
+
+@derive(Copy, Eq, Show)
+priv struct LabelFixup {
+    priv offset: u32
+    priv label: Label
+    priv kind: FixupKind
+    priv addend: i32
+}
+
+/// Mutable byte buffer for emitting x86-64 machine code with label resolution, relocations,
+/// and trap records. Backed directly by `std.bytes.Bytes` for zero per-instruction allocations.
+pub struct CodeBuffer {
+    priv data: std.bytes.Bytes
+    priv label_offsets: Vec<Option<u32>>
+    priv fixups: Vec<LabelFixup>
+    priv relocs: Vec<Reloc>
+    priv traps: Vec<TrapRecord>
+}
+
+/// Create an empty `CodeBuffer`.
+pub fn CodeBuffer.new() -> CodeBuffer {
+    CodeBuffer {
+        data: std.bytes.Bytes.new(),
+        label_offsets: Vec.new<Option<u32>>(),
+        fixups: Vec.new<LabelFixup>(),
+        relocs: Vec.new<Reloc>(),
+        traps: Vec.new<TrapRecord>(),
+    }
+}
+
+/// Create a `CodeBuffer` pre-allocated with `cap` bytes of code capacity.
+pub fn CodeBuffer.with_capacity(cap: u64) -> CodeBuffer {
+    CodeBuffer {
+        data: std.bytes.Bytes.with_capacity(cap),
+        label_offsets: Vec.new<Option<u32>>(),
+        fixups: Vec.new<LabelFixup>(),
+        relocs: Vec.new<Reloc>(),
+        traps: Vec.new<TrapRecord>(),
+    }
+}
+
+/// Current byte offset (length of emitted machine code so far).
+pub fn CodeBuffer.offset(b: CodeBuffer) -> u32 {
+    b.data.len().to_u32()
+}
+
+/// Current length in bytes as `u64`.
+pub fn CodeBuffer.len(b: CodeBuffer) -> u64 {
+    b.data.len()
+}
+
+/// True when no bytes have been emitted yet.
+pub fn CodeBuffer.is_empty(b: CodeBuffer) -> bool {
+    b.data.is_empty()
+}
+
+/// Emit a single byte.
+pub fn CodeBuffer.put1(mut b: CodeBuffer, v: u8) {
+    b.data.push_byte(v)
+}
+
+/// Emit a 16-bit little-endian value.
+pub fn CodeBuffer.put2(mut b: CodeBuffer, v: u16) {
+    b.data.push_u16_le(v)
+}
+
+/// Emit a 32-bit little-endian value.
+pub fn CodeBuffer.put4(mut b: CodeBuffer, v: u32) {
+    b.data.push_u32_le(v)
+}
+
+/// Emit a 64-bit little-endian value.
+pub fn CodeBuffer.put8(mut b: CodeBuffer, v: u64) {
+    b.data.push_u64_le(v)
+}
+
+/// Emit a slice of raw bytes.
+pub fn CodeBuffer.put_bytes(mut b: CodeBuffer, xs: [u8]) {
+    b.data.push_bytes(xs)
+}
+
+/// Allocate a fresh unbound `Label`.
+pub fn CodeBuffer.new_label(mut b: CodeBuffer) -> Label {
+    let id = b.label_offsets.len().to_u32()
+    b.label_offsets.push(.None)
+    Label { id }
+}
+
+/// Bind `label` to the current code offset.
+pub fn CodeBuffer.bind_label(mut b: CodeBuffer, label: Label) {
+    let idx = label.id.to_u64()
+    if idx < b.label_offsets.len() {
+        b.label_offsets[idx] = .Some(b.data.len().to_u32())
+    }
+}
+
+/// Emit a 32-bit PC-relative placeholder targeting `label` plus `addend`, resolved in `finish`.
+///
+/// The patched displacement equals `target_offset + addend - (fixup_offset + 4)`.
+/// Instructions with trailing immediate bytes after `disp32` should subtract those trailing bytes
+/// from `addend`.
+pub fn CodeBuffer.use_label_rel32(mut b: CodeBuffer, label: Label, addend: i32) {
+    let offset = b.data.len().to_u32()
+    b.fixups.push(LabelFixup {
+        offset,
+        label,
+        kind: .Rel32,
+        addend,
+    })
+    b.data.push_u32_le(0u32)
+}
+
+/// Emit an 8-bit PC-relative placeholder targeting `label`, resolved in `finish`.
+///
+/// The patched displacement equals `target_offset - (fixup_offset + 1)`.
+pub fn CodeBuffer.use_label_rel8(mut b: CodeBuffer, label: Label) {
+    let offset = b.data.len().to_u32()
+    b.fixups.push(LabelFixup {
+        offset,
+        label,
+        kind: .Rel8,
+        addend: 0i32,
+    })
+    b.data.push_byte(0u8)
+}
+
+/// Record a relocation at the current code offset.
+pub fn CodeBuffer.add_reloc(mut b: CodeBuffer, kind: RelocKind, symbol: u32, addend: i64) {
+    let offset = b.data.len().to_u32()
+    b.relocs.push(Reloc {
+        offset,
+        kind,
+        symbol,
+        addend,
+    })
+}
+
+/// Record a trap record at the current code offset.
+pub fn CodeBuffer.add_trap(mut b: CodeBuffer, code: u16) {
+    let offset = b.data.len().to_u32()
+    b.traps.push(TrapRecord { offset, code })
+}
+
+/// Patch all label fixups in-place and return a `Vec<u8>` of the finalized machine code.
+///
+/// Fails with `AsmError.UnboundLabel`, `AsmError.InvalidLabel`, `AsmError.Rel8OutOfRange`,
+/// or `AsmError.Rel32OutOfRange` if any label fixup cannot be resolved.
+pub fn CodeBuffer.finish(mut b: CodeBuffer) -> Vec<u8> fails { AsmError } {
+    let label_count = b.label_offsets.len()
+    let fixup_count = b.fixups.len()
+    for i in 0..fixup_count {
+        let f = b.fixups[i]
+        let label_idx = f.label.id.to_u64()
+        if label_idx >= label_count {
+            fail AsmError.InvalidLabel { label: f.label }
+        }
+        let target_opt = b.label_offsets[label_idx]
+        let .Some(target_off) = target_opt else {
+            fail AsmError.UnboundLabel { label: f.label }
+        }
+        let target = target_off.to_i64()
+        let fix_off = f.offset.to_i64()
+        match f.kind {
+            .Rel8 => {
+                let delta = target - (fix_off + 1i64)
+                if delta < -128i64 || delta > 127i64 {
+                    fail AsmError.Rel8OutOfRange {
+                        label: f.label,
+                        offset: f.offset,
+                        delta,
+                    }
+                }
+                b.data.set(f.offset.to_u64(), delta.to_u8())
+            }
+            .Rel32 => {
+                let delta = target + f.addend.to_i64() - (fix_off + 4i64)
+                if delta < -2147483648i64 || delta > 2147483647i64 {
+                    fail AsmError.Rel32OutOfRange {
+                        label: f.label,
+                        offset: f.offset,
+                        delta,
+                    }
+                }
+                b.data.put_u32_le(f.offset.to_u64(), delta.to_u32())
+            }
+        }
+    }
+    b.data.view_of().to_vec()
+}
+
+/// Borrow the raw bytes emitted so far.
+pub fn CodeBuffer.bytes_view(b: CodeBuffer) -> [u8] {
+    b.data.view_of()
+}
+
+/// Borrow all recorded relocations.
+pub fn CodeBuffer.relocs_view(b: CodeBuffer) -> [Reloc] {
+    b.relocs.view_of()
+}
+
+/// Borrow all recorded trap sites.
+pub fn CodeBuffer.traps_view(b: CodeBuffer) -> [TrapRecord] {
+    b.traps.view_of()
+}

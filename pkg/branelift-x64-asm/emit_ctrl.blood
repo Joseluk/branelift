@@ -1,0 +1,206 @@
+/// x86-64 conditional, control-flow, trap, multi-byte NOP, fence, atomic, and system encoders.
+namespace branelift_x64_asm
+
+/// Emit `cmovcc dst, src` (`W16`/`L32`/`Q64`).
+pub fn cmovcc_rr(mut buf: CodeBuffer, cc: Cc, size: Size, dst: Gpr, src: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    let width: RexWidth = if size.is_64() { .W64 } else { .Default }
+    RexPrefix.two_op(dst.raw, src.raw, width).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0x40u8 | cc.enc()])
+    emit_modrm_reg(mut buf, dst.raw, src.raw)
+}
+
+/// Emit `cmovcc dst, [src]` (`W16`/`L32`/`Q64`).
+pub fn cmovcc_rm(mut buf: CodeBuffer, cc: Cc, size: Size, dst: Gpr, src: Amode) {
+    emit_w16_prefix(mut buf, size)
+    let width: RexWidth = if size.is_64() { .W64 } else { .Default }
+    RexPrefix.for_amode(dst.raw, src, width).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0x40u8 | cc.enc()])
+    emit_modrm_amode(mut buf, dst.raw, src, 0u8)
+}
+
+/// Emit `setcc dst` (writes 0 or 1 to 8-bit `dst`).
+pub fn setcc_r(mut buf: CodeBuffer, cc: Cc, dst: Gpr) {
+    RexPrefix.with_digit(dst.raw, .Byte8).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0x90u8 | cc.enc()])
+    emit_modrm_reg(mut buf, 0u8, dst.raw)
+}
+
+/// Emit `setcc [dst]`.
+pub fn setcc_m(mut buf: CodeBuffer, cc: Cc, dst: Amode) {
+    RexPrefix.for_amode_digit(dst, false).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0x90u8 | cc.enc()])
+    emit_modrm_amode(mut buf, 0u8, dst, 0u8)
+}
+
+/// Emit `jmp label` (near `rel32`).
+pub fn jmp_label(mut buf: CodeBuffer, label: Label) {
+    buf.put1(0xE9u8)
+    buf.use_label_rel32(label, 0i32)
+}
+
+/// Emit short `jmp label` (`EB rel8`).
+pub fn jmp_label_short(mut buf: CodeBuffer, label: Label) {
+    buf.put1(0xEBu8)
+    buf.use_label_rel8(label)
+}
+
+/// Emit `jmp rel32` with an explicit signed displacement.
+pub fn jmp_rel32(mut buf: CodeBuffer, rel: i32) {
+    buf.put1(0xE9u8)
+    buf.put4(rel.to_u32())
+}
+
+/// Emit indirect `jmp target` (register).
+pub fn jmp_r(mut buf: CodeBuffer, target: Gpr) {
+    RexPrefix.with_digit(target.raw, .Default).emit(mut buf)
+    buf.put1(0xFFu8)
+    emit_modrm_reg(mut buf, 4u8, target.raw)
+}
+
+/// Emit indirect `jmp [target]` (memory).
+pub fn jmp_m(mut buf: CodeBuffer, target: Amode) {
+    RexPrefix.for_amode_digit(target, false).emit(mut buf)
+    buf.put1(0xFFu8)
+    emit_modrm_amode(mut buf, 4u8, target, 0u8)
+}
+
+/// Emit `jcc label` (near `0F 80+cc rel32`).
+pub fn jcc_label(mut buf: CodeBuffer, cc: Cc, label: Label) {
+    buf.put_bytes([0x0Fu8, 0x80u8 | cc.enc()])
+    buf.use_label_rel32(label, 0i32)
+}
+
+/// Emit short `jcc label` (`70+cc rel8`).
+pub fn jcc_label_short(mut buf: CodeBuffer, cc: Cc, label: Label) {
+    buf.put1(0x70u8 | cc.enc())
+    buf.use_label_rel8(label)
+}
+
+/// Emit `jcc rel32` with an explicit signed displacement.
+pub fn jcc_rel32(mut buf: CodeBuffer, cc: Cc, rel: i32) {
+    buf.put_bytes([0x0Fu8, 0x80u8 | cc.enc()])
+    buf.put4(rel.to_u32())
+}
+
+/// Emit `call label` (`E8 rel32`).
+pub fn call_label(mut buf: CodeBuffer, label: Label) {
+    buf.put1(0xE8u8)
+    buf.use_label_rel32(label, 0i32)
+}
+
+/// Emit `call rel32` with an explicit signed displacement.
+pub fn call_rel32(mut buf: CodeBuffer, rel: i32) {
+    buf.put1(0xE8u8)
+    buf.put4(rel.to_u32())
+}
+
+/// Emit `call symbol` (`E8 00 00 00 00` with a `RelocKind.CallRel32` relocation at the rel32 site).
+pub fn call_symbol(mut buf: CodeBuffer, symbol: u32) {
+    buf.put1(0xE8u8)
+    buf.add_reloc(.CallRel32, symbol, -4i64)
+    buf.put4(0u32)
+}
+
+/// Emit indirect `call target` (register).
+pub fn call_r(mut buf: CodeBuffer, target: Gpr) {
+    RexPrefix.with_digit(target.raw, .Default).emit(mut buf)
+    buf.put1(0xFFu8)
+    emit_modrm_reg(mut buf, 2u8, target.raw)
+}
+
+/// Emit indirect `call [target]` (memory).
+pub fn call_m(mut buf: CodeBuffer, target: Amode) {
+    RexPrefix.for_amode_digit(target, false).emit(mut buf)
+    buf.put1(0xFFu8)
+    emit_modrm_amode(mut buf, 2u8, target, 0u8)
+}
+
+/// Emit `ret` (`C3`).
+pub fn ret(mut buf: CodeBuffer) {
+    buf.put1(0xC3u8)
+}
+
+/// Emit `ret imm16` (`C2 iw`).
+pub fn ret_imm16(mut buf: CodeBuffer, imm: u16) {
+    buf.put1(0xC2u8)
+    buf.put2(imm)
+}
+
+/// Emit `ud2` (`0F 0B`).
+pub fn ud2(mut buf: CodeBuffer) {
+    buf.put_bytes([0x0Fu8, 0x0Bu8])
+}
+
+/// Emit `int3` (`CC`).
+pub fn int3(mut buf: CodeBuffer) {
+    buf.put1(0xCCu8)
+}
+
+/// Emit a single-byte `nop` (`90`).
+pub fn nop(mut buf: CodeBuffer) {
+    buf.put1(0x90u8)
+}
+
+/// Emit `n` bytes of canonical Intel multi-byte NOP sequences (1..9 byte chunks).
+pub fn nop_n(mut buf: CodeBuffer, n: u32) {
+    let rem = n
+    while rem > 0u32 {
+        let chunk = if rem >= 9u32 { 9u32 } else { rem }
+        match chunk {
+            1u32 => buf.put1(0x90u8)
+            2u32 => buf.put_bytes([0x66u8, 0x90u8])
+            3u32 => buf.put_bytes([0x0Fu8, 0x1Fu8, 0x00u8])
+            4u32 => buf.put_bytes([0x0Fu8, 0x1Fu8, 0x40u8, 0x00u8])
+            5u32 => buf.put_bytes([0x0Fu8, 0x1Fu8, 0x44u8, 0x00u8, 0x00u8])
+            6u32 => buf.put_bytes([0x66u8, 0x0Fu8, 0x1Fu8, 0x44u8, 0x00u8, 0x00u8])
+            7u32 => buf.put_bytes([0x0Fu8, 0x1Fu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+            8u32 => buf.put_bytes([0x0Fu8, 0x1Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+            _ => buf.put_bytes([0x66u8, 0x0Fu8, 0x1Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+        }
+        rem = rem - chunk
+    }
+}
+
+/// Emit `mfence` (`0F AE F0`).
+pub fn mfence(mut buf: CodeBuffer) {
+    buf.put_bytes([0x0Fu8, 0xAEu8, 0xF0u8])
+}
+
+/// Emit `lfence` (`0F AE E8`).
+pub fn lfence(mut buf: CodeBuffer) {
+    buf.put_bytes([0x0Fu8, 0xAEu8, 0xE8u8])
+}
+
+/// Emit `sfence` (`0F AE F8`).
+pub fn sfence(mut buf: CodeBuffer) {
+    buf.put_bytes([0x0Fu8, 0xAEu8, 0xF8u8])
+}
+
+/// Emit `lock cmpxchg [dst], src` (`B8`/`W16`/`L32`/`Q64`).
+pub fn lock_cmpxchg(mut buf: CodeBuffer, size: Size, dst: Amode, src: Gpr) {
+    buf.put1(0xF0u8)
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.for_amode(src.raw, dst, RexWidth.from_size(size)).emit(mut buf)
+    buf.put_bytes([0x0Fu8, if size.is_8() { 0xB0u8 } else { 0xB1u8 }])
+    emit_modrm_amode(mut buf, src.raw, dst, 0u8)
+}
+
+/// Emit `lock xadd [dst], src` (`B8`/`W16`/`L32`/`Q64`).
+pub fn lock_xadd(mut buf: CodeBuffer, size: Size, dst: Amode, src: Gpr) {
+    buf.put1(0xF0u8)
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.for_amode(src.raw, dst, RexWidth.from_size(size)).emit(mut buf)
+    buf.put_bytes([0x0Fu8, if size.is_8() { 0xC0u8 } else { 0xC1u8 }])
+    emit_modrm_amode(mut buf, src.raw, dst, 0u8)
+}
+
+/// Emit `pause` (`F3 90`).
+pub fn pause(mut buf: CodeBuffer) {
+    buf.put_bytes([0xF3u8, 0x90u8])
+}
+
+/// Emit `syscall` (`0F 05`).
+pub fn syscall(mut buf: CodeBuffer) {
+    buf.put_bytes([0x0Fu8, 0x05u8])
+}

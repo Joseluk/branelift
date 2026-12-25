@@ -1,0 +1,386 @@
+/// x86-64 vector floating-point and packed integer SIMD (SSE2/SSE4.1/SSE4.2) encoders.
+namespace branelift_x64_asm
+
+priv fn emit_sse_shift_imm(mut buf: CodeBuffer, op: u8, digit: u8, dst: Xmm, imm: u8) {
+    buf.put1(0x66u8)
+    RexPrefix.with_digit(dst.raw, .Default).emit(mut buf)
+    buf.put_bytes([0x0Fu8, op])
+    emit_modrm_reg(mut buf, digit, dst.raw)
+    buf.put1(imm)
+}
+
+priv fn emit_pextr(mut buf: CodeBuffer, op: u8, w: bool, dst: GprMem, src: Xmm, lane: u8) {
+    buf.put1(0x66u8)
+    let width: RexWidth = if w { .W64 } else { .Default }
+    RexPrefix.for_gpr_mem(src.raw, dst, width).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0x3Au8, op])
+    emit_modrm_gpr_mem(mut buf, src.raw, dst, 1u8)
+    buf.put1(lane)
+}
+
+// --- Vector floating-point arithmetic ---
+
+/// Emit `addps dst, src`.
+pub fn addps(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0u8, 0x58u8, dst, src)
+}
+
+/// Emit `addpd dst, src`.
+pub fn addpd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x58u8, dst, src)
+}
+
+/// Emit `subps dst, src`.
+pub fn subps(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0u8, 0x5Cu8, dst, src)
+}
+
+/// Emit `subpd dst, src`.
+pub fn subpd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x5Cu8, dst, src)
+}
+
+/// Emit `mulps dst, src`.
+pub fn mulps(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0u8, 0x59u8, dst, src)
+}
+
+/// Emit `mulpd dst, src`.
+pub fn mulpd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x59u8, dst, src)
+}
+
+/// Emit `divps dst, src`.
+pub fn divps(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0u8, 0x5Eu8, dst, src)
+}
+
+/// Emit `divpd dst, src`.
+pub fn divpd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x5Eu8, dst, src)
+}
+
+/// Emit `sqrtps dst, src`.
+pub fn sqrtps(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0u8, 0x51u8, dst, src)
+}
+
+/// Emit `sqrtpd dst, src`.
+pub fn sqrtpd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x51u8, dst, src)
+}
+
+/// Emit `minps dst, src`.
+pub fn minps(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0u8, 0x5Du8, dst, src)
+}
+
+/// Emit `minpd dst, src`.
+pub fn minpd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x5Du8, dst, src)
+}
+
+/// Emit `maxps dst, src`.
+pub fn maxps(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0u8, 0x5Fu8, dst, src)
+}
+
+/// Emit `maxpd dst, src`.
+pub fn maxpd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x5Fu8, dst, src)
+}
+
+// --- Packed integer SIMD operations ---
+
+/// Emit `pxor dst, src`.
+pub fn pxor(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xEFu8, dst, src)
+}
+
+/// Emit `pand dst, src`.
+pub fn pand(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xDBu8, dst, src)
+}
+
+/// Emit `pandn dst, src`.
+pub fn pandn(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xDFu8, dst, src)
+}
+
+/// Emit `por dst, src`.
+pub fn por(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xEBu8, dst, src)
+}
+
+/// Emit `paddb dst, src`.
+pub fn paddb(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xFCu8, dst, src)
+}
+
+/// Emit `paddw dst, src`.
+pub fn paddw(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xFDu8, dst, src)
+}
+
+/// Emit `paddd dst, src`.
+pub fn paddd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xFEu8, dst, src)
+}
+
+/// Emit `paddq dst, src`.
+pub fn paddq(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xD4u8, dst, src)
+}
+
+/// Emit `psubb dst, src`.
+pub fn psubb(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xF8u8, dst, src)
+}
+
+/// Emit `psubw dst, src`.
+pub fn psubw(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xF9u8, dst, src)
+}
+
+/// Emit `psubd dst, src`.
+pub fn psubd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xFAu8, dst, src)
+}
+
+/// Emit `psubq dst, src`.
+pub fn psubq(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xFBu8, dst, src)
+}
+
+/// Emit `pmullw dst, src`.
+pub fn pmullw(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xD5u8, dst, src)
+}
+
+/// Emit SSE4.1 `pmulld dst, src`.
+pub fn pmulld(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_38(mut buf, 0x40u8, dst, src)
+}
+
+/// Emit `pcmpeqb dst, src`.
+pub fn pcmpeqb(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x74u8, dst, src)
+}
+
+/// Emit `pcmpeqw dst, src`.
+pub fn pcmpeqw(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x75u8, dst, src)
+}
+
+/// Emit `pcmpeqd dst, src`.
+pub fn pcmpeqd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x76u8, dst, src)
+}
+
+/// Emit SSE4.1 `pcmpeqq dst, src`.
+pub fn pcmpeqq(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_38(mut buf, 0x29u8, dst, src)
+}
+
+/// Emit `pcmpgtb dst, src`.
+pub fn pcmpgtb(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x64u8, dst, src)
+}
+
+/// Emit `pcmpgtw dst, src`.
+pub fn pcmpgtw(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x65u8, dst, src)
+}
+
+/// Emit `pcmpgtd dst, src`.
+pub fn pcmpgtd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0x66u8, dst, src)
+}
+
+/// Emit SSE4.2 `pcmpgtq dst, src`.
+pub fn pcmpgtq(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_38(mut buf, 0x37u8, dst, src)
+}
+
+/// Emit `pshufd dst, src, imm8`.
+pub fn pshufd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem, imm: u8) {
+    emit_sse_0f_imm8(mut buf, 0x66u8, 0x70u8, dst, src, imm)
+}
+
+// --- Packed integer shifts (register/memory count and immediate count) ---
+
+/// Emit `psllw dst, count` (count in XMM/m128).
+pub fn psllw(mut buf: CodeBuffer, dst: Xmm, count: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xF1u8, dst, count)
+}
+
+/// Emit `psllw dst, imm8`.
+pub fn psllw_imm(mut buf: CodeBuffer, dst: Xmm, imm: u8) {
+    emit_sse_shift_imm(mut buf, 0x71u8, 6u8, dst, imm)
+}
+
+/// Emit `pslld dst, count` (count in XMM/m128).
+pub fn pslld(mut buf: CodeBuffer, dst: Xmm, count: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xF2u8, dst, count)
+}
+
+/// Emit `pslld dst, imm8`.
+pub fn pslld_imm(mut buf: CodeBuffer, dst: Xmm, imm: u8) {
+    emit_sse_shift_imm(mut buf, 0x72u8, 6u8, dst, imm)
+}
+
+/// Emit `psllq dst, count` (count in XMM/m128).
+pub fn psllq(mut buf: CodeBuffer, dst: Xmm, count: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xF3u8, dst, count)
+}
+
+/// Emit `psllq dst, imm8`.
+pub fn psllq_imm(mut buf: CodeBuffer, dst: Xmm, imm: u8) {
+    emit_sse_shift_imm(mut buf, 0x73u8, 6u8, dst, imm)
+}
+
+/// Emit `psrlw dst, count` (count in XMM/m128).
+pub fn psrlw(mut buf: CodeBuffer, dst: Xmm, count: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xD1u8, dst, count)
+}
+
+/// Emit `psrlw dst, imm8`.
+pub fn psrlw_imm(mut buf: CodeBuffer, dst: Xmm, imm: u8) {
+    emit_sse_shift_imm(mut buf, 0x71u8, 2u8, dst, imm)
+}
+
+/// Emit `psrld dst, count` (count in XMM/m128).
+pub fn psrld(mut buf: CodeBuffer, dst: Xmm, count: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xD2u8, dst, count)
+}
+
+/// Emit `psrld dst, imm8`.
+pub fn psrld_imm(mut buf: CodeBuffer, dst: Xmm, imm: u8) {
+    emit_sse_shift_imm(mut buf, 0x72u8, 2u8, dst, imm)
+}
+
+/// Emit `psrlq dst, count` (count in XMM/m128).
+pub fn psrlq(mut buf: CodeBuffer, dst: Xmm, count: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xD3u8, dst, count)
+}
+
+/// Emit `psrlq dst, imm8`.
+pub fn psrlq_imm(mut buf: CodeBuffer, dst: Xmm, imm: u8) {
+    emit_sse_shift_imm(mut buf, 0x73u8, 2u8, dst, imm)
+}
+
+/// Emit `psraw dst, count` (count in XMM/m128).
+pub fn psraw(mut buf: CodeBuffer, dst: Xmm, count: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xE1u8, dst, count)
+}
+
+/// Emit `psraw dst, imm8`.
+pub fn psraw_imm(mut buf: CodeBuffer, dst: Xmm, imm: u8) {
+    emit_sse_shift_imm(mut buf, 0x71u8, 4u8, dst, imm)
+}
+
+/// Emit `psrad dst, count` (count in XMM/m128).
+pub fn psrad(mut buf: CodeBuffer, dst: Xmm, count: XmmMem) {
+    emit_sse_0f(mut buf, 0x66u8, 0xE2u8, dst, count)
+}
+
+/// Emit `psrad dst, imm8`.
+pub fn psrad_imm(mut buf: CodeBuffer, dst: Xmm, imm: u8) {
+    emit_sse_shift_imm(mut buf, 0x72u8, 4u8, dst, imm)
+}
+
+// --- Lane masks, extract, insert, and variable blends ---
+
+/// Emit `pmovmskb dst_gpr32, src_xmm`.
+pub fn pmovmskb(mut buf: CodeBuffer, dst: Gpr, src: Xmm) {
+    buf.put1(0x66u8)
+    RexPrefix.two_op(dst.raw, src.raw, .Default).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0xD7u8])
+    emit_modrm_reg(mut buf, dst.raw, src.raw)
+}
+
+/// Emit `movmskps dst_gpr32, src_xmm`.
+pub fn movmskps(mut buf: CodeBuffer, dst: Gpr, src: Xmm) {
+    RexPrefix.two_op(dst.raw, src.raw, .Default).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0x50u8])
+    emit_modrm_reg(mut buf, dst.raw, src.raw)
+}
+
+/// Emit `movmskpd dst_gpr32, src_xmm`.
+pub fn movmskpd(mut buf: CodeBuffer, dst: Gpr, src: Xmm) {
+    buf.put1(0x66u8)
+    RexPrefix.two_op(dst.raw, src.raw, .Default).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0x50u8])
+    emit_modrm_reg(mut buf, dst.raw, src.raw)
+}
+
+/// Emit SSE4.1 `pextrb dst, src_xmm, lane`.
+pub fn pextrb(mut buf: CodeBuffer, dst: GprMem, src: Xmm, lane: u8) {
+    emit_pextr(mut buf, 0x14u8, false, dst, src, lane)
+}
+
+/// Emit SSE4.1 `pextrw dst, src_xmm, lane`.
+pub fn pextrw(mut buf: CodeBuffer, dst: GprMem, src: Xmm, lane: u8) {
+    emit_pextr(mut buf, 0x15u8, false, dst, src, lane)
+}
+
+/// Emit SSE4.1 `pextrd dst, src_xmm, lane`.
+pub fn pextrd(mut buf: CodeBuffer, dst: GprMem, src: Xmm, lane: u8) {
+    emit_pextr(mut buf, 0x16u8, false, dst, src, lane)
+}
+
+/// Emit SSE4.1 `pextrq dst, src_xmm, lane`.
+pub fn pextrq(mut buf: CodeBuffer, dst: GprMem, src: Xmm, lane: u8) {
+    emit_pextr(mut buf, 0x16u8, true, dst, src, lane)
+}
+
+/// Emit SSE4.1 `pinsrb dst_xmm, src, lane`.
+pub fn pinsrb(mut buf: CodeBuffer, dst: Xmm, src: GprMem, lane: u8) {
+    buf.put1(0x66u8)
+    RexPrefix.for_gpr_mem(dst.raw, src, .Default).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0x3Au8, 0x20u8])
+    emit_modrm_gpr_mem(mut buf, dst.raw, src, 1u8)
+    buf.put1(lane)
+}
+
+/// Emit SSE2 `pinsrw dst_xmm, src, lane`.
+pub fn pinsrw(mut buf: CodeBuffer, dst: Xmm, src: GprMem, lane: u8) {
+    buf.put1(0x66u8)
+    RexPrefix.for_gpr_mem(dst.raw, src, .Default).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0xC4u8])
+    emit_modrm_gpr_mem(mut buf, dst.raw, src, 1u8)
+    buf.put1(lane)
+}
+
+/// Emit SSE4.1 `pinsrd dst_xmm, src, lane`.
+pub fn pinsrd(mut buf: CodeBuffer, dst: Xmm, src: GprMem, lane: u8) {
+    buf.put1(0x66u8)
+    RexPrefix.for_gpr_mem(dst.raw, src, .Default).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0x3Au8, 0x22u8])
+    emit_modrm_gpr_mem(mut buf, dst.raw, src, 1u8)
+    buf.put1(lane)
+}
+
+/// Emit SSE4.1 `pinsrq dst_xmm, src, lane`.
+pub fn pinsrq(mut buf: CodeBuffer, dst: Xmm, src: GprMem, lane: u8) {
+    buf.put1(0x66u8)
+    RexPrefix.for_gpr_mem(dst.raw, src, .W64).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0x3Au8, 0x22u8])
+    emit_modrm_gpr_mem(mut buf, dst.raw, src, 1u8)
+    buf.put1(lane)
+}
+
+/// Emit SSE4.1 `blendvps dst, src, xmm0`.
+pub fn blendvps(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_38(mut buf, 0x14u8, dst, src)
+}
+
+/// Emit SSE4.1 `blendvpd dst, src, xmm0`.
+pub fn blendvpd(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_38(mut buf, 0x15u8, dst, src)
+}
+
+/// Emit SSE4.1 `pblendvb dst, src, xmm0`.
+pub fn pblendvb(mut buf: CodeBuffer, dst: Xmm, src: XmmMem) {
+    emit_sse_38(mut buf, 0x10u8, dst, src)
+}

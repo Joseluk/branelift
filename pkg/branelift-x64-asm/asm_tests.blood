@@ -1,0 +1,495 @@
+/// Byte-for-byte verification tests for registers, addressing modes, REX/VEX prefixes, GP, and control flow.
+namespace branelift_x64_asm
+
+priv fn assert_bytes(got: [u8], want: [u8]) {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        assert got[i] == want[i]
+    }
+}
+
+test "registers condition codes scales and features metadata" {
+    assert RAX.enc() == 0u8
+    assert R15.enc() == 15u8
+    assert !RAX.needs_rex_ext()
+    assert !RDI.needs_rex_ext()
+    assert R8.needs_rex_ext()
+    assert R15.needs_rex_ext()
+    assert RAX.name(.B8) == "al"
+    assert RAX.name(.W16) == "ax"
+    assert RAX.name(.L32) == "eax"
+    assert RAX.name(.Q64) == "rax"
+    assert RSI.name(.B8) == "sil"
+    assert RDI.name(.B8) == "dil"
+    assert RBP.name(.B8) == "bpl"
+    assert RSP.name(.B8) == "spl"
+    assert R12.name(.B8) == "r12b"
+    assert R12.name(.Q64) == "r12"
+    assert XMM0.enc() == 0u8
+    assert XMM15.enc() == 15u8
+    assert XMM0.name() == "xmm0"
+    assert XMM15.name() == "xmm15"
+
+    assert Cc.O.enc() == 0u8
+    assert Cc.NLE.enc() == 15u8
+    assert Cc.Z.invert() == .NZ
+    assert Cc.NZ.invert() == .Z
+    assert Cc.L.invert() == .NL
+    assert Cc.BE.invert() == .NBE
+    assert Cc.Z.mnemonic() == "e"
+    assert Cc.NZ.mnemonic() == "ne"
+    assert Cc.NLE.mnemonic() == "g"
+
+    assert Scale.One.enc() == 0u8
+    assert Scale.Eight.enc() == 3u8
+    assert Scale.Four.multiplier() == 4u8
+
+    let base = Features.baseline()
+    assert base.has(Features.SSE2)
+    assert base.has(Features.CMOV)
+    assert !base.has(Features.AVX2)
+    let avx2 = base.with(Features.AVX).with(Features.AVX2).with(Features.BMI1)
+    assert avx2.has(Features.AVX2)
+    assert avx2.without(Features.AVX2).has(Features.AVX)
+    assert !avx2.without(Features.AVX2).has(Features.AVX2)
+}
+
+test "vex prefix 2-byte and 3-byte encoding" {
+    let mut_b = CodeBuffer.new()
+    // 2-byte VEX: reg=xmm1(1), vvvv=xmm2(2), rm=xmm3(3), L=0, pp=01(66), mmmmm=01(0F), W=0
+    // R=1, ~vvvv=1101(0xD), L=0, pp=01 -> 1_1101_0_01 = 0xE9
+    VexPrefix.encode(1u8, 2u8, .Some(3u8), .None, 0u8, 1u8, 1u8, false).emit(mut mut_b)
+    assert_bytes(mut_b.bytes_view(), [0xC5u8, 0xE9u8])
+
+    let b2 = CodeBuffer.new()
+    // 3-byte VEX: reg=xmm9(9), vvvv=xmm0(0), rm=xmm10(10), L=1, pp=01, mmmmm=02(0F38), W=1
+    // R=0, X=1, B=0, mmmmm=00010 -> 0100_0010 = 0x42
+    // W=1, ~vvvv=1111, L=1, pp=01 -> 1_1111_1_01 = 0xFD
+    VexPrefix.encode(9u8, 0u8, .Some(10u8), .None, 1u8, 1u8, 2u8, true).emit(mut b2)
+    assert_bytes(b2.bytes_view(), [0xC4u8, 0x42u8, 0xFDu8])
+}
+
+test "gp alu_rr across all 8 ops sizes high regs and uniform 8-bit regs" {
+    let b = CodeBuffer.new()
+    // add rax, rcx -> 48 01 C8
+    alu_rr(mut b, .Add, .Q64, RAX, RCX)
+    // or eax, ecx -> 09 C8
+    alu_rr(mut b, .Or, .L32, RAX, RCX)
+    // adc ax, cx -> 66 11 C8
+    alu_rr(mut b, .Adc, .W16, RAX, RCX)
+    // sbb al, cl -> 18 C8
+    alu_rr(mut b, .Sbb, .B8, RAX, RCX)
+    // and sil, dil -> 40 20 FE (uniform 8-bit requires REX 0x40!)
+    alu_rr(mut b, .And, .B8, RSI, RDI)
+    // sub spl, bpl -> 40 28 EC
+    alu_rr(mut b, .Sub, .B8, RSP, RBP)
+    // xor r8, r15 -> 4D 31 F8
+    alu_rr(mut b, .Xor, .Q64, R8, R15)
+    // cmp r9b, r10b -> 45 38 D1
+    alu_rr(mut b, .Cmp, .B8, R9, R10)
+    assert_bytes(b.bytes_view(), [
+        0x48u8, 0x01u8, 0xC8u8,
+        0x09u8, 0xC8u8,
+        0x66u8, 0x11u8, 0xC8u8,
+        0x18u8, 0xC8u8,
+        0x40u8, 0x20u8, 0xFEu8,
+        0x40u8, 0x28u8, 0xECu8,
+        0x4Du8, 0x31u8, 0xF8u8,
+        0x45u8, 0x38u8, 0xD1u8,
+    ])
+}
+
+test "gp alu_ri compact imm8 vs imm32 and no spurious REX on 8-bit digits" {
+    let b = CodeBuffer.new()
+    // sub rsp, 32 -> 48 83 EC 20 (compact imm8)
+    alu_ri(mut b, .Sub, .Q64, RSP, 32i32)
+    // add rax, 0x1234 -> 48 81 C0 34 12 00 00 (imm32)
+    alu_ri(mut b, .Add, .Q64, RAX, 0x1234i32)
+    // cmp al, 5 -> 80 F8 05 (digit=7 MUST NOT trigger 8-bit special REX!)
+    alu_ri(mut b, .Cmp, .B8, RAX, 5i32)
+    // cmp spl, 5 -> 40 80 FC 05 (SPL DOES require REX 0x40)
+    alu_ri(mut b, .Cmp, .B8, RSP, 5i32)
+    // xor r11d, -1 -> 41 83 F3 FF
+    alu_ri(mut b, .Xor, .L32, R11, -1i32)
+    // and ax, 0x1234 -> 66 81 E0 34 12
+    alu_ri(mut b, .And, .W16, RAX, 0x1234i32)
+    assert_bytes(b.bytes_view(), [
+        0x48u8, 0x83u8, 0xECu8, 0x20u8,
+        0x48u8, 0x81u8, 0xC0u8, 0x34u8, 0x12u8, 0x00u8, 0x00u8,
+        0x80u8, 0xF8u8, 0x05u8,
+        0x40u8, 0x80u8, 0xFCu8, 0x05u8,
+        0x41u8, 0x83u8, 0xF3u8, 0xFFu8,
+        0x66u8, 0x81u8, 0xE0u8, 0x34u8, 0x12u8,
+    ])
+}
+
+test "addressing modes rsp r12 rbp r13 sib and disp8 vs disp32" {
+    let b = CodeBuffer.new()
+    // mov rax, [rsp] -> 48 8B 04 24
+    mov_rm(mut b, .Q64, RAX, Amode.base(RSP))
+    // mov rax, [rsp + 8] -> 48 8B 44 24 08
+    mov_rm(mut b, .Q64, RAX, Amode.base_disp(RSP, 8i32))
+    // mov rax, [r12] -> 49 8B 04 24
+    mov_rm(mut b, .Q64, RAX, Amode.base(R12))
+    // mov rax, [rbp] -> 48 8B 45 00 (forced disp8=0!)
+    mov_rm(mut b, .Q64, RAX, Amode.base(RBP))
+    // mov rax, [r13] -> 49 8B 45 00 (forced disp8=0!)
+    mov_rm(mut b, .Q64, RAX, Amode.base(R13))
+    // mov rax, [rax + rcx*8 + 16] -> 48 8B 44 C8 10
+    mov_rm(mut b, .Q64, RAX, Amode.sib(RAX, RCX, .Eight, 16i32))
+    // mov r10, [r8 + r9*4 - 4] -> 4F 8B 54 88 FC
+    mov_rm(mut b, .Q64, R10, Amode.sib(R8, R9, .Four, -4i32))
+    // mov rax, [rbp + r12*2] -> 4A 8B 44 65 00 (R12 index allowed, RBP forces disp8=0!)
+    mov_rm(mut b, .Q64, RAX, Amode.sib(RBP, R12, .Two, 0i32))
+    // mov eax, [rbx + 0x1000] -> 8B 83 00 10 00 00
+    mov_rm(mut b, .L32, RAX, Amode.base_disp(RBX, 0x1000i32))
+    assert_bytes(b.bytes_view(), [
+        0x48u8, 0x8Bu8, 0x04u8, 0x24u8,
+        0x48u8, 0x8Bu8, 0x44u8, 0x24u8, 0x08u8,
+        0x49u8, 0x8Bu8, 0x04u8, 0x24u8,
+        0x48u8, 0x8Bu8, 0x45u8, 0x00u8,
+        0x49u8, 0x8Bu8, 0x45u8, 0x00u8,
+        0x48u8, 0x8Bu8, 0x44u8, 0xC8u8, 0x10u8,
+        0x4Fu8, 0x8Bu8, 0x54u8, 0x88u8, 0xFCu8,
+        0x4Au8, 0x8Bu8, 0x44u8, 0x65u8, 0x00u8,
+        0x8Bu8, 0x83u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8,
+    ])
+}
+
+test "rip-relative label with trailing immediate adjustment and rip symbol reloc" {
+    let b = CodeBuffer.new()
+    let data_lbl = b.new_label()
+    // lea rax, [rip + data_lbl] (7 bytes: 48 8D 05 <rel32>)
+    lea_label(mut b, RAX, data_lbl)
+    // mov dword ptr [rip + data_lbl], 0x11223344 (10 bytes: C7 05 <rel32> 44 33 22 11)
+    // disp32 is at offset 9..13, imm32 is at 13..17, instruction ends at 17!
+    mov_mi32(mut b, .L32, Amode.rip_label(data_lbl, 0i32), 0x11223344i32)
+    // data_lbl is at offset 17:
+    // lea displacement = 17 - 7 = 10 (0x0A)
+    // mov_mi32 displacement = 17 - 17 = 0 (0x00)
+    b.bind_label(data_lbl)
+    // mov rax, [rip + sym(7) + 8] -> 48 8B 05 00 00 00 00, reloc at offset 20, addend = 8 - 4 = 4
+    mov_rm(mut b, .Q64, RAX, Amode.rip_symbol(7u32, 8i32))
+    let bytes = b.finish()?
+    assert_bytes(bytes.view_of(), [
+        0x48u8, 0x8Du8, 0x05u8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8,
+        0xC7u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x44u8, 0x33u8, 0x22u8, 0x11u8,
+        0x48u8, 0x8Bu8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ])
+    let relocs = b.relocs_view()
+    assert relocs.len() == 1u64
+    assert relocs[0u64] == Reloc { offset: 20u32, kind: .PcRel32, symbol: 7u32, addend: 4i64 }
+}
+
+test "mov immediates movzx movsx lea xchg bswap and cwd cdq cqo" {
+    let b = CodeBuffer.new()
+    // mov sil, 0x7F -> 40 B6 7F
+    mov_ri32(mut b, .B8, RSI, 0x7Fi32)
+    // mov r8d, 42 -> 41 B8 2A 00 00 00
+    mov_ri32(mut b, .L32, R8, 42i32)
+    // mov rax, -1 (sign-extended imm32) -> 48 C7 C0 FF FF FF FF
+    mov_ri32(mut b, .Q64, RAX, -1i32)
+    // movabs r10, 0x0102030405060708 -> 49 BA 08 07 06 05 04 03 02 01
+    mov_ri64(mut b, R10, 0x0102_0304_0506_0708u64)
+    // movzx esi, al -> 0F B6 F0 (NO REX: esi is 32-bit, al is not special!)
+    movzx_rr(mut b, .L32, .B8, RSI, RAX)
+    // movzx eax, sil -> 40 0F B6 C6 (REX 0x40 required for sil!)
+    movzx_rr(mut b, .L32, .B8, RAX, RSI)
+    // movzx rax, word ptr [rdi] -> 48 0F B7 07
+    movzx_rm(mut b, .Q64, .W16, RAX, Amode.base(RDI))
+    // movsxd rax, ecx -> 48 63 C1
+    movsx_rr(mut b, .Q64, .L32, RAX, RCX)
+    // movsx r8, byte ptr [rsi + 4] -> 4C 0F BE 46 04
+    movsx_rm(mut b, .Q64, .B8, R8, Amode.base_disp(RSI, 4i32))
+    // xchg rax, rbx -> 48 87 C3
+    xchg_rr(mut b, .Q64, RAX, RBX)
+    // cwd; cdq; cqo -> 66 99; 99; 48 99
+    cwd(mut b)
+    cdq(mut b)
+    cqo(mut b)
+    // bswap r9 -> 49 0F C9
+    bswap(mut b, .Q64, R9)
+    assert_bytes(b.bytes_view(), [
+        0x40u8, 0xB6u8, 0x7Fu8,
+        0x41u8, 0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8,
+        0x48u8, 0xC7u8, 0xC0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0x49u8, 0xBAu8, 0x08u8, 0x07u8, 0x06u8, 0x05u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8,
+        0x0Fu8, 0xB6u8, 0xF0u8,
+        0x40u8, 0x0Fu8, 0xB6u8, 0xC6u8,
+        0x48u8, 0x0Fu8, 0xB7u8, 0x07u8,
+        0x48u8, 0x63u8, 0xC1u8,
+        0x4Cu8, 0x0Fu8, 0xBEu8, 0x46u8, 0x04u8,
+        0x48u8, 0x87u8, 0xC3u8,
+        0x66u8, 0x99u8, 0x99u8, 0x48u8, 0x99u8,
+        0x49u8, 0x0Fu8, 0xC9u8,
+    ])
+}
+
+test "test unary imul mul div shifts cmov setcc and bitmanip" {
+    let b = CodeBuffer.new()
+    // test rax, rax -> 48 85 C0
+    test_rr(mut b, .Q64, RAX, RAX)
+    // test dil, 1 -> 40 F6 C7 01
+    test_ri(mut b, .B8, RDI, 1i32)
+    // neg rcx -> 48 F7 D9; not eax -> F7 D0; inc rdx -> 48 FF C2; dec r8 -> 49 FF C8
+    neg_r(mut b, .Q64, RCX)
+    not_r(mut b, .L32, RAX)
+    inc_r(mut b, .Q64, RDX)
+    dec_r(mut b, .Q64, R8)
+    // imul rax, rcx -> 48 0F AF C1
+    imul_rr(mut b, .Q64, RAX, RCX)
+    // imul rax, rcx, 10 -> 48 6B C1 0A
+    imul_rri(mut b, .Q64, RAX, RCX, 10i32)
+    // imul eax, ecx, 1000 -> 69 C1 E8 03 00 00
+    imul_rri(mut b, .L32, RAX, RCX, 1000i32)
+    // mul rcx -> 48 F7 E1; imul rcx -> 48 F7 E9; div rcx -> 48 F7 F1; idiv rcx -> 48 F7 F9
+    mul_r(mut b, .Q64, RCX)
+    imul_1r(mut b, .Q64, RCX)
+    div_r(mut b, .Q64, RCX)
+    idiv_r(mut b, .Q64, RCX)
+    // shl rax, 3 -> 48 C1 E0 03; sar edx, cl -> D3 FA; rol sil, 1 -> 40 C0 C6 01
+    shift_ri(mut b, .Shl, .Q64, RAX, 3u8)
+    shift_rcl(mut b, .Sar, .L32, RDX)
+    shift_ri(mut b, .Rol, .B8, RSI, 1u8)
+    // cmovl rax, rbx -> 48 0F 4C C3; setne dil -> 40 0F 95 C7
+    cmovcc_rr(mut b, .L, .Q64, RAX, RBX)
+    setcc_r(mut b, .NZ, RDI)
+    // lzcnt rax, rcx -> F3 48 0F BD C1; tzcnt eax, ecx -> F3 0F BC C1; popcnt r8, r9 -> F3 4D 0F B8 C1
+    lzcnt(mut b, .Q64, RAX, .Reg(RCX))
+    tzcnt(mut b, .L32, RAX, .Reg(RCX))
+    popcnt(mut b, .Q64, R8, .Reg(R9))
+    // bsr eax, ecx -> 0F BD C1; bsf rax, rcx -> 48 0F BC C1; bt rax, rcx -> 48 0F A3 C8; bt rax, 5 -> 48 0F BA E0 05
+    bsr(mut b, .L32, RAX, .Reg(RCX))
+    bsf(mut b, .Q64, RAX, .Reg(RCX))
+    bt_rr(mut b, .Q64, RAX, RCX)
+    bt_ri(mut b, .Q64, RAX, 5u8)
+    assert_bytes(b.bytes_view(), [
+        0x48u8, 0x85u8, 0xC0u8,
+        0x40u8, 0xF6u8, 0xC7u8, 0x01u8,
+        0x48u8, 0xF7u8, 0xD9u8,
+        0xF7u8, 0xD0u8,
+        0x48u8, 0xFFu8, 0xC2u8,
+        0x49u8, 0xFFu8, 0xC8u8,
+        0x48u8, 0x0Fu8, 0xAFu8, 0xC1u8,
+        0x48u8, 0x6Bu8, 0xC1u8, 0x0Au8,
+        0x69u8, 0xC1u8, 0xE8u8, 0x03u8, 0x00u8, 0x00u8,
+        0x48u8, 0xF7u8, 0xE1u8,
+        0x48u8, 0xF7u8, 0xE9u8,
+        0x48u8, 0xF7u8, 0xF1u8,
+        0x48u8, 0xF7u8, 0xF9u8,
+        0x48u8, 0xC1u8, 0xE0u8, 0x03u8,
+        0xD3u8, 0xFAu8,
+        0x40u8, 0xC0u8, 0xC6u8, 0x01u8,
+        0x48u8, 0x0Fu8, 0x4Cu8, 0xC3u8,
+        0x40u8, 0x0Fu8, 0x95u8, 0xC7u8,
+        0xF3u8, 0x48u8, 0x0Fu8, 0xBDu8, 0xC1u8,
+        0xF3u8, 0x0Fu8, 0xBCu8, 0xC1u8,
+        0xF3u8, 0x4Du8, 0x0Fu8, 0xB8u8, 0xC1u8,
+        0x0Fu8, 0xBDu8, 0xC1u8,
+        0x48u8, 0x0Fu8, 0xBCu8, 0xC1u8,
+        0x48u8, 0x0Fu8, 0xA3u8, 0xC8u8,
+        0x48u8, 0x0Fu8, 0xBAu8, 0xE0u8, 0x05u8,
+    ])
+}
+
+test "forward and backward labels countdown loop and call_label" {
+    let b = CodeBuffer.new()
+    let loop_hdr = b.new_label()
+    let done = b.new_label()
+    // xor eax, eax (2B: 0..2)
+    alu_rr(mut b, .Xor, .L32, RAX, RAX)
+    // test rdi, rdi (3B: 2..5)
+    test_rr(mut b, .Q64, RDI, RDI)
+    // jz done (6B: 5..11) -> target 24, delta = 13 (0x0D)
+    jcc_label(mut b, .Z, done)
+    b.bind_label(loop_hdr)
+    // add rax, rdi (3B: 11..14)
+    alu_rr(mut b, .Add, .Q64, RAX, RDI)
+    // dec rdi (3B: 14..17)
+    dec_r(mut b, .Q64, RDI)
+    // jnz loop_hdr (6B: 17..23) -> target 11, delta = -12 (0xFFFFFFF4)
+    jcc_label(mut b, .NZ, loop_hdr)
+    // jmp done (short 2B: 23..25) -> target 25, delta = 0
+    jmp_label_short(mut b, done)
+    b.bind_label(done)
+    // ret (1B: 25..26)
+    ret(mut b)
+    let code = b.finish()?
+    assert_bytes(code.view_of(), [
+        0x31u8, 0xC0u8,
+        0x48u8, 0x85u8, 0xFFu8,
+        0x0Fu8, 0x84u8, 0x0Eu8, 0x00u8, 0x00u8, 0x00u8,
+        0x48u8, 0x01u8, 0xF8u8,
+        0x48u8, 0xFFu8, 0xCFu8,
+        0x0Fu8, 0x85u8, 0xF4u8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xEBu8, 0x00u8,
+        0xC3u8,
+    ])
+}
+
+test "unbound label and rel8 out of range errors" {
+    let b1 = CodeBuffer.new()
+    let missing = b1.new_label()
+    jmp_label(mut b1, missing)
+    let got_unbound = try {
+        let _ = b1.finish()?
+        false
+    } catch {
+        AsmError.UnboundLabel { label } => label == missing
+        _ => ?
+    }
+    assert got_unbound
+
+    let b2 = CodeBuffer.new()
+    let far = b2.new_label()
+    jmp_label_short(mut b2, far)
+    nop_n(mut b2, 130u32)
+    b2.bind_label(far)
+    let got_oor = try {
+        let _ = b2.finish()?
+        false
+    } catch {
+        AsmError.Rel8OutOfRange { label, delta, .. } => label == far && delta == 130i64
+        _ => ?
+    }
+    assert got_oor
+}
+
+test "full prologue epilogue calls fences atomics and multi-byte nops" {
+    let b = CodeBuffer.new()
+    // push rbp; mov rbp, rsp; sub rsp, 32; add rsp, 32; pop rbp; ret
+    push_r(mut b, RBP)
+    mov_rr(mut b, .Q64, RBP, RSP)
+    alu_ri(mut b, .Sub, .Q64, RSP, 32i32)
+    alu_ri(mut b, .Add, .Q64, RSP, 32i32)
+    pop_r(mut b, RBP)
+    ret(mut b)
+    assert_bytes(b.bytes_view(), [
+        0x55u8,
+        0x48u8, 0x89u8, 0xE5u8,
+        0x48u8, 0x83u8, 0xECu8, 0x20u8,
+        0x48u8, 0x83u8, 0xC4u8, 0x20u8,
+        0x5Du8,
+        0xC3u8,
+    ])
+
+    let sys = CodeBuffer.new()
+    call_symbol(mut sys, 42u32)
+    call_r(mut sys, R11)
+    jmp_r(mut sys, RAX)
+    sys.add_trap(9u16)
+    ud2(mut sys)
+    int3(mut sys)
+    mfence(mut sys)
+    lfence(mut sys)
+    sfence(mut sys)
+    lock_cmpxchg(mut sys, .Q64, Amode.base(RDI), RSI)
+    lock_xadd(mut sys, .L32, Amode.base(RDI), RAX)
+    pause(mut sys)
+    syscall(mut sys)
+    assert_bytes(sys.bytes_view(), [
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x41u8, 0xFFu8, 0xD3u8,
+        0xFFu8, 0xE0u8,
+        0x0Fu8, 0x0Bu8,
+        0xCCu8,
+        0x0Fu8, 0xAEu8, 0xF0u8,
+        0x0Fu8, 0xAEu8, 0xE8u8,
+        0x0Fu8, 0xAEu8, 0xF8u8,
+        0xF0u8, 0x48u8, 0x0Fu8, 0xB1u8, 0x37u8,
+        0xF0u8, 0x0Fu8, 0xC1u8, 0x07u8,
+        0xF3u8, 0x90u8,
+        0x0Fu8, 0x05u8,
+    ])
+    assert sys.relocs_view().len() == 1u64
+    assert sys.relocs_view()[0u64] == Reloc { offset: 1u32, kind: .CallRel32, symbol: 42u32, addend: -4i64 }
+    assert sys.traps_view().len() == 1u64
+    assert sys.traps_view()[0u64] == TrapRecord { offset: 10u32, code: 9u16 }
+
+    // Canonical Intel multi-byte NOPs (1..9 and 11 = 9+2)
+    let nb = CodeBuffer.new()
+    nop_n(mut nb, 1u32)
+    nop_n(mut nb, 2u32)
+    nop_n(mut nb, 3u32)
+    nop_n(mut nb, 4u32)
+    nop_n(mut nb, 5u32)
+    nop_n(mut nb, 6u32)
+    nop_n(mut nb, 7u32)
+    nop_n(mut nb, 8u32)
+    nop_n(mut nb, 9u32)
+    nop_n(mut nb, 11u32)
+    assert nb.offset() == 56u32
+    assert_bytes(nb.bytes_view()[0u64..15u64], [
+        0x90u8,
+        0x66u8, 0x90u8,
+        0x0Fu8, 0x1Fu8, 0x00u8,
+        0x0Fu8, 0x1Fu8, 0x40u8, 0x00u8,
+        0x0Fu8, 0x1Fu8, 0x44u8, 0x00u8, 0x00u8,
+    ])
+}
+
+test "memory alu test imul cmov setcc indirect calls and ret_imm16" {
+    let b = CodeBuffer.new()
+    // add rax, [rdi + 8] -> 48 03 47 08
+    alu_rm(mut b, .Add, .Q64, RAX, Amode.base_disp(RDI, 8i32))
+    // sub [rsi], rcx -> 48 29 0E
+    alu_mr(mut b, .Sub, .Q64, Amode.base(RSI), RCX)
+    // add qword ptr [rax], 1 -> 48 83 00 01
+    alu_mi(mut b, .Add, .Q64, Amode.base(RAX), 1i32)
+    // mov [rdi], sil -> 40 88 37
+    mov_mr(mut b, .B8, Amode.base(RDI), RSI)
+    // test [rax], rbx -> 48 85 18
+    test_rm(mut b, .Q64, RBX, Amode.base(RAX))
+    // imul rax, [rcx] -> 48 0F AF 01
+    imul_rm(mut b, .Q64, RAX, Amode.base(RCX))
+    // cmove rax, [rdx] -> 48 0F 44 02
+    cmovcc_rm(mut b, .Z, .Q64, RAX, Amode.base(RDX))
+    // setg byte ptr [rdi] -> 0F 9F 07
+    setcc_m(mut b, .NLE, Amode.base(RDI))
+    // jmp [r11] -> 41 FF 23; call [rax + 16] -> FF 50 10
+    jmp_m(mut b, Amode.base(R11))
+    call_m(mut b, Amode.base_disp(RAX, 16i32))
+    // push 0x10 (imm8) -> 6A 10; push 0x1234 (imm32) -> 68 34 12 00 00; ret 16 -> C2 10 00
+    push_i8(mut b, 0x10i8)
+    push_i32(mut b, 0x1234i32)
+    ret_imm16(mut b, 16u16)
+    assert_bytes(b.bytes_view(), [
+        0x48u8, 0x03u8, 0x47u8, 0x08u8,
+        0x48u8, 0x29u8, 0x0Eu8,
+        0x48u8, 0x83u8, 0x00u8, 0x01u8,
+        0x40u8, 0x88u8, 0x37u8,
+        0x48u8, 0x85u8, 0x18u8,
+        0x48u8, 0x0Fu8, 0xAFu8, 0x01u8,
+        0x48u8, 0x0Fu8, 0x44u8, 0x02u8,
+        0x0Fu8, 0x9Fu8, 0x07u8,
+        0x41u8, 0xFFu8, 0x23u8,
+        0xFFu8, 0x50u8, 0x10u8,
+        0x6Au8, 0x10u8,
+        0x68u8, 0x34u8, 0x12u8, 0x00u8, 0x00u8,
+        0xC2u8, 0x10u8, 0x00u8,
+    ])
+}
+
+test "call_label jcc_label_short jmp_rel32 jcc_rel32 and call_rel32" {
+    let b = CodeBuffer.new()
+    let helper = b.new_label()
+    // call helper (5B: 0..5) -> target 18, delta = 13 (0x0D)
+    call_label(mut b, helper)
+    // je helper (short 2B: 5..7) -> target 18, delta = 11 (0x0B)
+    jcc_label_short(mut b, .Z, helper)
+    // jmp +0x10 -> E9 10 00 00 00 (5B: 7..12)
+    jmp_rel32(mut b, 0x10i32)
+    // jne +0x20 -> 0F 85 20 00 00 00 (6B: 12..18)
+    jcc_rel32(mut b, .NZ, 0x20i32)
+    b.bind_label(helper)
+    // call -5 -> E8 FB FF FF FF
+    call_rel32(mut b, -5i32)
+    let code = b.finish()?
+    assert_bytes(code.view_of(), [
+        0xE8u8, 0x0Du8, 0x00u8, 0x00u8, 0x00u8,
+        0x74u8, 0x0Bu8,
+        0xE9u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8,
+        0x0Fu8, 0x85u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8,
+        0xE8u8, 0xFBu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    ])
+}

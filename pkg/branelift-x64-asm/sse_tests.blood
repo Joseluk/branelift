@@ -1,0 +1,357 @@
+/// Byte-for-byte verification tests for SSE2/SSE4.1 scalar FP, vector FP, conversions, and integer SIMD.
+namespace branelift_x64_asm
+
+test "sse scalar and packed moves including movd and movq" {
+    let b = CodeBuffer.new()
+    // movss xmm0, xmm1 -> F3 0F 10 C1
+    movss_rr(mut b, XMM0, XMM1)
+    // movss xmm8, [rdi + 4] -> F3 44 0F 10 47 04
+    movss_rm(mut b, XMM8, Amode.base_disp(RDI, 4i32))
+    // movss [rsi], xmm2 -> F3 0F 11 16
+    movss_mr(mut b, Amode.base(RSI), XMM2)
+    // movsd xmm1, xmm9 -> F2 41 0F 10 C9
+    movsd_rr(mut b, XMM1, XMM9)
+    // movsd xmm0, [rsp] -> F2 0F 10 04 24
+    movsd_rm(mut b, XMM0, Amode.base(RSP))
+    // movsd [rbp], xmm3 -> F2 0F 11 5D 00
+    movsd_mr(mut b, Amode.base(RBP), XMM3)
+    // movaps xmm0, xmm1 -> 0F 28 C1; movups [rax], xmm0 -> 0F 11 00
+    movaps_rr(mut b, XMM0, XMM1)
+    movups_mr(mut b, Amode.base(RAX), XMM0)
+    // movdqa xmm2, [rdi] -> 66 0F 6F 17; movdqu [rsi], xmm10 -> F3 44 0F 7F 16
+    movdqa_rm(mut b, XMM2, Amode.base(RDI))
+    movdqu_mr(mut b, Amode.base(RSI), XMM10)
+    // movd xmm0, eax -> 66 0F 6E C0; movd eax, xmm0 -> 66 0F 7E C0
+    movd_xr(mut b, XMM0, RAX)
+    movd_rx(mut b, RAX, XMM0)
+    // movq xmm8, r9 -> 66 4D 0F 6E C1; movq r10, xmm11 -> 66 4D 0F 7E DA
+    movq_xr(mut b, XMM8, R9)
+    movq_rx(mut b, R10, XMM11)
+    assert_bytes(b.bytes_view(), [
+        0xF3u8, 0x0Fu8, 0x10u8, 0xC1u8,
+        0xF3u8, 0x44u8, 0x0Fu8, 0x10u8, 0x47u8, 0x04u8,
+        0xF3u8, 0x0Fu8, 0x11u8, 0x16u8,
+        0xF2u8, 0x41u8, 0x0Fu8, 0x10u8, 0xC9u8,
+        0xF2u8, 0x0Fu8, 0x10u8, 0x04u8, 0x24u8,
+        0xF2u8, 0x0Fu8, 0x11u8, 0x5Du8, 0x00u8,
+        0x0Fu8, 0x28u8, 0xC1u8,
+        0x0Fu8, 0x11u8, 0x00u8,
+        0x66u8, 0x0Fu8, 0x6Fu8, 0x17u8,
+        0xF3u8, 0x44u8, 0x0Fu8, 0x7Fu8, 0x16u8,
+        0x66u8, 0x0Fu8, 0x6Eu8, 0xC0u8,
+        0x66u8, 0x0Fu8, 0x7Eu8, 0xC0u8,
+        0x66u8, 0x4Du8, 0x0Fu8, 0x6Eu8, 0xC1u8,
+        0x66u8, 0x4Du8, 0x0Fu8, 0x7Eu8, 0xDAu8,
+    ])
+}
+
+test "sse scalar fp arithmetic compare round and bitwise ops" {
+    let b = CodeBuffer.new()
+    // addss xmm0, xmm1 -> F3 0F 58 C1
+    addss(mut b, XMM0, .Reg(XMM1))
+    // addsd xmm0, xmm1 -> F2 0F 58 C1
+    addsd(mut b, XMM0, .Reg(XMM1))
+    // subss xmm2, xmm3 -> F3 0F 5C D3; subsd xmm2, xmm3 -> F2 0F 5C D3
+    subss(mut b, XMM2, .Reg(XMM3))
+    subsd(mut b, XMM2, .Reg(XMM3))
+    // mulss xmm0, xmm1 -> F3 0F 59 C1; mulsd xmm0, xmm1 -> F2 0F 59 C1
+    mulss(mut b, XMM0, .Reg(XMM1))
+    mulsd(mut b, XMM0, .Reg(XMM1))
+    // divss xmm0, xmm1 -> F3 0F 5E C1; divsd xmm0, xmm1 -> F2 0F 5E C1
+    divss(mut b, XMM0, .Reg(XMM1))
+    divsd(mut b, XMM0, .Reg(XMM1))
+    // sqrtss xmm0, xmm1 -> F3 0F 51 C1; sqrtsd xmm0, xmm1 -> F2 0F 51 C1
+    sqrtss(mut b, XMM0, .Reg(XMM1))
+    sqrtsd(mut b, XMM0, .Reg(XMM1))
+    // minss/minsd/maxss/maxsd
+    minss(mut b, XMM0, .Reg(XMM1))
+    minsd(mut b, XMM0, .Reg(XMM1))
+    maxss(mut b, XMM0, .Reg(XMM1))
+    maxsd(mut b, XMM0, .Reg(XMM1))
+    // ucomiss xmm0, xmm1 -> 0F 2E C1; ucomisd xmm0, xmm1 -> 66 0F 2E C1
+    ucomiss(mut b, XMM0, .Reg(XMM1))
+    ucomisd(mut b, XMM0, .Reg(XMM1))
+    // roundss xmm0, xmm1, 0x0B -> 66 0F 3A 0A C1 0B
+    roundss(mut b, XMM0, .Reg(XMM1), 0x0Bu8)
+    // roundsd xmm8, xmm9, 0x09 -> 66 45 0F 3A 0B C1 09
+    roundsd(mut b, XMM8, .Reg(XMM9), 0x09u8)
+    // xorps/xorpd/andps/andpd/andnps/andnpd/orps/orpd
+    xorps(mut b, XMM0, .Reg(XMM0))
+    xorpd(mut b, XMM1, .Reg(XMM1))
+    andps(mut b, XMM0, .Reg(XMM1))
+    andpd(mut b, XMM0, .Reg(XMM1))
+    andnps(mut b, XMM0, .Reg(XMM1))
+    andnpd(mut b, XMM0, .Reg(XMM1))
+    orps(mut b, XMM0, .Reg(XMM1))
+    orpd(mut b, XMM0, .Reg(XMM1))
+    assert_bytes(b.bytes_view(), [
+        0xF3u8, 0x0Fu8, 0x58u8, 0xC1u8,
+        0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8,
+        0xF3u8, 0x0Fu8, 0x5Cu8, 0xD3u8,
+        0xF2u8, 0x0Fu8, 0x5Cu8, 0xD3u8,
+        0xF3u8, 0x0Fu8, 0x59u8, 0xC1u8,
+        0xF2u8, 0x0Fu8, 0x59u8, 0xC1u8,
+        0xF3u8, 0x0Fu8, 0x5Eu8, 0xC1u8,
+        0xF2u8, 0x0Fu8, 0x5Eu8, 0xC1u8,
+        0xF3u8, 0x0Fu8, 0x51u8, 0xC1u8,
+        0xF2u8, 0x0Fu8, 0x51u8, 0xC1u8,
+        0xF3u8, 0x0Fu8, 0x5Du8, 0xC1u8,
+        0xF2u8, 0x0Fu8, 0x5Du8, 0xC1u8,
+        0xF3u8, 0x0Fu8, 0x5Fu8, 0xC1u8,
+        0xF2u8, 0x0Fu8, 0x5Fu8, 0xC1u8,
+        0x0Fu8, 0x2Eu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x2Eu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x3Au8, 0x0Au8, 0xC1u8, 0x0Bu8,
+        0x66u8, 0x45u8, 0x0Fu8, 0x3Au8, 0x0Bu8, 0xC1u8, 0x09u8,
+        0x0Fu8, 0x57u8, 0xC0u8,
+        0x66u8, 0x0Fu8, 0x57u8, 0xC9u8,
+        0x0Fu8, 0x54u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x54u8, 0xC1u8,
+        0x0Fu8, 0x55u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x55u8, 0xC1u8,
+        0x0Fu8, 0x56u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x56u8, 0xC1u8,
+    ])
+}
+
+test "sse scalar conversions 32-bit and 64-bit" {
+    let b = CodeBuffer.new()
+    // cvtsi2ss xmm0, eax -> F3 0F 2A C0
+    cvtsi2ss(mut b, .L32, XMM0, .Reg(RAX))
+    // cvtsi2ss xmm0, rax -> F3 48 0F 2A C0
+    cvtsi2ss(mut b, .Q64, XMM0, .Reg(RAX))
+    // cvtsi2sd xmm1, ecx -> F2 0F 2A C9
+    cvtsi2sd(mut b, .L32, XMM1, .Reg(RCX))
+    // cvtsi2sd xmm8, r9 -> F2 4D 0F 2A C1
+    cvtsi2sd(mut b, .Q64, XMM8, .Reg(R9))
+    // cvttss2si eax, xmm0 -> F3 0F 2C C0
+    cvttss2si(mut b, .L32, RAX, .Reg(XMM0))
+    // cvttss2si rax, xmm0 -> F3 48 0F 2C C0
+    cvttss2si(mut b, .Q64, RAX, .Reg(XMM0))
+    // cvttsd2si edx, xmm2 -> F2 0F 2C D2
+    cvttsd2si(mut b, .L32, RDX, .Reg(XMM2))
+    // cvttsd2si r10, xmm11 -> F2 4D 0F 2C D3
+    cvttsd2si(mut b, .Q64, R10, .Reg(XMM11))
+    // cvtss2sd xmm0, xmm1 -> F3 0F 5A C1
+    cvtss2sd(mut b, XMM0, .Reg(XMM1))
+    // cvtsd2ss xmm2, xmm3 -> F2 0F 5A D3
+    cvtsd2ss(mut b, XMM2, .Reg(XMM3))
+    assert_bytes(b.bytes_view(), [
+        0xF3u8, 0x0Fu8, 0x2Au8, 0xC0u8,
+        0xF3u8, 0x48u8, 0x0Fu8, 0x2Au8, 0xC0u8,
+        0xF2u8, 0x0Fu8, 0x2Au8, 0xC9u8,
+        0xF2u8, 0x4Du8, 0x0Fu8, 0x2Au8, 0xC1u8,
+        0xF3u8, 0x0Fu8, 0x2Cu8, 0xC0u8,
+        0xF3u8, 0x48u8, 0x0Fu8, 0x2Cu8, 0xC0u8,
+        0xF2u8, 0x0Fu8, 0x2Cu8, 0xD2u8,
+        0xF2u8, 0x4Du8, 0x0Fu8, 0x2Cu8, 0xD3u8,
+        0xF3u8, 0x0Fu8, 0x5Au8, 0xC1u8,
+        0xF2u8, 0x0Fu8, 0x5Au8, 0xD3u8,
+    ])
+}
+
+test "sse vector fp and packed integer simd arithmetic comparisons and shuffle" {
+    let b = CodeBuffer.new()
+    addps(mut b, XMM0, .Reg(XMM1))
+    addpd(mut b, XMM0, .Reg(XMM1))
+    subps(mut b, XMM0, .Reg(XMM1))
+    subpd(mut b, XMM0, .Reg(XMM1))
+    mulps(mut b, XMM0, .Reg(XMM1))
+    mulpd(mut b, XMM0, .Reg(XMM1))
+    divps(mut b, XMM0, .Reg(XMM1))
+    divpd(mut b, XMM0, .Reg(XMM1))
+    sqrtps(mut b, XMM0, .Reg(XMM1))
+    sqrtpd(mut b, XMM0, .Reg(XMM1))
+    minps(mut b, XMM0, .Reg(XMM1))
+    minpd(mut b, XMM0, .Reg(XMM1))
+    maxps(mut b, XMM0, .Reg(XMM1))
+    maxpd(mut b, XMM0, .Reg(XMM1))
+    pxor(mut b, XMM0, .Reg(XMM1))
+    pand(mut b, XMM0, .Reg(XMM1))
+    pandn(mut b, XMM0, .Reg(XMM1))
+    por(mut b, XMM0, .Reg(XMM1))
+    paddb(mut b, XMM0, .Reg(XMM1))
+    paddw(mut b, XMM0, .Reg(XMM1))
+    paddd(mut b, XMM0, .Reg(XMM1))
+    paddq(mut b, XMM0, .Reg(XMM1))
+    psubb(mut b, XMM0, .Reg(XMM1))
+    psubw(mut b, XMM0, .Reg(XMM1))
+    psubd(mut b, XMM0, .Reg(XMM1))
+    psubq(mut b, XMM0, .Reg(XMM1))
+    pmullw(mut b, XMM0, .Reg(XMM1))
+    pmulld(mut b, XMM0, .Reg(XMM1))
+    pcmpeqb(mut b, XMM0, .Reg(XMM1))
+    pcmpeqw(mut b, XMM0, .Reg(XMM1))
+    pcmpeqd(mut b, XMM0, .Reg(XMM1))
+    pcmpeqq(mut b, XMM0, .Reg(XMM1))
+    pcmpgtb(mut b, XMM0, .Reg(XMM1))
+    pcmpgtw(mut b, XMM0, .Reg(XMM1))
+    pcmpgtd(mut b, XMM0, .Reg(XMM1))
+    pcmpgtq(mut b, XMM0, .Reg(XMM1))
+    pshufd(mut b, XMM0, .Reg(XMM1), 0xE4u8)
+    assert_bytes(b.bytes_view(), [
+        0x0Fu8, 0x58u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x58u8, 0xC1u8,
+        0x0Fu8, 0x5Cu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x5Cu8, 0xC1u8,
+        0x0Fu8, 0x59u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x59u8, 0xC1u8,
+        0x0Fu8, 0x5Eu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x5Eu8, 0xC1u8,
+        0x0Fu8, 0x51u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x51u8, 0xC1u8,
+        0x0Fu8, 0x5Du8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x5Du8, 0xC1u8,
+        0x0Fu8, 0x5Fu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x5Fu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xEFu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xDBu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xDFu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xEBu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xFCu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xFDu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xFEu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xD4u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xF8u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xF9u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xFAu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xFBu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xD5u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x38u8, 0x40u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x74u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x75u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x76u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x38u8, 0x29u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x64u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x65u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x66u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x38u8, 0x37u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x70u8, 0xC1u8, 0xE4u8,
+    ])
+}
+
+test "sse packed shifts masks extract insert blends and rip-label imm8" {
+    let b = CodeBuffer.new()
+    // psllw/d/q imm and reg
+    psllw_imm(mut b, XMM0, 4u8)
+    pslld_imm(mut b, XMM1, 8u8)
+    psllq_imm(mut b, XMM8, 16u8)
+    psrlw_imm(mut b, XMM0, 3u8)
+    psrld_imm(mut b, XMM1, 5u8)
+    psrlq_imm(mut b, XMM2, 7u8)
+    psraw_imm(mut b, XMM0, 2u8)
+    psrad_imm(mut b, XMM1, 6u8)
+    psllw(mut b, XMM0, .Reg(XMM1))
+    pslld(mut b, XMM0, .Reg(XMM1))
+    psllq(mut b, XMM0, .Reg(XMM1))
+    psrlw(mut b, XMM0, .Reg(XMM1))
+    psrld(mut b, XMM0, .Reg(XMM1))
+    psrlq(mut b, XMM0, .Reg(XMM1))
+    psraw(mut b, XMM0, .Reg(XMM1))
+    psrad(mut b, XMM0, .Reg(XMM1))
+    // pmovmskb eax, xmm0 -> 66 0F D7 C0; movmskps eax, xmm0 -> 0F 50 C0; movmskpd eax, xmm0 -> 66 0F 50 C0
+    pmovmskb(mut b, RAX, XMM0)
+    movmskps(mut b, RAX, XMM0)
+    movmskpd(mut b, RAX, XMM0)
+    // pextrb/w/d/q
+    pextrb(mut b, .Reg(RAX), XMM1, 3u8)
+    pextrw(mut b, .Reg(RAX), XMM1, 2u8)
+    pextrd(mut b, .Reg(RAX), XMM1, 1u8)
+    pextrq(mut b, .Reg(R8), XMM9, 1u8)
+    // pinsrb/w/d/q
+    pinsrb(mut b, XMM1, .Reg(RAX), 3u8)
+    pinsrw(mut b, XMM1, .Reg(RAX), 2u8)
+    pinsrd(mut b, XMM1, .Reg(RAX), 1u8)
+    pinsrq(mut b, XMM9, .Reg(R8), 1u8)
+    // blendvps/pd/pblendvb
+    blendvps(mut b, XMM1, .Reg(XMM2))
+    blendvpd(mut b, XMM1, .Reg(XMM2))
+    pblendvb(mut b, XMM1, .Reg(XMM2))
+    assert_bytes(b.bytes_view(), [
+        0x66u8, 0x0Fu8, 0x71u8, 0xF0u8, 0x04u8,
+        0x66u8, 0x0Fu8, 0x72u8, 0xF1u8, 0x08u8,
+        0x66u8, 0x41u8, 0x0Fu8, 0x73u8, 0xF0u8, 0x10u8,
+        0x66u8, 0x0Fu8, 0x71u8, 0xD0u8, 0x03u8,
+        0x66u8, 0x0Fu8, 0x72u8, 0xD1u8, 0x05u8,
+        0x66u8, 0x0Fu8, 0x73u8, 0xD2u8, 0x07u8,
+        0x66u8, 0x0Fu8, 0x71u8, 0xE0u8, 0x02u8,
+        0x66u8, 0x0Fu8, 0x72u8, 0xE1u8, 0x06u8,
+        0x66u8, 0x0Fu8, 0xF1u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xF2u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xF3u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xD1u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xD2u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xD3u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xE1u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xE2u8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0xD7u8, 0xC0u8,
+        0x0Fu8, 0x50u8, 0xC0u8,
+        0x66u8, 0x0Fu8, 0x50u8, 0xC0u8,
+        0x66u8, 0x0Fu8, 0x3Au8, 0x14u8, 0xC8u8, 0x03u8,
+        0x66u8, 0x0Fu8, 0x3Au8, 0x15u8, 0xC8u8, 0x02u8,
+        0x66u8, 0x0Fu8, 0x3Au8, 0x16u8, 0xC8u8, 0x01u8,
+        0x66u8, 0x4Du8, 0x0Fu8, 0x3Au8, 0x16u8, 0xC8u8, 0x01u8,
+        0x66u8, 0x0Fu8, 0x3Au8, 0x20u8, 0xC8u8, 0x03u8,
+        0x66u8, 0x0Fu8, 0xC4u8, 0xC8u8, 0x02u8,
+        0x66u8, 0x0Fu8, 0x3Au8, 0x22u8, 0xC8u8, 0x01u8,
+        0x66u8, 0x4Du8, 0x0Fu8, 0x3Au8, 0x22u8, 0xC8u8, 0x01u8,
+        0x66u8, 0x0Fu8, 0x38u8, 0x14u8, 0xCAu8,
+        0x66u8, 0x0Fu8, 0x38u8, 0x15u8, 0xCAu8,
+        0x66u8, 0x0Fu8, 0x38u8, 0x10u8, 0xCAu8,
+    ])
+
+    // Verify RIP-relative label with trailing imm8 adjustment in roundsd
+    let rb = CodeBuffer.new()
+    let c_lbl = rb.new_label()
+    // roundsd xmm0, [rip + c_lbl], 0x08 -> 66 0F 3A 0B 05 <disp32> 08 (10 bytes total)
+    roundsd(mut rb, XMM0, .Mem(Amode.rip_label(c_lbl, 0i32)), 0x08u8)
+    rb.bind_label(c_lbl)
+    let out = rb.finish()?
+    assert_bytes(out.view_of(), [
+        0x66u8, 0x0Fu8, 0x3Au8, 0x0Bu8, 0x05u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x08u8,
+    ])
+}
+
+test "sse memory operands for movd movq movaps movups movdqa movdqu pextr and pinsr" {
+    let b = CodeBuffer.new()
+    // movaps xmm3, [rax] -> 0F 28 18; movaps [rax], xmm3 -> 0F 29 18
+    movaps_rm(mut b, XMM3, Amode.base(RAX))
+    movaps_mr(mut b, Amode.base(RAX), XMM3)
+    // movups xmm0, xmm1 -> 0F 10 C1; movups xmm0, [rdi] -> 0F 10 07
+    movups_rr(mut b, XMM0, XMM1)
+    movups_rm(mut b, XMM0, Amode.base(RDI))
+    // movdqa xmm0, xmm1 -> 66 0F 6F C1; movdqa [rsi], xmm0 -> 66 0F 7F 06
+    movdqa_rr(mut b, XMM0, XMM1)
+    movdqa_mr(mut b, Amode.base(RSI), XMM0)
+    // movdqu xmm0, xmm1 -> F3 0F 6F C1; movdqu xmm0, [rdi] -> F3 0F 6F 07
+    movdqu_rr(mut b, XMM0, XMM1)
+    movdqu_rm(mut b, XMM0, Amode.base(RDI))
+    // movd xmm0, [rdi] -> 66 0F 6E 07; movd [rsi], xmm0 -> 66 0F 7E 06
+    movd_xm(mut b, XMM0, Amode.base(RDI))
+    movd_mx(mut b, Amode.base(RSI), XMM0)
+    // movq xmm0, [rdi] -> 66 48 0F 6E 07; movq [rsi], xmm0 -> 66 48 0F 7E 06
+    movq_xm(mut b, XMM0, Amode.base(RDI))
+    movq_mx(mut b, Amode.base(RSI), XMM0)
+    // pextrd [rdi + 8], xmm1, 2 -> 66 0F 3A 16 4F 08 02
+    pextrd(mut b, .Mem(Amode.base_disp(RDI, 8i32)), XMM1, 2u8)
+    // pinsrq xmm2, [rsp], 1 -> 66 48 0F 3A 22 14 24 01
+    pinsrq(mut b, XMM2, .Mem(Amode.base(RSP)), 1u8)
+    assert_bytes(b.bytes_view(), [
+        0x0Fu8, 0x28u8, 0x18u8,
+        0x0Fu8, 0x29u8, 0x18u8,
+        0x0Fu8, 0x10u8, 0xC1u8,
+        0x0Fu8, 0x10u8, 0x07u8,
+        0x66u8, 0x0Fu8, 0x6Fu8, 0xC1u8,
+        0x66u8, 0x0Fu8, 0x7Fu8, 0x06u8,
+        0xF3u8, 0x0Fu8, 0x6Fu8, 0xC1u8,
+        0xF3u8, 0x0Fu8, 0x6Fu8, 0x07u8,
+        0x66u8, 0x0Fu8, 0x6Eu8, 0x07u8,
+        0x66u8, 0x0Fu8, 0x7Eu8, 0x06u8,
+        0x66u8, 0x48u8, 0x0Fu8, 0x6Eu8, 0x07u8,
+        0x66u8, 0x48u8, 0x0Fu8, 0x7Eu8, 0x06u8,
+        0x66u8, 0x0Fu8, 0x3Au8, 0x16u8, 0x4Fu8, 0x08u8, 0x02u8,
+        0x66u8, 0x48u8, 0x0Fu8, 0x3Au8, 0x22u8, 0x14u8, 0x24u8, 0x01u8,
+    ])
+}

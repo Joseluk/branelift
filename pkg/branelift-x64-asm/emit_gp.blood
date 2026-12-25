@@ -1,0 +1,582 @@
+/// x86-64 general-purpose data movement, arithmetic, logic, shift, and bit-manipulation encoders.
+namespace branelift_x64_asm
+
+/// Binary integer ALU operation (matches the x86 opcode group `0..7`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AluOp {
+    Add,
+    Or,
+    Adc,
+    Sbb,
+    And,
+    Sub,
+    Xor,
+    Cmp,
+}
+
+/// 3-bit opcode group digit (`0..7`) for an `AluOp`.
+pub fn AluOp.digit(op: AluOp) -> u8 {
+    match op {
+        .Add => 0u8
+        .Or => 1u8
+        .Adc => 2u8
+        .Sbb => 3u8
+        .And => 4u8
+        .Sub => 5u8
+        .Xor => 6u8
+        .Cmp => 7u8
+    }
+}
+
+/// Bitwise shift or rotate operation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShiftOp {
+    Rol,
+    Ror,
+    Shl,
+    Shr,
+    Sar,
+}
+
+/// ModR/M opcode extension digit for a `ShiftOp`.
+pub fn ShiftOp.digit(op: ShiftOp) -> u8 {
+    match op {
+        .Rol => 0u8
+        .Ror => 1u8
+        .Shl => 4u8
+        .Shr => 5u8
+        .Sar => 7u8
+    }
+}
+
+priv fn emit_w16_prefix(mut buf: CodeBuffer, size: Size) {
+    if size.is_16() {
+        buf.put1(0x66u8)
+    }
+}
+
+priv fn op_plus_reg(base_op: u8, r: Gpr) -> u8 {
+    base_op | (r.raw & 7u8)
+}
+
+@overflow(wrap)
+priv fn alu_base_opcode(op: AluOp) -> u8 {
+    op.digit() << 3u8
+}
+
+/// Emit `mov dst, src` (register-to-register, MR encoding `88`/`89`).
+pub fn mov_rr(mut buf: CodeBuffer, size: Size, dst: Gpr, src: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.two_op(src.raw, dst.raw, RexWidth.from_size(size)).emit(mut buf)
+    buf.put1(if size.is_8() { 0x88u8 } else { 0x89u8 })
+    emit_modrm_reg(mut buf, src.raw, dst.raw)
+}
+
+/// Emit `mov dst, [src]` (memory-to-register load, RM encoding `8A`/`8B`).
+pub fn mov_rm(mut buf: CodeBuffer, size: Size, dst: Gpr, src: Amode) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.for_amode(dst.raw, src, RexWidth.from_size(size)).emit(mut buf)
+    buf.put1(if size.is_8() { 0x8Au8 } else { 0x8Bu8 })
+    emit_modrm_amode(mut buf, dst.raw, src, 0u8)
+}
+
+/// Emit `mov [dst], src` (register-to-memory store, MR encoding `88`/`89`).
+pub fn mov_mr(mut buf: CodeBuffer, size: Size, dst: Amode, src: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.for_amode(src.raw, dst, RexWidth.from_size(size)).emit(mut buf)
+    buf.put1(if size.is_8() { 0x88u8 } else { 0x89u8 })
+    emit_modrm_amode(mut buf, src.raw, dst, 0u8)
+}
+
+/// Emit `mov dst, imm` for 8/16/32-bit immediate (or sign-extended 32-bit immediate to 64-bit).
+pub fn mov_ri32(mut buf: CodeBuffer, size: Size, dst: Gpr, imm: i32) {
+    match size {
+        .B8 => {
+            RexPrefix.one_op(dst.raw, .Byte8).emit(mut buf)
+            buf.put1(op_plus_reg(0xB0u8, dst))
+            buf.put1(imm.to_u8())
+        }
+        .W16 => {
+            buf.put1(0x66u8)
+            RexPrefix.one_op(dst.raw, .Default).emit(mut buf)
+            buf.put1(op_plus_reg(0xB8u8, dst))
+            buf.put2(imm.to_u16())
+        }
+        .L32 => {
+            RexPrefix.one_op(dst.raw, .Default).emit(mut buf)
+            buf.put1(op_plus_reg(0xB8u8, dst))
+            buf.put4(imm.to_u32())
+        }
+        .Q64 => {
+            RexPrefix.with_digit(dst.raw, .W64).emit(mut buf)
+            buf.put1(0xC7u8)
+            emit_modrm_reg(mut buf, 0u8, dst.raw)
+            buf.put4(imm.to_u32())
+        }
+    }
+}
+
+/// Emit `movabs dst, imm64` (full 64-bit immediate load into a 64-bit GPR).
+pub fn mov_ri64(mut buf: CodeBuffer, dst: Gpr, imm: u64) {
+    RexPrefix.one_op(dst.raw, .W64).emit(mut buf)
+    buf.put1(op_plus_reg(0xB8u8, dst))
+    buf.put8(imm)
+}
+
+/// Emit `mov [dst], imm` for 8/16/32-bit immediate (or sign-extended 32-bit immediate to 64-bit).
+pub fn mov_mi32(mut buf: CodeBuffer, size: Size, dst: Amode, imm: i32) {
+    match size {
+        .B8 => {
+            RexPrefix.for_amode_digit(dst, false).emit(mut buf)
+            buf.put1(0xC6u8)
+            emit_modrm_amode(mut buf, 0u8, dst, 1u8)
+            buf.put1(imm.to_u8())
+        }
+        .W16 => {
+            buf.put1(0x66u8)
+            RexPrefix.for_amode_digit(dst, false).emit(mut buf)
+            buf.put1(0xC7u8)
+            emit_modrm_amode(mut buf, 0u8, dst, 2u8)
+            buf.put2(imm.to_u16())
+        }
+        .L32 => {
+            RexPrefix.for_amode_digit(dst, false).emit(mut buf)
+            buf.put1(0xC7u8)
+            emit_modrm_amode(mut buf, 0u8, dst, 4u8)
+            buf.put4(imm.to_u32())
+        }
+        .Q64 => {
+            RexPrefix.for_amode_digit(dst, true).emit(mut buf)
+            buf.put1(0xC7u8)
+            emit_modrm_amode(mut buf, 0u8, dst, 4u8)
+            buf.put4(imm.to_u32())
+        }
+    }
+}
+
+/// Emit zero-extending `movzx dst, src` (`B8`/`W16` -> `W16`/`L32`/`Q64`).
+pub fn movzx_rr(mut buf: CodeBuffer, dst_size: Size, src_size: Size, dst: Gpr, src: Gpr) {
+    emit_w16_prefix(mut buf, dst_size)
+    let force_rex = src_size.is_8() && src.is_special_8bit()
+    encode_rex(RexFlags {
+        w: dst_size.is_64(),
+        r: dst.needs_rex_ext(),
+        b: src.needs_rex_ext(),
+        force_rex,
+    }).emit(mut buf)
+    buf.put_bytes([0x0Fu8, if src_size.is_8() { 0xB6u8 } else { 0xB7u8 }])
+    emit_modrm_reg(mut buf, dst.raw, src.raw)
+}
+
+/// Emit zero-extending `movzx dst, [src]` (`B8`/`W16` -> `W16`/`L32`/`Q64`).
+pub fn movzx_rm(mut buf: CodeBuffer, dst_size: Size, src_size: Size, dst: Gpr, src: Amode) {
+    emit_w16_prefix(mut buf, dst_size)
+    let width: RexWidth = if dst_size.is_64() { .W64 } else { .Default }
+    RexPrefix.for_amode(dst.raw, src, width).emit(mut buf)
+    buf.put_bytes([0x0Fu8, if src_size.is_8() { 0xB6u8 } else { 0xB7u8 }])
+    emit_modrm_amode(mut buf, dst.raw, src, 0u8)
+}
+
+/// Emit sign-extending `movsx`/`movsxd dst, src` (`B8`/`W16` -> `W16`/`L32`/`Q64`, `L32` -> `Q64`).
+pub fn movsx_rr(mut buf: CodeBuffer, dst_size: Size, src_size: Size, dst: Gpr, src: Gpr) {
+    if src_size is .L32 {
+        RexPrefix.two_op(dst.raw, src.raw, .W64).emit(mut buf)
+        buf.put1(0x63u8)
+        emit_modrm_reg(mut buf, dst.raw, src.raw)
+    } else {
+        emit_w16_prefix(mut buf, dst_size)
+        let force_rex = src_size.is_8() && src.is_special_8bit()
+        encode_rex(RexFlags {
+            w: dst_size.is_64(),
+            r: dst.needs_rex_ext(),
+            b: src.needs_rex_ext(),
+            force_rex,
+        }).emit(mut buf)
+        buf.put_bytes([0x0Fu8, if src_size.is_8() { 0xBEu8 } else { 0xBFu8 }])
+        emit_modrm_reg(mut buf, dst.raw, src.raw)
+    }
+}
+
+/// Emit sign-extending `movsx`/`movsxd dst, [src]`.
+pub fn movsx_rm(mut buf: CodeBuffer, dst_size: Size, src_size: Size, dst: Gpr, src: Amode) {
+    if src_size is .L32 {
+        RexPrefix.for_amode(dst.raw, src, .W64).emit(mut buf)
+        buf.put1(0x63u8)
+        emit_modrm_amode(mut buf, dst.raw, src, 0u8)
+    } else {
+        emit_w16_prefix(mut buf, dst_size)
+        let width: RexWidth = if dst_size.is_64() { .W64 } else { .Default }
+        RexPrefix.for_amode(dst.raw, src, width).emit(mut buf)
+        buf.put_bytes([0x0Fu8, if src_size.is_8() { 0xBEu8 } else { 0xBFu8 }])
+        emit_modrm_amode(mut buf, dst.raw, src, 0u8)
+    }
+}
+
+/// Emit `lea dst, [src]`.
+pub fn lea(mut buf: CodeBuffer, size: Size, dst: Gpr, src: Amode) {
+    emit_w16_prefix(mut buf, size)
+    let width: RexWidth = if size.is_64() { .W64 } else { .Default }
+    RexPrefix.for_amode(dst.raw, src, width).emit(mut buf)
+    buf.put1(0x8Du8)
+    emit_modrm_amode(mut buf, dst.raw, src, 0u8)
+}
+
+/// Emit 64-bit `lea dst, [rip + label]`.
+pub fn lea_label(mut buf: CodeBuffer, dst: Gpr, label: Label) {
+    lea(mut buf, .Q64, dst, Amode.rip_label(label, 0i32))
+}
+
+/// Emit `xchg a, b`.
+pub fn xchg_rr(mut buf: CodeBuffer, size: Size, a: Gpr, b: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.two_op(a.raw, b.raw, RexWidth.from_size(size)).emit(mut buf)
+    buf.put1(if size.is_8() { 0x86u8 } else { 0x87u8 })
+    emit_modrm_reg(mut buf, a.raw, b.raw)
+}
+
+/// Emit `push r` (64-bit).
+pub fn push_r(mut buf: CodeBuffer, r: Gpr) {
+    RexPrefix.one_op(r.raw, .Default).emit(mut buf)
+    buf.put1(op_plus_reg(0x50u8, r))
+}
+
+/// Emit `pop r` (64-bit).
+pub fn pop_r(mut buf: CodeBuffer, r: Gpr) {
+    RexPrefix.one_op(r.raw, .Default).emit(mut buf)
+    buf.put1(op_plus_reg(0x58u8, r))
+}
+
+/// Emit `push imm8` (`6A ib`).
+pub fn push_i8(mut buf: CodeBuffer, imm: i8) {
+    buf.put1(0x6Au8)
+    buf.put1(imm.to_u8())
+}
+
+/// Emit `push imm32` (`68 id`, sign-extended to 64 bits).
+pub fn push_i32(mut buf: CodeBuffer, imm: i32) {
+    buf.put1(0x68u8)
+    buf.put4(imm.to_u32())
+}
+
+/// Emit `cwd` (sign-extend AX into DX:AX).
+pub fn cwd(mut buf: CodeBuffer) {
+    buf.put_bytes([0x66u8, 0x99u8])
+}
+
+/// Emit `cdq` (sign-extend EAX into EDX:EAX).
+pub fn cdq(mut buf: CodeBuffer) {
+    buf.put1(0x99u8)
+}
+
+/// Emit `cqo` (sign-extend RAX into RDX:RAX).
+pub fn cqo(mut buf: CodeBuffer) {
+    buf.put_bytes([0x48u8, 0x99u8])
+}
+
+/// Emit `bswap r` (`L32` or `Q64`).
+pub fn bswap(mut buf: CodeBuffer, size: Size, r: Gpr) {
+    let width: RexWidth = if size.is_64() { .W64 } else { .Default }
+    RexPrefix.one_op(r.raw, width).emit(mut buf)
+    buf.put_bytes([0x0Fu8, op_plus_reg(0xC8u8, r)])
+}
+
+/// Emit `alu dst, src` (register-to-register, MR encoding).
+pub fn alu_rr(mut buf: CodeBuffer, op: AluOp, size: Size, dst: Gpr, src: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.two_op(src.raw, dst.raw, RexWidth.from_size(size)).emit(mut buf)
+    let base = alu_base_opcode(op)
+    buf.put1(if size.is_8() { base } else { base | 1u8 })
+    emit_modrm_reg(mut buf, src.raw, dst.raw)
+}
+
+/// Emit `alu dst, [src]` (memory-to-register, RM encoding).
+pub fn alu_rm(mut buf: CodeBuffer, op: AluOp, size: Size, dst: Gpr, src: Amode) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.for_amode(dst.raw, src, RexWidth.from_size(size)).emit(mut buf)
+    let base = alu_base_opcode(op)
+    buf.put1(if size.is_8() { base | 2u8 } else { base | 3u8 })
+    emit_modrm_amode(mut buf, dst.raw, src, 0u8)
+}
+
+/// Emit `alu [dst], src` (register-to-memory, MR encoding).
+pub fn alu_mr(mut buf: CodeBuffer, op: AluOp, size: Size, dst: Amode, src: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.for_amode(src.raw, dst, RexWidth.from_size(size)).emit(mut buf)
+    let base = alu_base_opcode(op)
+    buf.put1(if size.is_8() { base } else { base | 1u8 })
+    emit_modrm_amode(mut buf, src.raw, dst, 0u8)
+}
+
+/// Emit `alu dst, imm` using compact sign-extended `0x83 /digit ib` when possible.
+pub fn alu_ri(mut buf: CodeBuffer, op: AluOp, size: Size, dst: Gpr, imm: i32) {
+    let digit = op.digit()
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.with_digit(dst.raw, RexWidth.from_size(size)).emit(mut buf)
+    match size {
+        .B8 => {
+            buf.put1(0x80u8)
+            emit_modrm_reg(mut buf, digit, dst.raw)
+            buf.put1(imm.to_u8())
+        }
+        .W16 => {
+            if fits_i8(imm) {
+                buf.put1(0x83u8)
+                emit_modrm_reg(mut buf, digit, dst.raw)
+                buf.put1(imm.to_u8())
+            } else {
+                buf.put1(0x81u8)
+                emit_modrm_reg(mut buf, digit, dst.raw)
+                buf.put2(imm.to_u16())
+            }
+        }
+        .L32 | .Q64 => {
+            if fits_i8(imm) {
+                buf.put1(0x83u8)
+                emit_modrm_reg(mut buf, digit, dst.raw)
+                buf.put1(imm.to_u8())
+            } else {
+                buf.put1(0x81u8)
+                emit_modrm_reg(mut buf, digit, dst.raw)
+                buf.put4(imm.to_u32())
+            }
+        }
+    }
+}
+
+/// Emit `alu [dst], imm` using compact `0x83 /digit ib` when possible.
+pub fn alu_mi(mut buf: CodeBuffer, op: AluOp, size: Size, dst: Amode, imm: i32) {
+    let digit = op.digit()
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.for_amode_digit(dst, size.is_64()).emit(mut buf)
+    match size {
+        .B8 => {
+            buf.put1(0x80u8)
+            emit_modrm_amode(mut buf, digit, dst, 1u8)
+            buf.put1(imm.to_u8())
+        }
+        .W16 => {
+            if fits_i8(imm) {
+                buf.put1(0x83u8)
+                emit_modrm_amode(mut buf, digit, dst, 1u8)
+                buf.put1(imm.to_u8())
+            } else {
+                buf.put1(0x81u8)
+                emit_modrm_amode(mut buf, digit, dst, 2u8)
+                buf.put2(imm.to_u16())
+            }
+        }
+        .L32 | .Q64 => {
+            if fits_i8(imm) {
+                buf.put1(0x83u8)
+                emit_modrm_amode(mut buf, digit, dst, 1u8)
+                buf.put1(imm.to_u8())
+            } else {
+                buf.put1(0x81u8)
+                emit_modrm_amode(mut buf, digit, dst, 4u8)
+                buf.put4(imm.to_u32())
+            }
+        }
+    }
+}
+
+/// Emit `test a, b`.
+pub fn test_rr(mut buf: CodeBuffer, size: Size, a: Gpr, b: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.two_op(b.raw, a.raw, RexWidth.from_size(size)).emit(mut buf)
+    buf.put1(if size.is_8() { 0x84u8 } else { 0x85u8 })
+    emit_modrm_reg(mut buf, b.raw, a.raw)
+}
+
+/// Emit `test [m], a`.
+pub fn test_rm(mut buf: CodeBuffer, size: Size, a: Gpr, m: Amode) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.for_amode(a.raw, m, RexWidth.from_size(size)).emit(mut buf)
+    buf.put1(if size.is_8() { 0x84u8 } else { 0x85u8 })
+    emit_modrm_amode(mut buf, a.raw, m, 0u8)
+}
+
+/// Emit `test dst, imm`.
+pub fn test_ri(mut buf: CodeBuffer, size: Size, dst: Gpr, imm: i32) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.with_digit(dst.raw, RexWidth.from_size(size)).emit(mut buf)
+    match size {
+        .B8 => {
+            buf.put1(0xF6u8)
+            emit_modrm_reg(mut buf, 0u8, dst.raw)
+            buf.put1(imm.to_u8())
+        }
+        .W16 => {
+            buf.put1(0xF7u8)
+            emit_modrm_reg(mut buf, 0u8, dst.raw)
+            buf.put2(imm.to_u16())
+        }
+        .L32 | .Q64 => {
+            buf.put1(0xF7u8)
+            emit_modrm_reg(mut buf, 0u8, dst.raw)
+            buf.put4(imm.to_u32())
+        }
+    }
+}
+
+priv fn emit_f6_f7_r(mut buf: CodeBuffer, size: Size, digit: u8, r: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.with_digit(r.raw, RexWidth.from_size(size)).emit(mut buf)
+    buf.put1(if size.is_8() { 0xF6u8 } else { 0xF7u8 })
+    emit_modrm_reg(mut buf, digit, r.raw)
+}
+
+/// Emit `not dst`.
+pub fn not_r(mut buf: CodeBuffer, size: Size, dst: Gpr) {
+    emit_f6_f7_r(mut buf, size, 2u8, dst)
+}
+
+/// Emit `neg dst`.
+pub fn neg_r(mut buf: CodeBuffer, size: Size, dst: Gpr) {
+    emit_f6_f7_r(mut buf, size, 3u8, dst)
+}
+
+/// Emit `inc dst`.
+pub fn inc_r(mut buf: CodeBuffer, size: Size, dst: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.with_digit(dst.raw, RexWidth.from_size(size)).emit(mut buf)
+    buf.put1(if size.is_8() { 0xFEu8 } else { 0xFFu8 })
+    emit_modrm_reg(mut buf, 0u8, dst.raw)
+}
+
+/// Emit `dec dst`.
+pub fn dec_r(mut buf: CodeBuffer, size: Size, dst: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.with_digit(dst.raw, RexWidth.from_size(size)).emit(mut buf)
+    buf.put1(if size.is_8() { 0xFEu8 } else { 0xFFu8 })
+    emit_modrm_reg(mut buf, 1u8, dst.raw)
+}
+
+/// Emit two-operand `imul dst, src` (`W16`/`L32`/`Q64`).
+pub fn imul_rr(mut buf: CodeBuffer, size: Size, dst: Gpr, src: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    let width: RexWidth = if size.is_64() { .W64 } else { .Default }
+    RexPrefix.two_op(dst.raw, src.raw, width).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0xAFu8])
+    emit_modrm_reg(mut buf, dst.raw, src.raw)
+}
+
+/// Emit two-operand `imul dst, [src]` (`W16`/`L32`/`Q64`).
+pub fn imul_rm(mut buf: CodeBuffer, size: Size, dst: Gpr, src: Amode) {
+    emit_w16_prefix(mut buf, size)
+    let width: RexWidth = if size.is_64() { .W64 } else { .Default }
+    RexPrefix.for_amode(dst.raw, src, width).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0xAFu8])
+    emit_modrm_amode(mut buf, dst.raw, src, 0u8)
+}
+
+/// Emit three-operand `imul dst, src, imm` (uses compact `0x6B ib` when `imm` fits in `i8`).
+pub fn imul_rri(mut buf: CodeBuffer, size: Size, dst: Gpr, src: Gpr, imm: i32) {
+    emit_w16_prefix(mut buf, size)
+    let width: RexWidth = if size.is_64() { .W64 } else { .Default }
+    RexPrefix.two_op(dst.raw, src.raw, width).emit(mut buf)
+    if fits_i8(imm) {
+        buf.put1(0x6Bu8)
+        emit_modrm_reg(mut buf, dst.raw, src.raw)
+        buf.put1(imm.to_u8())
+    } else {
+        buf.put1(0x69u8)
+        emit_modrm_reg(mut buf, dst.raw, src.raw)
+        if size.is_16() {
+            buf.put2(imm.to_u16())
+        } else {
+            buf.put4(imm.to_u32())
+        }
+    }
+}
+
+/// Emit unsigned single-operand `mul src` (`RDX:RAX = RAX * src`).
+pub fn mul_r(mut buf: CodeBuffer, size: Size, src: Gpr) {
+    emit_f6_f7_r(mut buf, size, 4u8, src)
+}
+
+/// Emit signed single-operand `imul src` (`RDX:RAX = RAX * src`).
+pub fn imul_1r(mut buf: CodeBuffer, size: Size, src: Gpr) {
+    emit_f6_f7_r(mut buf, size, 5u8, src)
+}
+
+/// Emit unsigned `div src`.
+pub fn div_r(mut buf: CodeBuffer, size: Size, src: Gpr) {
+    emit_f6_f7_r(mut buf, size, 6u8, src)
+}
+
+/// Emit signed `idiv src`.
+pub fn idiv_r(mut buf: CodeBuffer, size: Size, src: Gpr) {
+    emit_f6_f7_r(mut buf, size, 7u8, src)
+}
+
+/// Emit `shift dst, imm8` (`Rol`/`Ror`/`Shl`/`Shr`/`Sar`).
+pub fn shift_ri(mut buf: CodeBuffer, op: ShiftOp, size: Size, dst: Gpr, imm: u8) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.with_digit(dst.raw, RexWidth.from_size(size)).emit(mut buf)
+    buf.put1(if size.is_8() { 0xC0u8 } else { 0xC1u8 })
+    emit_modrm_reg(mut buf, op.digit(), dst.raw)
+    buf.put1(imm)
+}
+
+/// Emit `shift dst, cl` (`Rol`/`Ror`/`Shl`/`Shr`/`Sar`).
+pub fn shift_rcl(mut buf: CodeBuffer, op: ShiftOp, size: Size, dst: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    RexPrefix.with_digit(dst.raw, RexWidth.from_size(size)).emit(mut buf)
+    buf.put1(if size.is_8() { 0xD2u8 } else { 0xD3u8 })
+    emit_modrm_reg(mut buf, op.digit(), dst.raw)
+}
+
+priv fn emit_bitcnt(mut buf: CodeBuffer, has_f3: bool, op2: u8, size: Size, dst: Gpr, src: GprMem) {
+    emit_w16_prefix(mut buf, size)
+    if has_f3 {
+        buf.put1(0xF3u8)
+    }
+    let width: RexWidth = if size.is_64() { .W64 } else { .Default }
+    RexPrefix.for_gpr_mem(dst.raw, src, width).emit(mut buf)
+    buf.put_bytes([0x0Fu8, op2])
+    emit_modrm_gpr_mem(mut buf, dst.raw, src, 0u8)
+}
+
+/// Emit `lzcnt dst, src`.
+pub fn lzcnt(mut buf: CodeBuffer, size: Size, dst: Gpr, src: GprMem) {
+    emit_bitcnt(mut buf, true, 0xBDu8, size, dst, src)
+}
+
+/// Emit `tzcnt dst, src`.
+pub fn tzcnt(mut buf: CodeBuffer, size: Size, dst: Gpr, src: GprMem) {
+    emit_bitcnt(mut buf, true, 0xBCu8, size, dst, src)
+}
+
+/// Emit `popcnt dst, src`.
+pub fn popcnt(mut buf: CodeBuffer, size: Size, dst: Gpr, src: GprMem) {
+    emit_bitcnt(mut buf, true, 0xB8u8, size, dst, src)
+}
+
+/// Emit `bsr dst, src`.
+pub fn bsr(mut buf: CodeBuffer, size: Size, dst: Gpr, src: GprMem) {
+    emit_bitcnt(mut buf, false, 0xBDu8, size, dst, src)
+}
+
+/// Emit `bsf dst, src`.
+pub fn bsf(mut buf: CodeBuffer, size: Size, dst: Gpr, src: GprMem) {
+    emit_bitcnt(mut buf, false, 0xBCu8, size, dst, src)
+}
+
+/// Emit `bt dst, bit` (register bit index).
+pub fn bt_rr(mut buf: CodeBuffer, size: Size, dst: Gpr, bit: Gpr) {
+    emit_w16_prefix(mut buf, size)
+    let width: RexWidth = if size.is_64() { .W64 } else { .Default }
+    RexPrefix.two_op(bit.raw, dst.raw, width).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0xA3u8])
+    emit_modrm_reg(mut buf, bit.raw, dst.raw)
+}
+
+/// Emit `bt dst, imm8`.
+pub fn bt_ri(mut buf: CodeBuffer, size: Size, dst: Gpr, bit: u8) {
+    emit_w16_prefix(mut buf, size)
+    let width: RexWidth = if size.is_64() { .W64 } else { .Default }
+    RexPrefix.with_digit(dst.raw, width).emit(mut buf)
+    buf.put_bytes([0x0Fu8, 0xBAu8])
+    emit_modrm_reg(mut buf, 4u8, dst.raw)
+    buf.put1(bit)
+}

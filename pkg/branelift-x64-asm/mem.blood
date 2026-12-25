@@ -1,0 +1,107 @@
+/// x86-64 memory addressing modes (`Amode`) and register-or-memory operands (`GprMem`, `XmmMem`).
+namespace branelift_x64_asm
+
+/// x86-64 memory addressing mode.
+@derive(Copy, Eq, Show)
+pub enum Amode {
+    /// `[base + disp]` (handles `RBP`/`R13` disp0 via `mod=01 disp8=0` and `RSP`/`R12` via SIB `0x24`).
+    ImmReg {
+        pub base: Gpr,
+        pub disp: i32,
+    },
+    /// `[base + index * scale + disp]` (`RSP` is forbidden as `index`; `R12` is permitted).
+    ImmRegRegShift {
+        pub base: Gpr,
+        pub index: Gpr,
+        pub scale: Scale,
+        pub disp: i32,
+    },
+    /// `[rip + disp]` with an explicit 32-bit signed displacement from the end of the instruction.
+    RipRelative {
+        pub disp: i32,
+    },
+    /// `[rip + label + addend]` resolved during `CodeBuffer.finish`.
+    RipLabel {
+        pub label: Label,
+        pub addend: i32,
+    },
+    /// `[rip + symbol + addend]` emitting a `RelocKind.PcRel32` relocation.
+    RipSymbol {
+        pub reloc_id: u32,
+        pub addend: i32,
+    },
+}
+
+/// Construct `[base]`.
+pub fn Amode.base(base: Gpr) -> Amode {
+    .ImmReg { base, disp: 0i32 }
+}
+
+/// Construct `[base + disp]`.
+pub fn Amode.base_disp(base: Gpr, disp: i32) -> Amode {
+    .ImmReg { base, disp }
+}
+
+/// Construct `[base + index * scale + disp]`, forbidding `RSP` as the index register.
+pub fn Amode.sib(base: Gpr, index: Gpr, scale: Scale, disp: i32) -> Amode requires index.raw != 4u8 {
+    .ImmRegRegShift { base, index, scale, disp }
+}
+
+/// Construct `[rip + disp]`.
+pub fn Amode.rip_disp(disp: i32) -> Amode {
+    .RipRelative { disp }
+}
+
+/// Construct `[rip + label + addend]`.
+pub fn Amode.rip_label(label: Label, addend: i32) -> Amode {
+    .RipLabel { label, addend }
+}
+
+/// Construct `[rip + symbol + addend]`.
+pub fn Amode.rip_symbol(reloc_id: u32, addend: i32) -> Amode {
+    .RipSymbol { reloc_id, addend }
+}
+
+/// General-purpose register or memory operand (`r/m`).
+@derive(Copy, Eq, Show)
+pub enum GprMem {
+    Reg(Gpr),
+    Mem(Amode),
+}
+
+/// Wrap a GPR as a `GprMem`.
+pub fn GprMem.reg(r: Gpr) -> GprMem {
+    .Reg(r)
+}
+
+/// Wrap a memory operand as a `GprMem`.
+pub fn GprMem.mem(m: Amode) -> GprMem {
+    .Mem(m)
+}
+
+/// True if this operand references memory.
+pub fn GprMem.is_mem(op: GprMem) -> bool {
+    op is .Mem(_)
+}
+
+/// XMM register or memory operand (`xmm/m`).
+@derive(Copy, Eq, Show)
+pub enum XmmMem {
+    Reg(Xmm),
+    Mem(Amode),
+}
+
+/// Wrap an XMM register as an `XmmMem`.
+pub fn XmmMem.reg(x: Xmm) -> XmmMem {
+    .Reg(x)
+}
+
+/// Wrap a memory operand as an `XmmMem`.
+pub fn XmmMem.mem(m: Amode) -> XmmMem {
+    .Mem(m)
+}
+
+/// True if this operand references memory.
+pub fn XmmMem.is_mem(op: XmmMem) -> bool {
+    op is .Mem(_)
+}

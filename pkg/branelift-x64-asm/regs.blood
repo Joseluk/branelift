@@ -1,0 +1,375 @@
+/// x86-64 architectural registers, operand sizes, condition codes, scales, and CPU feature flags.
+namespace branelift_x64_asm
+
+/// Operand width for x86-64 general-purpose instructions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Size {
+    B8,
+    W16,
+    L32,
+    Q64,
+}
+
+/// Byte width of a `Size`.
+pub fn Size.bytes(s: Size) -> u8 {
+    match s {
+        .B8 => 1u8
+        .W16 => 2u8
+        .L32 => 4u8
+        .Q64 => 8u8
+    }
+}
+
+/// True when `s` is 8-bit (`Size.B8`).
+pub fn Size.is_8(s: Size) -> bool {
+    s is .B8
+}
+
+/// True when `s` is 16-bit (`Size.W16`), requiring the `0x66` operand-size prefix.
+pub fn Size.is_16(s: Size) -> bool {
+    s is .W16
+}
+
+/// True when `s` is 64-bit (`Size.Q64`), requiring the REX.W bit.
+pub fn Size.is_64(s: Size) -> bool {
+    s is .Q64
+}
+
+/// An x86-64 general-purpose register (`RAX` = 0 .. `R15` = 15).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Gpr {
+    pub raw: u8
+}
+
+pub const RAX: Gpr = Gpr { raw: 0u8 }
+pub const RCX: Gpr = Gpr { raw: 1u8 }
+pub const RDX: Gpr = Gpr { raw: 2u8 }
+pub const RBX: Gpr = Gpr { raw: 3u8 }
+pub const RSP: Gpr = Gpr { raw: 4u8 }
+pub const RBP: Gpr = Gpr { raw: 5u8 }
+pub const RSI: Gpr = Gpr { raw: 6u8 }
+pub const RDI: Gpr = Gpr { raw: 7u8 }
+pub const R8: Gpr = Gpr { raw: 8u8 }
+pub const R9: Gpr = Gpr { raw: 9u8 }
+pub const R10: Gpr = Gpr { raw: 10u8 }
+pub const R11: Gpr = Gpr { raw: 11u8 }
+pub const R12: Gpr = Gpr { raw: 12u8 }
+pub const R13: Gpr = Gpr { raw: 13u8 }
+pub const R14: Gpr = Gpr { raw: 14u8 }
+pub const R15: Gpr = Gpr { raw: 15u8 }
+
+/// Construct a `Gpr` from its 4-bit hardware encoding (`0..16`).
+pub fn Gpr.from_enc(enc: u8) -> Gpr requires enc < 16u8 {
+    Gpr { raw: enc }
+}
+
+/// Hardware encoding (`0..15`) of this GPR.
+pub fn Gpr.enc(g: Gpr) -> u8 {
+    g.raw
+}
+
+/// True if encoding this GPR requires a REX extension bit (`R8..R15`).
+pub fn Gpr.needs_rex_ext(g: Gpr) -> bool {
+    g.raw >= 8u8
+}
+
+/// True if this GPR is `SPL`/`BPL`/`SIL`/`DIL` (encodings 4..7), which require an explicit REX
+/// prefix when accessed as an 8-bit register (without REX, encodings 4..7 refer to `AH..BH`).
+pub fn Gpr.is_special_8bit(g: Gpr) -> bool {
+    g.raw >= 4u8 && g.raw <= 7u8
+}
+
+/// Return the standard Intel-syntax register name at `size`.
+pub fn Gpr.name(g: Gpr, size: Size) -> str {
+    match g.raw {
+        0u8 => match size { .B8 => "al", .W16 => "ax", .L32 => "eax", .Q64 => "rax" }
+        1u8 => match size { .B8 => "cl", .W16 => "cx", .L32 => "ecx", .Q64 => "rcx" }
+        2u8 => match size { .B8 => "dl", .W16 => "dx", .L32 => "edx", .Q64 => "rdx" }
+        3u8 => match size { .B8 => "bl", .W16 => "bx", .L32 => "ebx", .Q64 => "rbx" }
+        4u8 => match size { .B8 => "spl", .W16 => "sp", .L32 => "esp", .Q64 => "rsp" }
+        5u8 => match size { .B8 => "bpl", .W16 => "bp", .L32 => "ebp", .Q64 => "rbp" }
+        6u8 => match size { .B8 => "sil", .W16 => "si", .L32 => "esi", .Q64 => "rsi" }
+        7u8 => match size { .B8 => "dil", .W16 => "di", .L32 => "edi", .Q64 => "rdi" }
+        8u8 => match size { .B8 => "r8b", .W16 => "r8w", .L32 => "r8d", .Q64 => "r8" }
+        9u8 => match size { .B8 => "r9b", .W16 => "r9w", .L32 => "r9d", .Q64 => "r9" }
+        10u8 => match size { .B8 => "r10b", .W16 => "r10w", .L32 => "r10d", .Q64 => "r10" }
+        11u8 => match size { .B8 => "r11b", .W16 => "r11w", .L32 => "r11d", .Q64 => "r11" }
+        12u8 => match size { .B8 => "r12b", .W16 => "r12w", .L32 => "r12d", .Q64 => "r12" }
+        13u8 => match size { .B8 => "r13b", .W16 => "r13w", .L32 => "r13d", .Q64 => "r13" }
+        14u8 => match size { .B8 => "r14b", .W16 => "r14w", .L32 => "r14d", .Q64 => "r14" }
+        15u8 => match size { .B8 => "r15b", .W16 => "r15w", .L32 => "r15d", .Q64 => "r15" }
+        _ => "invalid_gpr"
+    }
+}
+
+/// An x86-64 128-bit XMM register (`XMM0` = 0 .. `XMM15` = 15).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Xmm {
+    pub raw: u8
+}
+
+pub const XMM0: Xmm = Xmm { raw: 0u8 }
+pub const XMM1: Xmm = Xmm { raw: 1u8 }
+pub const XMM2: Xmm = Xmm { raw: 2u8 }
+pub const XMM3: Xmm = Xmm { raw: 3u8 }
+pub const XMM4: Xmm = Xmm { raw: 4u8 }
+pub const XMM5: Xmm = Xmm { raw: 5u8 }
+pub const XMM6: Xmm = Xmm { raw: 6u8 }
+pub const XMM7: Xmm = Xmm { raw: 7u8 }
+pub const XMM8: Xmm = Xmm { raw: 8u8 }
+pub const XMM9: Xmm = Xmm { raw: 9u8 }
+pub const XMM10: Xmm = Xmm { raw: 10u8 }
+pub const XMM11: Xmm = Xmm { raw: 11u8 }
+pub const XMM12: Xmm = Xmm { raw: 12u8 }
+pub const XMM13: Xmm = Xmm { raw: 13u8 }
+pub const XMM14: Xmm = Xmm { raw: 14u8 }
+pub const XMM15: Xmm = Xmm { raw: 15u8 }
+
+/// Construct an `Xmm` from its 4-bit hardware encoding (`0..16`).
+pub fn Xmm.from_enc(enc: u8) -> Xmm requires enc < 16u8 {
+    Xmm { raw: enc }
+}
+
+/// Hardware encoding (`0..15`) of this XMM register.
+pub fn Xmm.enc(x: Xmm) -> u8 {
+    x.raw
+}
+
+/// True if encoding this XMM register requires a REX extension bit (`XMM8..XMM15`).
+pub fn Xmm.needs_rex_ext(x: Xmm) -> bool {
+    x.raw >= 8u8
+}
+
+/// Return the standard name of this XMM register (`"xmm0"` .. `"xmm15"`).
+pub fn Xmm.name(x: Xmm) -> str {
+    match x.raw {
+        0u8 => "xmm0"
+        1u8 => "xmm1"
+        2u8 => "xmm2"
+        3u8 => "xmm3"
+        4u8 => "xmm4"
+        5u8 => "xmm5"
+        6u8 => "xmm6"
+        7u8 => "xmm7"
+        8u8 => "xmm8"
+        9u8 => "xmm9"
+        10u8 => "xmm10"
+        11u8 => "xmm11"
+        12u8 => "xmm12"
+        13u8 => "xmm13"
+        14u8 => "xmm14"
+        15u8 => "xmm15"
+        _ => "invalid_xmm"
+    }
+}
+
+/// All 16 x86-64 condition codes (`O` = 0 .. `NLE` = 15).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Cc {
+    /// Overflow (`OF == 1`, 0x0).
+    O,
+    /// Not overflow (`OF == 0`, 0x1).
+    NO,
+    /// Below / Carry / Not above or equal (`CF == 1`, 0x2).
+    B,
+    /// Not below / Above or equal / Not carry (`CF == 0`, 0x3).
+    NB,
+    /// Zero / Equal (`ZF == 1`, 0x4).
+    Z,
+    /// Not zero / Not equal (`ZF == 0`, 0x5).
+    NZ,
+    /// Below or equal / Not above (`CF == 1 || ZF == 1`, 0x6).
+    BE,
+    /// Not below or equal / Above (`CF == 0 && ZF == 0`, 0x7).
+    NBE,
+    /// Sign (`SF == 1`, 0x8).
+    S,
+    /// Not sign (`SF == 0`, 0x9).
+    NS,
+    /// Parity / Parity even (`PF == 1`, 0xA).
+    P,
+    /// Not parity / Parity odd (`PF == 0`, 0xB).
+    NP,
+    /// Less / Not greater or equal (`SF != OF`, 0xC).
+    L,
+    /// Not less / Greater or equal (`SF == OF`, 0xD).
+    NL,
+    /// Less or equal / Not greater (`ZF == 1 || SF != OF`, 0xE).
+    LE,
+    /// Not less or equal / Greater (`ZF == 0 && SF == OF`, 0xF).
+    NLE,
+}
+
+/// 4-bit hardware condition code encoding (`0x0..0xF`).
+pub fn Cc.enc(c: Cc) -> u8 {
+    match c {
+        .O => 0u8
+        .NO => 1u8
+        .B => 2u8
+        .NB => 3u8
+        .Z => 4u8
+        .NZ => 5u8
+        .BE => 6u8
+        .NBE => 7u8
+        .S => 8u8
+        .NS => 9u8
+        .P => 10u8
+        .NP => 11u8
+        .L => 12u8
+        .NL => 13u8
+        .LE => 14u8
+        .NLE => 15u8
+    }
+}
+
+/// Construct a `Cc` from its 4-bit hardware encoding (`0..16`).
+pub fn Cc.from_enc(enc: u8) -> Cc requires enc < 16u8 {
+    match enc {
+        0u8 => .O
+        1u8 => .NO
+        2u8 => .B
+        3u8 => .NB
+        4u8 => .Z
+        5u8 => .NZ
+        6u8 => .BE
+        7u8 => .NBE
+        8u8 => .S
+        9u8 => .NS
+        10u8 => .P
+        11u8 => .NP
+        12u8 => .L
+        13u8 => .NL
+        14u8 => .LE
+        _ => .NLE
+    }
+}
+
+/// Invert a condition code (toggles bit 0 of the x86 encoding).
+pub fn Cc.invert(c: Cc) -> Cc {
+    Cc.from_enc(c.enc() ^ 1u8)
+}
+
+/// Standard Intel/AT&T condition suffix mnemonic for `c`.
+pub fn Cc.mnemonic(c: Cc) -> str {
+    match c {
+        .O => "o"
+        .NO => "no"
+        .B => "b"
+        .NB => "ae"
+        .Z => "e"
+        .NZ => "ne"
+        .BE => "be"
+        .NBE => "a"
+        .S => "s"
+        .NS => "ns"
+        .P => "p"
+        .NP => "np"
+        .L => "l"
+        .NL => "ge"
+        .LE => "le"
+        .NLE => "g"
+    }
+}
+
+/// Index register scaling factor in an x86-64 SIB byte.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Scale {
+    One,
+    Two,
+    Four,
+    Eight,
+}
+
+/// 2-bit SIB scale encoding (`0..3`).
+pub fn Scale.enc(s: Scale) -> u8 {
+    match s {
+        .One => 0u8
+        .Two => 1u8
+        .Four => 2u8
+        .Eight => 3u8
+    }
+}
+
+/// Numeric scale multiplier (`1`, `2`, `4`, or `8`).
+pub fn Scale.multiplier(s: Scale) -> u8 {
+    match s {
+        .One => 1u8
+        .Two => 2u8
+        .Four => 4u8
+        .Eight => 8u8
+    }
+}
+
+/// x86-64 CPU feature flag bitset.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Features {
+    pub bits: u32
+}
+
+pub const FEATURE_SSE2: u32 = 1u32 << 0u32
+pub const FEATURE_SSE3: u32 = 1u32 << 1u32
+pub const FEATURE_SSSE3: u32 = 1u32 << 2u32
+pub const FEATURE_SSE41: u32 = 1u32 << 3u32
+pub const FEATURE_SSE42: u32 = 1u32 << 4u32
+pub const FEATURE_AVX: u32 = 1u32 << 5u32
+pub const FEATURE_AVX2: u32 = 1u32 << 6u32
+pub const FEATURE_BMI1: u32 = 1u32 << 7u32
+pub const FEATURE_BMI2: u32 = 1u32 << 8u32
+pub const FEATURE_LZCNT: u32 = 1u32 << 9u32
+pub const FEATURE_POPCNT: u32 = 1u32 << 10u32
+pub const FEATURE_FMA: u32 = 1u32 << 11u32
+pub const FEATURE_CMOV: u32 = 1u32 << 12u32
+
+pub const Features.SSE2: Features = Features { bits: FEATURE_SSE2 }
+pub const Features.SSE3: Features = Features { bits: FEATURE_SSE3 }
+pub const Features.SSSE3: Features = Features { bits: FEATURE_SSSE3 }
+pub const Features.SSE41: Features = Features { bits: FEATURE_SSE41 }
+pub const Features.SSE42: Features = Features { bits: FEATURE_SSE42 }
+pub const Features.AVX: Features = Features { bits: FEATURE_AVX }
+pub const Features.AVX2: Features = Features { bits: FEATURE_AVX2 }
+pub const Features.BMI1: Features = Features { bits: FEATURE_BMI1 }
+pub const Features.BMI2: Features = Features { bits: FEATURE_BMI2 }
+pub const Features.LZCNT: Features = Features { bits: FEATURE_LZCNT }
+pub const Features.POPCNT: Features = Features { bits: FEATURE_POPCNT }
+pub const Features.FMA: Features = Features { bits: FEATURE_FMA }
+pub const Features.CMOV: Features = Features { bits: FEATURE_CMOV }
+
+/// Empty feature set.
+pub fn Features.empty() -> Features {
+    Features { bits: 0u32 }
+}
+
+/// Construct a feature set from raw bits.
+pub fn Features.from_bits(bits: u32) -> Features {
+    Features { bits }
+}
+
+/// Baseline x86-64 feature set (`SSE2 | CMOV`).
+pub fn Features.baseline() -> Features {
+    Features { bits: FEATURE_SSE2 | FEATURE_CMOV }
+}
+
+/// True if every feature bit in `required` is set in `f`.
+pub fn Features.has(f: Features, required: Features) -> bool {
+    (f.bits & required.bits) == required.bits
+}
+
+/// Return a new feature set containing both `f` and `extra`.
+pub fn Features.with(f: Features, extra: Features) -> Features {
+    Features { bits: f.bits | extra.bits }
+}
+
+/// Union of two feature sets.
+pub fn Features.union(a: Features, b: Features) -> Features {
+    Features { bits: a.bits | b.bits }
+}
+
+/// Intersection of two feature sets.
+pub fn Features.intersect(a: Features, b: Features) -> Features {
+    Features { bits: a.bits & b.bits }
+}
+
+/// Remove feature bits in `removed` from `f`.
+pub fn Features.without(f: Features, removed: Features) -> Features {
+    Features { bits: f.bits & (removed.bits ^ 0xFFFF_FFFFu32) }
+}

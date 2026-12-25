@@ -1,0 +1,8 @@
+/// `branelift-x64-asm`: x86-64 machine-code assembler and encoder, ported from `cranelift-assembler-x64`.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_x64_asm"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
