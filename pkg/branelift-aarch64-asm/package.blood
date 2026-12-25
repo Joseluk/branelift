@@ -1,0 +1,8 @@
+/// `branelift-aarch64-asm`: AArch64 (ARMv8-A) machine-code assembler and encoder, ported from Cranelift's AArch64 emitter.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_aarch64_asm"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

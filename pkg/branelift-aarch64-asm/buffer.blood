@@ -1,0 +1,323 @@
+/// Zero-overhead AArch64 machine-code emission buffer with labels, branch fixups, relocations, and traps.
+namespace branelift_aarch64_asm
+
+/// Handle to a code label inside a `CodeBuffer`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Label {
+    pub id: u32
+}
+
+/// PC-relative branch or address fixup format for an AArch64 32-bit instruction.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FixupKind {
+    /// 26-bit signed word offset in bits `25:0` (`B`, `BL`; range +/-128 MiB).
+    B26,
+    /// 19-bit signed word offset in bits `23:5` (`B.cond`, `CBZ`, `CBNZ`; range +/-1 MiB).
+    B19,
+    /// 14-bit signed word offset in bits `18:5` (`TBZ`, `TBNZ`; range +/-32 KiB).
+    B14,
+    /// 21-bit signed byte offset split across `immlo[30:29]` and `immhi[23:5]` (`ADR`; range +/-1 MiB).
+    Adr21,
+}
+
+/// Relocation kind emitted for external symbols or absolute references.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RelocKind {
+    /// 26-bit PC-relative call/branch relocation (`R_AARCH64_CALL26`).
+    Call26,
+    /// 21-bit PC-relative page offset relocation (`R_AARCH64_ADR_PREL_PG_HI21`).
+    Adrp21,
+    /// 12-bit low page offset relocation (`R_AARCH64_ADD_ABS_LO12_NC`).
+    AddLo12,
+    /// 64-bit absolute address relocation (`R_AARCH64_ABS64`).
+    Abs64,
+}
+
+/// A relocation record targeting a symbol at `offset` within the emitted code buffer.
+@derive(Copy, Eq, Show)
+pub struct Reloc {
+    pub offset: u32
+    pub kind: RelocKind
+    pub symbol: u32
+    pub addend: i64
+}
+
+/// A trap-site record mapping a machine-code offset to a Cranelift-style trap code.
+@derive(Copy, Eq, Show)
+pub struct TrapRecord {
+    pub offset: u32
+    pub code: u16
+}
+
+/// Assembler error returned by `CodeBuffer.finish`.
+@derive(Copy, Eq, Show)
+pub enum AsmError {
+    /// Label was referenced by a fixup but never bound with `bind_label`.
+    UnboundLabel { pub label: Label },
+    /// Label handle does not belong to this `CodeBuffer`.
+    InvalidLabel { pub label: Label },
+    /// Fixup or branch target offset is not 4-byte aligned.
+    UnalignedOffset { pub label: Label, pub offset: u32, pub target: u32 },
+    /// PC-relative displacement exceeds the signed range of `kind`.
+    BranchOutOfRange { pub label: Label, pub kind: FixupKind, pub offset: u32, pub delta: i64 },
+}
+
+@derive(Copy, Eq, Show)
+priv struct LabelFixup {
+    priv offset: u32
+    priv label: Label
+    priv kind: FixupKind
+}
+
+/// Mutable byte buffer for emitting AArch64 32-bit little-endian instructions with label
+/// resolution, relocations, and trap records. Backed directly by `std.bytes.Bytes`.
+pub struct CodeBuffer {
+    priv data: std.bytes.Bytes
+    priv label_offsets: Vec<Option<u32>>
+    priv fixups: Vec<LabelFixup>
+    priv relocs: Vec<Reloc>
+    priv traps: Vec<TrapRecord>
+}
+
+/// Create an empty `CodeBuffer`.
+pub fn CodeBuffer.new() -> CodeBuffer {
+    CodeBuffer {
+        data: std.bytes.Bytes.new(),
+        label_offsets: Vec.new<Option<u32>>(),
+        fixups: Vec.new<LabelFixup>(),
+        relocs: Vec.new<Reloc>(),
+        traps: Vec.new<TrapRecord>(),
+    }
+}
+
+/// Create a `CodeBuffer` pre-allocated with `cap` bytes of code capacity.
+pub fn CodeBuffer.with_capacity(cap: u64) -> CodeBuffer {
+    CodeBuffer {
+        data: std.bytes.Bytes.with_capacity(cap),
+        label_offsets: Vec.new<Option<u32>>(),
+        fixups: Vec.new<LabelFixup>(),
+        relocs: Vec.new<Reloc>(),
+        traps: Vec.new<TrapRecord>(),
+    }
+}
+
+/// Current byte offset (length of emitted machine code so far).
+pub fn CodeBuffer.offset(b: CodeBuffer) -> u32 {
+    b.data.len().to_u32()
+}
+
+/// Current length in bytes as `u64`.
+pub fn CodeBuffer.len(b: CodeBuffer) -> u64 {
+    b.data.len()
+}
+
+/// True when no bytes have been emitted yet.
+pub fn CodeBuffer.is_empty(b: CodeBuffer) -> bool {
+    b.data.is_empty()
+}
+
+/// Emit a single 32-bit little-endian AArch64 instruction word.
+pub fn CodeBuffer.emit32(mut b: CodeBuffer, word: u32) {
+    b.data.push_u32_le(word)
+}
+
+/// Emit a 64-bit little-endian raw data word (e.g. for constant pools or `Abs64` relocations).
+pub fn CodeBuffer.emit64(mut b: CodeBuffer, word: u64) {
+    b.data.push_u64_le(word)
+}
+
+/// Emit a slice of raw bytes.
+pub fn CodeBuffer.put_bytes(mut b: CodeBuffer, xs: [u8]) {
+    b.data.push_bytes(xs)
+}
+
+/// Allocate a fresh unbound `Label`.
+pub fn CodeBuffer.new_label(mut b: CodeBuffer) -> Label {
+    let id = b.label_offsets.len().to_u32()
+    b.label_offsets.push(.None)
+    Label { id }
+}
+
+/// Bind `label` to the current byte offset.
+pub fn CodeBuffer.bind_label(mut b: CodeBuffer, label: Label) {
+    let idx = label.id.to_u64()
+    if idx < b.label_offsets.len() {
+        b.label_offsets[idx] = .Some(b.data.len().to_u32())
+    }
+}
+
+/// Record a fixup of `kind` targeting `label` at the current offset and emit `base_word`.
+pub fn CodeBuffer.emit_with_fixup(mut b: CodeBuffer, label: Label, kind: FixupKind, base_word: u32) {
+    let offset = b.data.len().to_u32()
+    b.fixups.push(LabelFixup {
+        offset,
+        label,
+        kind,
+    })
+    b.data.push_u32_le(base_word)
+}
+
+/// Record a relocation at the current byte offset.
+pub fn CodeBuffer.add_reloc(mut b: CodeBuffer, kind: RelocKind, symbol: u32, addend: i64) {
+    let offset = b.data.len().to_u32()
+    b.relocs.push(Reloc {
+        offset,
+        kind,
+        symbol,
+        addend,
+    })
+}
+
+/// Record a trap record at the current byte offset.
+pub fn CodeBuffer.add_trap(mut b: CodeBuffer, code: u16) {
+    let offset = b.data.len().to_u32()
+    b.traps.push(TrapRecord { offset, code })
+}
+
+@overflow(wrap)
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1u64].to_u32()
+    let b2 = bytes[off + 2u64].to_u32()
+    let b3 = bytes[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn patch_b26(word: u32, imm_words: i64) -> u32 {
+    let imm26 = imm_words.to_u32() & 0x03FF_FFFFu32
+    (word & 0xFC00_0000u32) | imm26
+}
+
+@overflow(wrap)
+priv fn patch_b19(word: u32, imm_words: i64) -> u32 {
+    let imm19 = imm_words.to_u32() & 0x0007_FFFFu32
+    (word & 0xFF00_001Fu32) | (imm19 << 5u32)
+}
+
+@overflow(wrap)
+priv fn patch_b14(word: u32, imm_words: i64) -> u32 {
+    let imm14 = imm_words.to_u32() & 0x0000_3FFFu32
+    (word & 0xFFF8_001Fu32) | (imm14 << 5u32)
+}
+
+@overflow(wrap)
+priv fn patch_adr21(word: u32, delta_bytes: i64) -> u32 {
+    let imm = delta_bytes.to_u32()
+    let immlo = imm & 0x3u32
+    let immhi = (imm >> 2u32) & 0x0007_FFFFu32
+    (word & 0x9F00_001Fu32) | (immlo << 29u32) | (immhi << 5u32)
+}
+
+/// Patch all label fixups in-place and return a `Vec<u8>` of the finalized machine code.
+///
+/// Validates 4-byte alignment and signed PC-relative ranges for `B26` (+/-128 MiB),
+/// `B19` (+/-1 MiB), `B14` (+/-32 KiB), and `Adr21` (+/-1 MiB).
+pub fn CodeBuffer.finish(mut b: CodeBuffer) -> Vec<u8> fails { AsmError } {
+    let label_count = b.label_offsets.len()
+    let fixup_count = b.fixups.len()
+    for i in 0..fixup_count {
+        let f = b.fixups[i]
+        let label_idx = f.label.id.to_u64()
+        if label_idx >= label_count {
+            fail AsmError.InvalidLabel { label: f.label }
+        }
+        let target_opt = b.label_offsets[label_idx]
+        let .Some(target_off) = target_opt else {
+            fail AsmError.UnboundLabel { label: f.label }
+        }
+        let off_u64 = f.offset.to_u64()
+        if (f.offset & 3u32) != 0u32 {
+            fail AsmError.UnalignedOffset {
+                label: f.label,
+                offset: f.offset,
+                target: target_off,
+            }
+        }
+        let delta = target_off.to_i64() - f.offset.to_i64()
+        let word = read_u32_le(b.data.view_of(), off_u64)
+        let patched = match f.kind {
+            .B26 => {
+                if (target_off & 3u32) != 0u32 {
+                    fail AsmError.UnalignedOffset {
+                        label: f.label,
+                        offset: f.offset,
+                        target: target_off,
+                    }
+                }
+                if delta < -134217728i64 || delta > 134217724i64 {
+                    fail AsmError.BranchOutOfRange {
+                        label: f.label,
+                        kind: f.kind,
+                        offset: f.offset,
+                        delta,
+                    }
+                }
+                patch_b26(word, delta / 4i64)
+            }
+            .B19 => {
+                if (target_off & 3u32) != 0u32 {
+                    fail AsmError.UnalignedOffset {
+                        label: f.label,
+                        offset: f.offset,
+                        target: target_off,
+                    }
+                }
+                if delta < -1048576i64 || delta > 1048572i64 {
+                    fail AsmError.BranchOutOfRange {
+                        label: f.label,
+                        kind: f.kind,
+                        offset: f.offset,
+                        delta,
+                    }
+                }
+                patch_b19(word, delta / 4i64)
+            }
+            .B14 => {
+                if (target_off & 3u32) != 0u32 {
+                    fail AsmError.UnalignedOffset {
+                        label: f.label,
+                        offset: f.offset,
+                        target: target_off,
+                    }
+                }
+                if delta < -32768i64 || delta > 32764i64 {
+                    fail AsmError.BranchOutOfRange {
+                        label: f.label,
+                        kind: f.kind,
+                        offset: f.offset,
+                        delta,
+                    }
+                }
+                patch_b14(word, delta / 4i64)
+            }
+            .Adr21 => {
+                if delta < -1048576i64 || delta > 1048575i64 {
+                    fail AsmError.BranchOutOfRange {
+                        label: f.label,
+                        kind: f.kind,
+                        offset: f.offset,
+                        delta,
+                    }
+                }
+                patch_adr21(word, delta)
+            }
+        }
+        b.data.put_u32_le(off_u64, patched)
+    }
+    b.data.view_of().to_vec()
+}
+
+/// Borrow the raw bytes emitted so far.
+pub fn CodeBuffer.bytes_view(b: CodeBuffer) -> [u8] {
+    b.data.view_of()
+}
+
+/// Borrow all recorded relocations.
+pub fn CodeBuffer.relocs_view(b: CodeBuffer) -> [Reloc] {
+    b.relocs.view_of()
+}
+
+/// Borrow all recorded trap sites.
+pub fn CodeBuffer.traps_view(b: CodeBuffer) -> [TrapRecord] {
+    b.traps.view_of()
+}

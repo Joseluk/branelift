@@ -1,0 +1,332 @@
+/// AArch64 (ARMv8-A) scalar IEEE-754 floating-point and 128-bit NEON (`Q`) vector encoders.
+namespace branelift_aarch64_asm
+
+/// Element lane width for 128-bit NEON (`Q`) vector instructions (`16B`, `8H`, `4S`, `2D`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum VecLane {
+    /// 16 x 8-bit lanes (`.16b`, `size = 0b00`).
+    B8,
+    /// 8 x 16-bit lanes (`.8h`, `size = 0b01`).
+    H16,
+    /// 4 x 32-bit lanes (`.4s`, `size = 0b10`).
+    S32,
+    /// 2 x 64-bit lanes (`.2d`, `size = 0b11`).
+    D64,
+}
+
+/// 2-bit NEON element size encoding (`0..3`).
+pub fn VecLane.enc(l: VecLane) -> u32 {
+    match l {
+        .B8 => 0u32
+        .H16 => 1u32
+        .S32 => 2u32
+        .D64 => 3u32
+    }
+}
+
+@overflow(wrap)
+priv fn pack_fp_rr(base: u32, size: OperandSize, rd: VReg, rn: VReg) -> u32 {
+    base | (size.sf_bit() << 22u32) | (rn.bits() << 5u32) | rd.bits()
+}
+
+@overflow(wrap)
+priv fn pack_fp_rrr(base: u32, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) -> u32 {
+    base | (size.sf_bit() << 22u32) | (rm.bits() << 16u32) | (rn.bits() << 5u32) | rd.bits()
+}
+
+@overflow(wrap)
+priv fn pack_fp_rrrr(base: u32, size: OperandSize, rd: VReg, rn: VReg, rm: VReg, ra: VReg) -> u32 {
+    base
+        | (size.sf_bit() << 22u32)
+        | (rm.bits() << 16u32)
+        | (ra.bits() << 10u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+}
+
+@overflow(wrap)
+priv fn pack_vec_rrr(base: u32, rd: VReg, rn: VReg, rm: VReg) -> u32 {
+    base | (rm.bits() << 16u32) | (rn.bits() << 5u32) | rd.bits()
+}
+
+// --- Scalar FP Moves & Memory ---
+
+/// Emit `FMOV Sd, Sn` or `FMOV Dd, Dn`.
+pub fn fmov_reg(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg) {
+    buf.emit32(pack_fp_rr(0x1E20_4000u32, size, rd, rn))
+}
+
+/// Emit `FMOV Wd, Sn` or `FMOV Xd, Dn` (bitwise move from FP register to GPR).
+pub fn fmov_to_gpr(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: VReg) {
+    let base = match size { .Size32 => 0x1E26_0000u32, .Size64 => 0x9E66_0000u32 }
+    buf.emit32(base | (rn.bits() << 5u32) | rd.bits())
+}
+
+/// Emit `FMOV Sd, Wn` or `FMOV Dd, Xn` (bitwise move from GPR to FP register).
+pub fn fmov_from_gpr(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: Gpr) {
+    let base = match size { .Size32 => 0x1E27_0000u32, .Size64 => 0x9E67_0000u32 }
+    buf.emit32(base | (rn.bits() << 5u32) | rd.bits())
+}
+
+/// Emit `LDR St/Dt, [Rn, #byte_offset]` (`byte_offset` must be naturally aligned and < 4096 * size).
+pub fn ldr_fp_uimm(mut buf: CodeBuffer, size: OperandSize, vt: VReg, rn: Gpr, byte_offset: u32)
+    requires (size.is_32() && (byte_offset & 3u32) == 0u32 && (byte_offset >> 2u32) < 4096u32)
+        || (size.is_64() && (byte_offset & 7u32) == 0u32 && (byte_offset >> 3u32) < 4096u32)
+{
+    let base = match size { .Size32 => 0xBD40_0000u32, .Size64 => 0xFD40_0000u32 }
+    let shift = match size { .Size32 => 2u32, .Size64 => 3u32 }
+    buf.emit32(base | (((byte_offset >> shift) & 0xFFFu32) << 10u32) | (rn.bits() << 5u32) | vt.bits())
+}
+
+/// Emit `STR St/Dt, [Rn, #byte_offset]` (`byte_offset` must be naturally aligned and < 4096 * size).
+pub fn str_fp_uimm(mut buf: CodeBuffer, size: OperandSize, vt: VReg, rn: Gpr, byte_offset: u32)
+    requires (size.is_32() && (byte_offset & 3u32) == 0u32 && (byte_offset >> 2u32) < 4096u32)
+        || (size.is_64() && (byte_offset & 7u32) == 0u32 && (byte_offset >> 3u32) < 4096u32)
+{
+    let base = match size { .Size32 => 0xBD00_0000u32, .Size64 => 0xFD00_0000u32 }
+    let shift = match size { .Size32 => 2u32, .Size64 => 3u32 }
+    buf.emit32(base | (((byte_offset >> shift) & 0xFFFu32) << 10u32) | (rn.bits() << 5u32) | vt.bits())
+}
+
+/// Emit `LDR Qt, [Rn, #byte_offset]` (128-bit vector load, 16-byte aligned).
+pub fn ldr_fp128_uimm(mut buf: CodeBuffer, vt: VReg, rn: Gpr, byte_offset: u32)
+    requires (byte_offset & 15u32) == 0u32 && (byte_offset >> 4u32) < 4096u32
+{
+    buf.emit32(0x3DC0_0000u32 | (((byte_offset >> 4u32) & 0xFFFu32) << 10u32) | (rn.bits() << 5u32) | vt.bits())
+}
+
+/// Emit `STR Qt, [Rn, #byte_offset]` (128-bit vector store, 16-byte aligned).
+pub fn str_fp128_uimm(mut buf: CodeBuffer, vt: VReg, rn: Gpr, byte_offset: u32)
+    requires (byte_offset & 15u32) == 0u32 && (byte_offset >> 4u32) < 4096u32
+{
+    buf.emit32(0x3D80_0000u32 | (((byte_offset >> 4u32) & 0xFFFu32) << 10u32) | (rn.bits() << 5u32) | vt.bits())
+}
+
+// --- Scalar FP Arithmetic ---
+
+/// Emit `FADD Rd, Rn, Rm`.
+pub fn fadd(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_fp_rrr(0x1E20_2800u32, size, rd, rn, rm))
+}
+
+/// Emit `FSUB Rd, Rn, Rm`.
+pub fn fsub(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_fp_rrr(0x1E20_3800u32, size, rd, rn, rm))
+}
+
+/// Emit `FMUL Rd, Rn, Rm`.
+pub fn fmul(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_fp_rrr(0x1E20_0800u32, size, rd, rn, rm))
+}
+
+/// Emit `FDIV Rd, Rn, Rm`.
+pub fn fdiv(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_fp_rrr(0x1E20_1800u32, size, rd, rn, rm))
+}
+
+/// Emit `FSQRT Rd, Rn`.
+pub fn fsqrt(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg) {
+    buf.emit32(pack_fp_rr(0x1E21_C000u32, size, rd, rn))
+}
+
+/// Emit `FMADD Rd, Rn, Rm, Ra` (`Rd = Ra + Rn * Rm`).
+pub fn fmadd(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg, ra: VReg) {
+    buf.emit32(pack_fp_rrrr(0x1F00_0000u32, size, rd, rn, rm, ra))
+}
+
+/// Emit `FMSUB Rd, Rn, Rm, Ra` (`Rd = Ra - Rn * Rm`).
+pub fn fmsub(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg, ra: VReg) {
+    buf.emit32(pack_fp_rrrr(0x1F00_8000u32, size, rd, rn, rm, ra))
+}
+
+/// Emit `FNEG Rd, Rn`.
+pub fn fneg(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg) {
+    buf.emit32(pack_fp_rr(0x1E21_4000u32, size, rd, rn))
+}
+
+/// Emit `FABS Rd, Rn`.
+pub fn fabs(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg) {
+    buf.emit32(pack_fp_rr(0x1E20_C000u32, size, rd, rn))
+}
+
+/// Emit `FMIN Rd, Rn, Rm` (propagates NaN).
+pub fn fmin(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_fp_rrr(0x1E20_5800u32, size, rd, rn, rm))
+}
+
+/// Emit `FMAX Rd, Rn, Rm` (propagates NaN).
+pub fn fmax(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_fp_rrr(0x1E20_4800u32, size, rd, rn, rm))
+}
+
+/// Emit `FMINNM Rd, Rn, Rm` (IEEE-754 minNum).
+pub fn fminnm(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_fp_rrr(0x1E20_7800u32, size, rd, rn, rm))
+}
+
+/// Emit `FMAXNM Rd, Rn, Rm` (IEEE-754 maxNum).
+pub fn fmaxnm(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_fp_rrr(0x1E20_6800u32, size, rd, rn, rm))
+}
+
+// --- Scalar FP Compare & Conditional Select ---
+
+/// Emit `FCMP Rn, Rm`.
+pub fn fcmp(mut buf: CodeBuffer, size: OperandSize, rn: VReg, rm: VReg) {
+    buf.emit32(0x1E20_2000u32 | (size.sf_bit() << 22u32) | (rm.bits() << 16u32) | (rn.bits() << 5u32))
+}
+
+/// Emit `FCMP Rn, #0.0`.
+pub fn fcmp_zero(mut buf: CodeBuffer, size: OperandSize, rn: VReg) {
+    buf.emit32(0x1E20_2008u32 | (size.sf_bit() << 22u32) | (rn.bits() << 5u32))
+}
+
+/// Emit `FCSEL Rd, Rn, Rm, cond`.
+pub fn fcsel(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg, cond: Cond) {
+    let w = 0x1E20_0C00u32
+        | (size.sf_bit() << 22u32)
+        | (rm.bits() << 16u32)
+        | (cond.bits() << 12u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+    buf.emit32(w)
+}
+
+// --- Scalar FP Rounding ---
+
+/// Emit `FRINTP Rd, Rn` (round toward +infinity / ceil).
+pub fn frintp(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg) {
+    buf.emit32(pack_fp_rr(0x1E24_C000u32, size, rd, rn))
+}
+
+/// Emit `FRINTM Rd, Rn` (round toward -infinity / floor).
+pub fn frintm(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg) {
+    buf.emit32(pack_fp_rr(0x1E25_4000u32, size, rd, rn))
+}
+
+/// Emit `FRINTZ Rd, Rn` (round toward zero / trunc).
+pub fn frintz(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg) {
+    buf.emit32(pack_fp_rr(0x1E25_C000u32, size, rd, rn))
+}
+
+/// Emit `FRINTN Rd, Rn` (round to nearest, ties to even).
+pub fn frintn(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg) {
+    buf.emit32(pack_fp_rr(0x1E24_4000u32, size, rd, rn))
+}
+
+// --- Scalar FP Conversions ---
+
+/// Emit `FCVT Dd, Sn` (convert single-precision float to double-precision float).
+pub fn fcvt_s_to_d(mut buf: CodeBuffer, rd: VReg, rn: VReg) {
+    buf.emit32(0x1E22_C000u32 | (rn.bits() << 5u32) | rd.bits())
+}
+
+/// Emit `FCVT Sd, Dn` (convert double-precision float to single-precision float).
+pub fn fcvt_d_to_s(mut buf: CodeBuffer, rd: VReg, rn: VReg) {
+    buf.emit32(0x1E62_4000u32 | (rn.bits() << 5u32) | rd.bits())
+}
+
+/// Emit `SCVTF Sd/Dd, Wn/Xn` (signed integer to floating-point).
+pub fn scvtf(mut buf: CodeBuffer, fp_size: OperandSize, int_size: OperandSize, rd: VReg, rn: Gpr) {
+    let w = 0x1E22_0000u32
+        | (int_size.sf_bit() << 31u32)
+        | (fp_size.sf_bit() << 22u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+    buf.emit32(w)
+}
+
+/// Emit `UCVTF Sd/Dd, Wn/Xn` (unsigned integer to floating-point).
+pub fn ucvtf(mut buf: CodeBuffer, fp_size: OperandSize, int_size: OperandSize, rd: VReg, rn: Gpr) {
+    let w = 0x1E23_0000u32
+        | (int_size.sf_bit() << 31u32)
+        | (fp_size.sf_bit() << 22u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+    buf.emit32(w)
+}
+
+/// Emit `FCVTZS Wd/Xd, Sn/Dn` (floating-point to signed integer, round toward zero).
+pub fn fcvtzs(mut buf: CodeBuffer, int_size: OperandSize, fp_size: OperandSize, rd: Gpr, rn: VReg) {
+    let w = 0x1E38_0000u32
+        | (int_size.sf_bit() << 31u32)
+        | (fp_size.sf_bit() << 22u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+    buf.emit32(w)
+}
+
+/// Emit `FCVTZU Wd/Xd, Sn/Dn` (floating-point to unsigned integer, round toward zero).
+pub fn fcvtzu(mut buf: CodeBuffer, int_size: OperandSize, fp_size: OperandSize, rd: Gpr, rn: VReg) {
+    let w = 0x1E39_0000u32
+        | (int_size.sf_bit() << 31u32)
+        | (fp_size.sf_bit() << 22u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+    buf.emit32(w)
+}
+
+// --- 128-bit NEON (`Q`) Vector Encoders ---
+
+/// Emit `ADD Vd.<T>, Vn.<T>, Vm.<T>` (128-bit integer vector add).
+pub fn add_vec(mut buf: CodeBuffer, lane: VecLane, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_vec_rrr(0x4E20_8400u32 | (lane.enc() << 22u32), rd, rn, rm))
+}
+
+/// Emit `SUB Vd.<T>, Vn.<T>, Vm.<T>` (128-bit integer vector subtract).
+pub fn sub_vec(mut buf: CodeBuffer, lane: VecLane, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_vec_rrr(0x6E20_8400u32 | (lane.enc() << 22u32), rd, rn, rm))
+}
+
+/// Emit `MUL Vd.<T>, Vn.<T>, Vm.<T>` (128-bit integer vector multiply; `.16b`, `.8h`, or `.4s`).
+pub fn mul_vec(mut buf: CodeBuffer, lane: VecLane, rd: VReg, rn: VReg, rm: VReg)
+    requires !(lane is .D64)
+{
+    buf.emit32(pack_vec_rrr(0x4E20_9C00u32 | (lane.enc() << 22u32), rd, rn, rm))
+}
+
+/// Emit `AND Vd.16B, Vn.16B, Vm.16B` (128-bit bitwise AND).
+pub fn and_vec(mut buf: CodeBuffer, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_vec_rrr(0x4E20_1C00u32, rd, rn, rm))
+}
+
+/// Emit `ORR Vd.16B, Vn.16B, Vm.16B` (128-bit bitwise OR).
+pub fn orr_vec(mut buf: CodeBuffer, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_vec_rrr(0x4EA0_1C00u32, rd, rn, rm))
+}
+
+/// Emit `EOR Vd.16B, Vn.16B, Vm.16B` (128-bit bitwise XOR).
+pub fn eor_vec(mut buf: CodeBuffer, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_vec_rrr(0x6E20_1C00u32, rd, rn, rm))
+}
+
+/// Emit `FADD Vd.4S/2D, Vn.4S/2D, Vm.4S/2D` (128-bit floating-point vector add).
+pub fn fadd_vec(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_vec_rrr(0x4E20_D400u32 | (size.sf_bit() << 22u32), rd, rn, rm))
+}
+
+/// Emit `FSUB Vd.4S/2D, Vn.4S/2D, Vm.4S/2D` (128-bit floating-point vector subtract).
+pub fn fsub_vec(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_vec_rrr(0x4EA0_D400u32 | (size.sf_bit() << 22u32), rd, rn, rm))
+}
+
+/// Emit `FMUL Vd.4S/2D, Vn.4S/2D, Vm.4S/2D` (128-bit floating-point vector multiply).
+pub fn fmul_vec(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_vec_rrr(0x6E20_DC00u32 | (size.sf_bit() << 22u32), rd, rn, rm))
+}
+
+/// Emit `FDIV Vd.4S/2D, Vn.4S/2D, Vm.4S/2D` (128-bit floating-point vector divide).
+pub fn fdiv_vec(mut buf: CodeBuffer, size: OperandSize, rd: VReg, rn: VReg, rm: VReg) {
+    buf.emit32(pack_vec_rrr(0x6E20_FC00u32 | (size.sf_bit() << 22u32), rd, rn, rm))
+}
+
+/// Emit `DUP Vd.<T>, Wn/Xn` (broadcast GPR to all lanes of a 128-bit vector).
+pub fn dup_vec(mut buf: CodeBuffer, lane: VecLane, rd: VReg, rn: Gpr) {
+    let imm5 = match lane {
+        .B8 => 0b00001u32
+        .H16 => 0b00010u32
+        .S32 => 0b00100u32
+        .D64 => 0b01000u32
+    }
+    buf.emit32(0x4E00_0C00u32 | (imm5 << 16u32) | (rn.bits() << 5u32) | rd.bits())
+}

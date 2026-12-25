@@ -1,0 +1,506 @@
+/// AArch64 (ARMv8-A) integer ALU, move-wide, shift, extend, multiply/divide, csel, and bit-manipulation encoders.
+namespace branelift_aarch64_asm
+
+@overflow(wrap)
+priv fn pack_add_sub_imm(base: u32, size: OperandSize, rd: Gpr, rn: Gpr, imm12: u16, shift12: bool) -> u32 {
+    let sh = if shift12 { 1u32 } else { 0u32 }
+    base
+        | (size.sf_bit() << 31u32)
+        | (sh << 22u32)
+        | ((imm12.to_u32() & 0xFFFu32) << 10u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+}
+
+@overflow(wrap)
+priv fn pack_rrr(base: u32, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) -> u32 {
+    base
+        | (size.sf_bit() << 31u32)
+        | (rm.bits() << 16u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+}
+
+@overflow(wrap)
+priv fn pack_rrr_shifted(base: u32, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr, shift: ShiftOp, amt: u8) -> u32 {
+    base
+        | (size.sf_bit() << 31u32)
+        | (shift.bits() << 22u32)
+        | (rm.bits() << 16u32)
+        | ((amt.to_u32() & 0x3Fu32) << 10u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+}
+
+@overflow(wrap)
+priv fn pack_mov_wide(base: u32, size: OperandSize, rd: Gpr, imm16: u16, hw: u8) -> u32 {
+    base
+        | (size.sf_bit() << 31u32)
+        | ((hw.to_u32() & 0x3u32) << 21u32)
+        | (imm16.to_u32() << 5u32)
+        | rd.bits()
+}
+
+@overflow(wrap)
+priv fn pack_bfm(opc: u32, size: OperandSize, rd: Gpr, rn: Gpr, immr: u8, imms: u8) -> u32 {
+    let sf = size.sf_bit()
+    0x1300_0000u32
+        | (sf << 31u32)
+        | (opc << 29u32)
+        | (sf << 22u32)
+        | ((immr.to_u32() & 0x3Fu32) << 16u32)
+        | ((imms.to_u32() & 0x3Fu32) << 10u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+}
+
+@overflow(wrap)
+priv fn pack_madd_msub(base: u32, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr, ra: Gpr) -> u32 {
+    base
+        | (size.sf_bit() << 31u32)
+        | (rm.bits() << 16u32)
+        | (ra.bits() << 10u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+}
+
+@overflow(wrap)
+priv fn pack_csel(size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr, cond: Cond, op: u32, o2: u32) -> u32 {
+    0x1A80_0000u32
+        | (size.sf_bit() << 31u32)
+        | (op << 30u32)
+        | (rm.bits() << 16u32)
+        | (cond.bits() << 12u32)
+        | (o2 << 10u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+}
+
+@overflow(wrap)
+priv fn pack_bit_rr(size: OperandSize, opcode: u32, rd: Gpr, rn: Gpr) -> u32 {
+    0x5AC0_0000u32
+        | (size.sf_bit() << 31u32)
+        | (opcode << 10u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+}
+
+// --- Add / Sub Immediate ---
+
+/// Emit `ADD Rd, Rn, #imm12{, LSL #12}`.
+pub fn add_imm(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, imm12: u16, shift12: bool)
+    requires imm12 < 4096u16
+{
+    buf.emit32(pack_add_sub_imm(0x1100_0000u32, size, rd, rn, imm12, shift12))
+}
+
+/// Emit `ADDS Rd, Rn, #imm12{, LSL #12}`.
+pub fn adds_imm(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, imm12: u16, shift12: bool)
+    requires imm12 < 4096u16
+{
+    buf.emit32(pack_add_sub_imm(0x3100_0000u32, size, rd, rn, imm12, shift12))
+}
+
+/// Emit `SUB Rd, Rn, #imm12{, LSL #12}`.
+pub fn sub_imm(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, imm12: u16, shift12: bool)
+    requires imm12 < 4096u16
+{
+    buf.emit32(pack_add_sub_imm(0x5100_0000u32, size, rd, rn, imm12, shift12))
+}
+
+/// Emit `SUBS Rd, Rn, #imm12{, LSL #12}`.
+pub fn subs_imm(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, imm12: u16, shift12: bool)
+    requires imm12 < 4096u16
+{
+    buf.emit32(pack_add_sub_imm(0x7100_0000u32, size, rd, rn, imm12, shift12))
+}
+
+/// Emit `CMP Rn, #imm12{, LSL #12}` (alias of `SUBS XZR, Rn, #imm12`).
+pub fn cmp_imm(mut buf: CodeBuffer, size: OperandSize, rn: Gpr, imm12: u16, shift12: bool)
+    requires imm12 < 4096u16
+{
+    subs_imm(mut buf, size, XZR, rn, imm12, shift12)
+}
+
+/// Emit `CMN Rn, #imm12{, LSL #12}` (alias of `ADDS XZR, Rn, #imm12`).
+pub fn cmn_imm(mut buf: CodeBuffer, size: OperandSize, rn: Gpr, imm12: u16, shift12: bool)
+    requires imm12 < 4096u16
+{
+    adds_imm(mut buf, size, XZR, rn, imm12, shift12)
+}
+
+// --- Add / Sub Register ---
+
+/// Emit `ADD Rd, Rn, Rm`.
+pub fn add_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x0B00_0000u32, size, rd, rn, rm))
+}
+
+/// Emit `ADD Rd, Rn, Rm, <shift> #amt` (`shift` must not be `ROR`).
+pub fn add_reg_shifted(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr, shift: ShiftOp, amt: u8)
+    requires !(shift is .ROR) && amt < size.bits()
+{
+    buf.emit32(pack_rrr_shifted(0x0B00_0000u32, size, rd, rn, rm, shift, amt))
+}
+
+/// Emit `ADDS Rd, Rn, Rm`.
+pub fn adds_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x2B00_0000u32, size, rd, rn, rm))
+}
+
+/// Emit `SUB Rd, Rn, Rm`.
+pub fn sub_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x4B00_0000u32, size, rd, rn, rm))
+}
+
+/// Emit `SUBS Rd, Rn, Rm`.
+pub fn subs_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x6B00_0000u32, size, rd, rn, rm))
+}
+
+/// Emit `CMP Rn, Rm` (alias of `SUBS XZR, Rn, Rm`).
+pub fn cmp_reg(mut buf: CodeBuffer, size: OperandSize, rn: Gpr, rm: Gpr) {
+    subs_reg(mut buf, size, XZR, rn, rm)
+}
+
+/// Emit `NEG Rd, Rm` (alias of `SUB Rd, XZR, Rm`).
+pub fn neg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rm: Gpr) {
+    sub_reg(mut buf, size, rd, XZR, rm)
+}
+
+/// Emit `ADC Rd, Rn, Rm`.
+pub fn adc(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x1A00_0000u32, size, rd, rn, rm))
+}
+
+/// Emit `SBC Rd, Rn, Rm`.
+pub fn sbc(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x5A00_0000u32, size, rd, rn, rm))
+}
+
+// --- Logical Register & Moves ---
+
+/// Emit `AND Rd, Rn, Rm`.
+pub fn and_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x0A00_0000u32, size, rd, rn, rm))
+}
+
+/// Emit `BIC Rd, Rn, Rm` (`Rd = Rn & ~Rm`).
+pub fn bic_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x0A20_0000u32, size, rd, rn, rm))
+}
+
+/// Emit `ORR Rd, Rn, Rm`.
+pub fn orr_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x2A00_0000u32, size, rd, rn, rm))
+}
+
+/// Emit `ORN Rd, Rn, Rm` (`Rd = Rn | ~Rm`).
+pub fn orn_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x2A20_0000u32, size, rd, rn, rm))
+}
+
+/// Emit `EOR Rd, Rn, Rm`.
+pub fn eor_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x4A00_0000u32, size, rd, rn, rm))
+}
+
+/// Emit `EON Rd, Rn, Rm` (`Rd = Rn ^ ~Rm`).
+pub fn eon_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x4A20_0000u32, size, rd, rn, rm))
+}
+
+/// Emit `MVN Rd, Rm` (alias of `ORN Rd, XZR, Rm`).
+pub fn mvn(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rm: Gpr) {
+    orn_reg(mut buf, size, rd, XZR, rm)
+}
+
+/// Emit `MOV Rd, Rm` for general-purpose registers (alias of `ORR Rd, XZR, Rm`).
+pub fn mov_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rm: Gpr) {
+    orr_reg(mut buf, size, rd, XZR, rm)
+}
+
+/// Emit `MOV Rd, Rn` to or from `SP` (alias of `ADD Rd, Rn, #0`).
+pub fn mov_sp(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr) {
+    add_imm(mut buf, size, rd, rn, 0u16, false)
+}
+
+// --- Move Wide & 64-bit Constant Materialization ---
+
+/// Emit `MOVZ Rd, #imm16, LSL #(hw * 16)`.
+pub fn movz(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, imm16: u16, hw: u8)
+    requires (size.is_64() && hw < 4u8) || (size.is_32() && hw < 2u8)
+{
+    buf.emit32(pack_mov_wide(0x5280_0000u32, size, rd, imm16, hw))
+}
+
+/// Emit `MOVN Rd, #imm16, LSL #(hw * 16)`.
+pub fn movn(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, imm16: u16, hw: u8)
+    requires (size.is_64() && hw < 4u8) || (size.is_32() && hw < 2u8)
+{
+    buf.emit32(pack_mov_wide(0x1280_0000u32, size, rd, imm16, hw))
+}
+
+/// Emit `MOVK Rd, #imm16, LSL #(hw * 16)`.
+pub fn movk(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, imm16: u16, hw: u8)
+    requires (size.is_64() && hw < 4u8) || (size.is_32() && hw < 2u8)
+{
+    buf.emit32(pack_mov_wide(0x7280_0000u32, size, rd, imm16, hw))
+}
+
+priv fn halfword_at(val: u64, hw: u8) -> u16 {
+    let shift = hw.to_u64() * 16u64
+    ((val >> shift) & 0xFFFFu64).to_u16()
+}
+
+/// Emit an optimal 1..4 instruction `MOVZ`/`MOVN` + `MOVK` sequence materializing any 64-bit
+/// constant `val` into `rd`.
+pub fn mov_imm64(mut buf: CodeBuffer, rd: Gpr, val: u64) {
+    if val == 0u64 {
+        movz(mut buf, .Size64, rd, 0u16, 0u8)
+        return
+    }
+    if val == 0xFFFF_FFFF_FFFF_FFFFu64 {
+        movn(mut buf, .Size64, rd, 0u16, 0u8)
+        return
+    }
+
+    // If upper 32 bits are zero, 32-bit MOVZ/MOVN/MOVK zero-extends into the full 64-bit Xd.
+    let use_32 = (val >> 32u64) == 0u64
+    let size: OperandSize = if use_32 { .Size32 } else { .Size64 }
+    let num_hws: u8 = if use_32 { 2u8 } else { 4u8 }
+
+    let zero_count: u8 = 0u8
+    let ones_count: u8 = 0u8
+    for i in 0u8..num_hws {
+        let h = halfword_at(val, i)
+        if h == 0u16 {
+            zero_count = zero_count + 1u8
+        } else if h == 0xFFFFu16 {
+            ones_count = ones_count + 1u8
+        }
+    }
+
+    let use_movn = ones_count > zero_count
+    let skip_val: u16 = if use_movn { 0xFFFFu16 } else { 0u16 }
+
+    // If every halfword equals skip_val (e.g. 0x0000_0000_FFFF_FFFF with use_32 & use_movn),
+    // a single `MOVN Wd, #0` produces the exact constant.
+    let emitted = false
+    for i in 0u8..num_hws {
+        let h = halfword_at(val, i)
+        if h != skip_val {
+            if !emitted {
+                if use_movn {
+                    movn(mut buf, size, rd, h ^ 0xFFFFu16, i)
+                } else {
+                    movz(mut buf, size, rd, h, i)
+                }
+                emitted = true
+            } else {
+                movk(mut buf, size, rd, h, i)
+            }
+        }
+    }
+    if !emitted {
+        if use_movn {
+            movn(mut buf, size, rd, 0u16, 0u8)
+        } else {
+            movz(mut buf, size, rd, 0u16, 0u8)
+        }
+    }
+}
+
+// --- Shifts (Register & Immediate) ---
+
+/// Emit `LSL Rd, Rn, Rm` (`LSLV`).
+pub fn lsl_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x1AC0_2000u32, size, rd, rn, rm))
+}
+
+/// Emit `LSR Rd, Rn, Rm` (`LSRV`).
+pub fn lsr_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x1AC0_2400u32, size, rd, rn, rm))
+}
+
+/// Emit `ASR Rd, Rn, Rm` (`ASRV`).
+pub fn asr_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x1AC0_2800u32, size, rd, rn, rm))
+}
+
+/// Emit `ROR Rd, Rn, Rm` (`RORV`).
+pub fn ror_reg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x1AC0_2C00u32, size, rd, rn, rm))
+}
+
+/// Emit `LSL Rd, Rn, #shift` via `UBFM`.
+pub fn lsl_imm(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, shift: u8)
+    requires shift < size.bits()
+{
+    let bits = size.bits()
+    let immr = (bits - shift) % bits
+    let imms = bits - 1u8 - shift
+    buf.emit32(pack_bfm(0b10u32, size, rd, rn, immr, imms))
+}
+
+/// Emit `LSR Rd, Rn, #shift` via `UBFM`.
+pub fn lsr_imm(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, shift: u8)
+    requires shift < size.bits()
+{
+    let imms = size.bits() - 1u8
+    buf.emit32(pack_bfm(0b10u32, size, rd, rn, shift, imms))
+}
+
+/// Emit `ASR Rd, Rn, #shift` via `SBFM`.
+pub fn asr_imm(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, shift: u8)
+    requires shift < size.bits()
+{
+    let imms = size.bits() - 1u8
+    buf.emit32(pack_bfm(0b00u32, size, rd, rn, shift, imms))
+}
+
+@overflow(wrap)
+priv fn pack_extr(size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr, lsb: u8) -> u32 {
+    let sf = size.sf_bit()
+    0x1380_0000u32
+        | (sf << 31u32)
+        | (sf << 22u32)
+        | (rm.bits() << 16u32)
+        | ((lsb.to_u32() & 0x3Fu32) << 10u32)
+        | (rn.bits() << 5u32)
+        | rd.bits()
+}
+
+/// Emit `ROR Rd, Rn, #shift` via `EXTR Rd, Rn, Rn, #shift`.
+pub fn ror_imm(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, shift: u8)
+    requires shift < size.bits()
+{
+    buf.emit32(pack_extr(size, rd, rn, rn, shift))
+}
+
+// --- Sign & Zero Extensions ---
+
+/// Emit `SXTB Rd, Wn` (sign-extend byte to 32-bit or 64-bit via `SBFM`).
+pub fn sxtb(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr) {
+    buf.emit32(pack_bfm(0b00u32, size, rd, rn, 0u8, 7u8))
+}
+
+/// Emit `SXTH Rd, Wn` (sign-extend halfword to 32-bit or 64-bit via `SBFM`).
+pub fn sxth(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr) {
+    buf.emit32(pack_bfm(0b00u32, size, rd, rn, 0u8, 15u8))
+}
+
+/// Emit `SXTW Xd, Wn` (sign-extend 32-bit word to 64-bit via `SBFM`).
+pub fn sxtw(mut buf: CodeBuffer, rd: Gpr, rn: Gpr) {
+    buf.emit32(pack_bfm(0b00u32, .Size64, rd, rn, 0u8, 31u8))
+}
+
+/// Emit `UXTB Wd, Wn` (zero-extend byte via 32-bit `UBFM`, also zeroing upper 32 bits of Xd).
+pub fn uxtb(mut buf: CodeBuffer, rd: Gpr, rn: Gpr) {
+    buf.emit32(pack_bfm(0b10u32, .Size32, rd, rn, 0u8, 7u8))
+}
+
+/// Emit `UXTH Wd, Wn` (zero-extend halfword via 32-bit `UBFM`, also zeroing upper 32 bits of Xd).
+pub fn uxth(mut buf: CodeBuffer, rd: Gpr, rn: Gpr) {
+    buf.emit32(pack_bfm(0b10u32, .Size32, rd, rn, 0u8, 15u8))
+}
+
+// --- Multiply & Divide ---
+
+/// Emit `MADD Rd, Rn, Rm, Ra` (`Rd = Ra + Rn * Rm`).
+pub fn madd(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr, ra: Gpr) {
+    buf.emit32(pack_madd_msub(0x1B00_0000u32, size, rd, rn, rm, ra))
+}
+
+/// Emit `MSUB Rd, Rn, Rm, Ra` (`Rd = Ra - Rn * Rm`).
+pub fn msub(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr, ra: Gpr) {
+    buf.emit32(pack_madd_msub(0x1B00_8000u32, size, rd, rn, rm, ra))
+}
+
+/// Emit `MUL Rd, Rn, Rm` (alias of `MADD Rd, Rn, Rm, XZR`).
+pub fn mul(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    madd(mut buf, size, rd, rn, rm, XZR)
+}
+
+/// Emit `SMULH Xd, Xn, Xm` (signed high 64 bits of 64x64 multiply).
+pub fn smulh(mut buf: CodeBuffer, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x1B40_7C00u32, .Size64, rd, rn, rm))
+}
+
+/// Emit `UMULH Xd, Xn, Xm` (unsigned high 64 bits of 64x64 multiply).
+pub fn umulh(mut buf: CodeBuffer, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x1BC0_7C00u32, .Size64, rd, rn, rm))
+}
+
+/// Emit `UDIV Rd, Rn, Rm`.
+pub fn udiv(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x1AC0_0800u32, size, rd, rn, rm))
+}
+
+/// Emit `SDIV Rd, Rn, Rm`.
+pub fn sdiv(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr) {
+    buf.emit32(pack_rrr(0x1AC0_0C00u32, size, rd, rn, rm))
+}
+
+// --- Conditional Select ---
+
+/// Emit `CSEL Rd, Rn, Rm, cond`.
+pub fn csel(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr, cond: Cond) {
+    buf.emit32(pack_csel(size, rd, rn, rm, cond, 0u32, 0u32))
+}
+
+/// Emit `CSINC Rd, Rn, Rm, cond`.
+pub fn csinc(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr, cond: Cond) {
+    buf.emit32(pack_csel(size, rd, rn, rm, cond, 0u32, 1u32))
+}
+
+/// Emit `CSINV Rd, Rn, Rm, cond`.
+pub fn csinv(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr, cond: Cond) {
+    buf.emit32(pack_csel(size, rd, rn, rm, cond, 1u32, 0u32))
+}
+
+/// Emit `CSNEG Rd, Rn, Rm, cond`.
+pub fn csneg(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr, rm: Gpr, cond: Cond) {
+    buf.emit32(pack_csel(size, rd, rn, rm, cond, 1u32, 1u32))
+}
+
+/// Emit `CSET Rd, cond` (alias of `CSINC Rd, XZR, XZR, invert(cond)`).
+pub fn cset(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, cond: Cond) {
+    csinc(mut buf, size, rd, XZR, XZR, cond.invert())
+}
+
+/// Emit `CSETM Rd, cond` (alias of `CSINV Rd, XZR, XZR, invert(cond)`).
+pub fn csetm(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, cond: Cond) {
+    csinv(mut buf, size, rd, XZR, XZR, cond.invert())
+}
+
+// --- Bit Manipulation ---
+
+/// Emit `RBIT Rd, Rn` (reverse bit order).
+pub fn rbit(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr) {
+    buf.emit32(pack_bit_rr(size, 0b000000u32, rd, rn))
+}
+
+/// Emit `REV16 Rd, Rn` (reverse bytes in each 16-bit halfword).
+pub fn rev16(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr) {
+    buf.emit32(pack_bit_rr(size, 0b000001u32, rd, rn))
+}
+
+/// Emit `REV32 Xd, Xn` (reverse bytes in each 32-bit word of a 64-bit register).
+pub fn rev32(mut buf: CodeBuffer, rd: Gpr, rn: Gpr) {
+    buf.emit32(pack_bit_rr(.Size64, 0b000010u32, rd, rn))
+}
+
+/// Emit `REV Rd, Rn` (reverse all bytes in a 32-bit or 64-bit register).
+pub fn rev(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr) {
+    let opcode = match size {
+        .Size32 => 0b000010u32
+        .Size64 => 0b000011u32
+    }
+    buf.emit32(pack_bit_rr(size, opcode, rd, rn))
+}
+
+/// Emit `CLZ Rd, Rn` (count leading zero bits).
+pub fn clz(mut buf: CodeBuffer, size: OperandSize, rd: Gpr, rn: Gpr) {
+    buf.emit32(pack_bit_rr(size, 0b000100u32, rd, rn))
+}

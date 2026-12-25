@@ -1,0 +1,383 @@
+/// AArch64 (ARMv8-A) architectural registers, operand sizes, condition codes, shifts, and extends.
+namespace branelift_aarch64_asm
+
+/// Operand width for AArch64 integer and scalar floating-point instructions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OperandSize {
+    Size32,
+    Size64,
+}
+
+/// Return the 1-bit `sf` / `ftype[0]` hardware encoding (`0` for 32-bit, `1` for 64-bit).
+pub fn OperandSize.sf_bit(s: OperandSize) -> u32 {
+    match s {
+        .Size32 => 0u32
+        .Size64 => 1u32
+    }
+}
+
+/// Bit width of an `OperandSize` (`32` or `64`).
+pub fn OperandSize.bits(s: OperandSize) -> u8 {
+    match s {
+        .Size32 => 32u8
+        .Size64 => 64u8
+    }
+}
+
+/// Byte width of an `OperandSize` (`4` or `8`).
+pub fn OperandSize.bytes(s: OperandSize) -> u8 {
+    match s {
+        .Size32 => 4u8
+        .Size64 => 8u8
+    }
+}
+
+/// True when `s` is 32-bit (`OperandSize.Size32`).
+pub fn OperandSize.is_32(s: OperandSize) -> bool {
+    s is .Size32
+}
+
+/// True when `s` is 64-bit (`OperandSize.Size64`).
+pub fn OperandSize.is_64(s: OperandSize) -> bool {
+    s is .Size64
+}
+
+/// An AArch64 general-purpose register (`X0` = 0 .. `X30` = 30, `XZR`/`SP` = 31).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Gpr {
+    pub raw: u8
+}
+
+pub const X0: Gpr = Gpr { raw: 0u8 }
+pub const X1: Gpr = Gpr { raw: 1u8 }
+pub const X2: Gpr = Gpr { raw: 2u8 }
+pub const X3: Gpr = Gpr { raw: 3u8 }
+pub const X4: Gpr = Gpr { raw: 4u8 }
+pub const X5: Gpr = Gpr { raw: 5u8 }
+pub const X6: Gpr = Gpr { raw: 6u8 }
+pub const X7: Gpr = Gpr { raw: 7u8 }
+pub const X8: Gpr = Gpr { raw: 8u8 }
+pub const X9: Gpr = Gpr { raw: 9u8 }
+pub const X10: Gpr = Gpr { raw: 10u8 }
+pub const X11: Gpr = Gpr { raw: 11u8 }
+pub const X12: Gpr = Gpr { raw: 12u8 }
+pub const X13: Gpr = Gpr { raw: 13u8 }
+pub const X14: Gpr = Gpr { raw: 14u8 }
+pub const X15: Gpr = Gpr { raw: 15u8 }
+pub const X16: Gpr = Gpr { raw: 16u8 }
+pub const X17: Gpr = Gpr { raw: 17u8 }
+pub const X18: Gpr = Gpr { raw: 18u8 }
+pub const X19: Gpr = Gpr { raw: 19u8 }
+pub const X20: Gpr = Gpr { raw: 20u8 }
+pub const X21: Gpr = Gpr { raw: 21u8 }
+pub const X22: Gpr = Gpr { raw: 22u8 }
+pub const X23: Gpr = Gpr { raw: 23u8 }
+pub const X24: Gpr = Gpr { raw: 24u8 }
+pub const X25: Gpr = Gpr { raw: 25u8 }
+pub const X26: Gpr = Gpr { raw: 26u8 }
+pub const X27: Gpr = Gpr { raw: 27u8 }
+pub const X28: Gpr = Gpr { raw: 28u8 }
+pub const X29: Gpr = Gpr { raw: 29u8 }
+pub const X30: Gpr = Gpr { raw: 30u8 }
+
+/// Frame pointer register (`X29`).
+pub const FP: Gpr = Gpr { raw: 29u8 }
+/// Link register (`X30`).
+pub const LR: Gpr = Gpr { raw: 30u8 }
+/// Zero register (`XZR` / `WZR`, hardware encoding 31).
+pub const XZR: Gpr = Gpr { raw: 31u8 }
+/// Stack pointer register (`SP` / `WSP`, hardware encoding 31).
+pub const SP: Gpr = Gpr { raw: 31u8 }
+
+/// Construct a `Gpr` from its 5-bit hardware encoding (`0..32`).
+pub fn Gpr.from_enc(enc: u8) -> Gpr requires enc < 32u8 {
+    Gpr { raw: enc }
+}
+
+/// 5-bit hardware encoding (`0..31`) of this GPR.
+pub fn Gpr.enc(g: Gpr) -> u8 {
+    g.raw & 31u8
+}
+
+/// 5-bit hardware encoding widened to `u32` for instruction bit-packing.
+pub fn Gpr.bits(g: Gpr) -> u32 {
+    (g.raw & 31u8).to_u32()
+}
+
+/// Standard ARM64 register name at `size`, rendering encoding 31 as `xzr`/`wzr`.
+pub fn Gpr.name(g: Gpr, size: OperandSize) -> str {
+    let enc = g.raw & 31u8
+    if enc == 31u8 {
+        return match size { .Size32 => "wzr", .Size64 => "xzr" }
+    }
+    let prefix = match size { .Size32 => "w", .Size64 => "x" }
+    "$prefix$enc"
+}
+
+/// Standard ARM64 register name at `size`, rendering encoding 31 as `sp`/`wsp`.
+pub fn Gpr.name_sp(g: Gpr, size: OperandSize) -> str {
+    let enc = g.raw & 31u8
+    if enc == 31u8 {
+        return match size { .Size32 => "wsp", .Size64 => "sp" }
+    }
+    let prefix = match size { .Size32 => "w", .Size64 => "x" }
+    "$prefix$enc"
+}
+
+/// An AArch64 floating-point / NEON SIMD vector register (`V0` = 0 .. `V31` = 31).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct VReg {
+    pub raw: u8
+}
+
+pub const V0: VReg = VReg { raw: 0u8 }
+pub const V1: VReg = VReg { raw: 1u8 }
+pub const V2: VReg = VReg { raw: 2u8 }
+pub const V3: VReg = VReg { raw: 3u8 }
+pub const V4: VReg = VReg { raw: 4u8 }
+pub const V5: VReg = VReg { raw: 5u8 }
+pub const V6: VReg = VReg { raw: 6u8 }
+pub const V7: VReg = VReg { raw: 7u8 }
+pub const V8: VReg = VReg { raw: 8u8 }
+pub const V9: VReg = VReg { raw: 9u8 }
+pub const V10: VReg = VReg { raw: 10u8 }
+pub const V11: VReg = VReg { raw: 11u8 }
+pub const V12: VReg = VReg { raw: 12u8 }
+pub const V13: VReg = VReg { raw: 13u8 }
+pub const V14: VReg = VReg { raw: 14u8 }
+pub const V15: VReg = VReg { raw: 15u8 }
+pub const V16: VReg = VReg { raw: 16u8 }
+pub const V17: VReg = VReg { raw: 17u8 }
+pub const V18: VReg = VReg { raw: 18u8 }
+pub const V19: VReg = VReg { raw: 19u8 }
+pub const V20: VReg = VReg { raw: 20u8 }
+pub const V21: VReg = VReg { raw: 21u8 }
+pub const V22: VReg = VReg { raw: 22u8 }
+pub const V23: VReg = VReg { raw: 23u8 }
+pub const V24: VReg = VReg { raw: 24u8 }
+pub const V25: VReg = VReg { raw: 25u8 }
+pub const V26: VReg = VReg { raw: 26u8 }
+pub const V27: VReg = VReg { raw: 27u8 }
+pub const V28: VReg = VReg { raw: 28u8 }
+pub const V29: VReg = VReg { raw: 29u8 }
+pub const V30: VReg = VReg { raw: 30u8 }
+pub const V31: VReg = VReg { raw: 31u8 }
+
+/// Construct a `VReg` from its 5-bit hardware encoding (`0..32`).
+pub fn VReg.from_enc(enc: u8) -> VReg requires enc < 32u8 {
+    VReg { raw: enc }
+}
+
+/// 5-bit hardware encoding (`0..31`) of this vector register.
+pub fn VReg.enc(v: VReg) -> u8 {
+    v.raw & 31u8
+}
+
+/// 5-bit hardware encoding widened to `u32` for instruction bit-packing.
+pub fn VReg.bits(v: VReg) -> u32 {
+    (v.raw & 31u8).to_u32()
+}
+
+/// Standard ARM64 vector register name (`"v0"` .. `"v31"`).
+pub fn VReg.name(v: VReg) -> str {
+    let enc = v.raw & 31u8
+    "v$enc"
+}
+
+/// Standard ARM64 scalar FP register name (`"s0"`/`"d0"` .. `"s31"`/`"d31"`).
+pub fn VReg.scalar_name(v: VReg, size: OperandSize) -> str {
+    let enc = v.raw & 31u8
+    let prefix = match size { .Size32 => "s", .Size64 => "d" }
+    "$prefix$enc"
+}
+
+/// All 16 ARM64 condition codes (`EQ` = 0 .. `NV` = 15).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Cond {
+    /// Equal (`Z == 1`, 0x0).
+    EQ,
+    /// Not equal (`Z == 0`, 0x1).
+    NE,
+    /// Unsigned higher or same / carry set (`C == 1`, 0x2).
+    HS,
+    /// Unsigned lower / carry clear (`C == 0`, 0x3).
+    LO,
+    /// Minus / negative (`N == 1`, 0x4).
+    MI,
+    /// Plus / positive or zero (`N == 0`, 0x5).
+    PL,
+    /// Signed overflow (`V == 1`, 0x6).
+    VS,
+    /// No signed overflow (`V == 0`, 0x7).
+    VC,
+    /// Unsigned higher (`C == 1 && Z == 0`, 0x8).
+    HI,
+    /// Unsigned lower or same (`!(C == 1 && Z == 0)`, 0x9).
+    LS,
+    /// Signed greater than or equal (`N == V`, 0xA).
+    GE,
+    /// Signed less than (`N != V`, 0xB).
+    LT,
+    /// Signed greater than (`Z == 0 && N == V`, 0xC).
+    GT,
+    /// Signed less than or equal (`!(Z == 0 && N == V)`, 0xD).
+    LE,
+    /// Always executed (0xE).
+    AL,
+    /// Always executed / alternate encoding (0xF).
+    NV,
+}
+
+/// 4-bit hardware condition code encoding (`0..15`).
+pub fn Cond.enc(c: Cond) -> u8 {
+    match c {
+        .EQ => 0u8
+        .NE => 1u8
+        .HS => 2u8
+        .LO => 3u8
+        .MI => 4u8
+        .PL => 5u8
+        .VS => 6u8
+        .VC => 7u8
+        .HI => 8u8
+        .LS => 9u8
+        .GE => 10u8
+        .LT => 11u8
+        .GT => 12u8
+        .LE => 13u8
+        .AL => 14u8
+        .NV => 15u8
+    }
+}
+
+/// 4-bit hardware condition code widened to `u32`.
+pub fn Cond.bits(c: Cond) -> u32 {
+    c.enc().to_u32()
+}
+
+/// Construct a `Cond` from its 4-bit hardware encoding (`0..16`).
+pub fn Cond.from_enc(enc: u8) -> Cond requires enc < 16u8 {
+    match enc {
+        0u8 => .EQ
+        1u8 => .NE
+        2u8 => .HS
+        3u8 => .LO
+        4u8 => .MI
+        5u8 => .PL
+        6u8 => .VS
+        7u8 => .VC
+        8u8 => .HI
+        9u8 => .LS
+        10u8 => .GE
+        11u8 => .LT
+        12u8 => .GT
+        13u8 => .LE
+        14u8 => .AL
+        _ => .NV
+    }
+}
+
+/// Invert a condition code (toggles bit 0 of the 4-bit ARM64 encoding).
+pub fn Cond.invert(c: Cond) -> Cond {
+    Cond.from_enc(c.enc() ^ 1u8)
+}
+
+/// Standard ARM64 condition mnemonic for `c`.
+pub fn Cond.mnemonic(c: Cond) -> str {
+    match c {
+        .EQ => "eq"
+        .NE => "ne"
+        .HS => "hs"
+        .LO => "lo"
+        .MI => "mi"
+        .PL => "pl"
+        .VS => "vs"
+        .VC => "vc"
+        .HI => "hi"
+        .LS => "ls"
+        .GE => "ge"
+        .LT => "lt"
+        .GT => "gt"
+        .LE => "le"
+        .AL => "al"
+        .NV => "nv"
+    }
+}
+
+/// Shift operator for shifted-register ALU instructions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShiftOp {
+    /// Logical shift left (`0b00`).
+    LSL,
+    /// Logical shift right (`0b01`).
+    LSR,
+    /// Arithmetic shift right (`0b10`).
+    ASR,
+    /// Rotate right (`0b11`).
+    ROR,
+}
+
+/// 2-bit hardware encoding of a `ShiftOp`.
+pub fn ShiftOp.enc(op: ShiftOp) -> u8 {
+    match op {
+        .LSL => 0u8
+        .LSR => 1u8
+        .ASR => 2u8
+        .ROR => 3u8
+    }
+}
+
+/// 2-bit hardware encoding widened to `u32`.
+pub fn ShiftOp.bits(op: ShiftOp) -> u32 {
+    op.enc().to_u32()
+}
+
+/// Extend operator for extended-register ALU and memory instructions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ExtendOp {
+    /// Unsigned extend byte (`0b000`).
+    UXTB,
+    /// Unsigned extend halfword (`0b001`).
+    UXTH,
+    /// Unsigned extend word (`0b010`).
+    UXTW,
+    /// Unsigned extend doubleword (`0b011`).
+    UXTX,
+    /// Signed extend byte (`0b100`).
+    SXTB,
+    /// Signed extend halfword (`0b101`).
+    SXTH,
+    /// Signed extend word (`0b110`).
+    SXTW,
+    /// Signed extend doubleword (`0b111`).
+    SXTX,
+}
+
+/// 3-bit hardware encoding of an `ExtendOp`.
+pub fn ExtendOp.enc(op: ExtendOp) -> u8 {
+    match op {
+        .UXTB => 0u8
+        .UXTH => 1u8
+        .UXTW => 2u8
+        .UXTX => 3u8
+        .SXTB => 4u8
+        .SXTH => 5u8
+        .SXTW => 6u8
+        .SXTX => 7u8
+    }
+}
+
+/// 3-bit hardware encoding widened to `u32`.
+pub fn ExtendOp.bits(op: ExtendOp) -> u32 {
+    op.enc().to_u32()
+}
+
+/// Width in bits of the source value before extension (`8`, `16`, `32`, or `64`).
+pub fn ExtendOp.from_bits(op: ExtendOp) -> u8 {
+    match op {
+        .UXTB | .SXTB => 8u8
+        .UXTH | .SXTH => 16u8
+        .UXTW | .SXTW => 32u8
+        .UXTX | .SXTX => 64u8
+    }
+}
