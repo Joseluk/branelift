@@ -1,0 +1,198 @@
+/// Dense primary entity table (`PrimaryMap<K, V>`) that allocates sequential `EntityRef` keys.
+namespace branelift_entity
+
+/// A primary mapping `K -> V` backed by a dense `Vec<V>`, allocating sequential entity keys.
+pub struct PrimaryMap<K, V> {
+    priv elems: Vec<V>
+}
+
+/// Creates a new empty `PrimaryMap`.
+@inline
+pub fn PrimaryMap.new<K, V>() -> PrimaryMap<K, V> {
+    PrimaryMap<K, V> { elems: Vec.new<V>() }
+}
+
+/// Creates a new empty `PrimaryMap` with space pre-allocated for `cap` entries.
+@inline
+pub fn PrimaryMap.with_capacity<K, V>(cap: u64) -> PrimaryMap<K, V> {
+    PrimaryMap<K, V> { elems: Vec.with_capacity<V>(cap) }
+}
+
+/// Wraps an existing `Vec<V>` as a `PrimaryMap<K, V>` without copying.
+@inline
+pub fn PrimaryMap.from_vec<K, V>(move elems: Vec<V>) -> PrimaryMap<K, V> {
+    PrimaryMap<K, V> { elems: move elems }
+}
+
+/// Unwraps the underlying `Vec<V>` without copying.
+@inline
+pub fn PrimaryMap.into_vec<K, V>(move m: PrimaryMap<K, V>) -> Vec<V> {
+    let PrimaryMap { elems } = move m
+    elems
+}
+
+/// Returns `true` if `k` refers to an allocated entry in `m`.
+@inline
+pub fn PrimaryMap.is_valid<K: EntityRef, V>(m: PrimaryMap<K, V>, k: K) -> bool {
+    EntityRef.index(k) < m.elems.len()
+}
+
+/// Returns the number of allocated entries in `m`.
+@inline
+pub fn PrimaryMap.len<K, V>(m: PrimaryMap<K, V>) -> u64 {
+    m.elems.len()
+}
+
+/// Returns `true` if `m` contains no entries.
+@inline
+pub fn PrimaryMap.is_empty<K, V>(m: PrimaryMap<K, V>) -> bool {
+    m.elems.is_empty()
+}
+
+/// Returns the key that will be assigned to the next pushed value.
+@inline
+pub fn PrimaryMap.next_key<K: EntityRef, V>(m: PrimaryMap<K, V>) -> K {
+    EntityRef.new(m.elems.len())
+}
+
+/// Appends `v` to `m`, returning its newly allocated key.
+@inline
+pub fn PrimaryMap.push<K: EntityRef, V>(mut m: PrimaryMap<K, V>, move v: V) -> K {
+    let k: K = EntityRef.new(m.elems.len())
+    m.elems.push(move v)
+    k
+}
+
+/// Borrows the value at `k` as `Option<view V>` without copying, or `.None` if out of range.
+@inline
+pub fn PrimaryMap.get_view<K: EntityRef, V>(m: PrimaryMap<K, V>, k: K) -> Option<view V> {
+    m.elems.get_view(EntityRef.index(k))
+}
+
+/// Returns an owned clone of the value at `k`, or fails `std.NotFound` if out of range.
+@inline
+pub fn PrimaryMap.get<K: EntityRef, V: Clone>(m: PrimaryMap<K, V>, k: K) -> V fails { std.NotFound } {
+    m.elems.get(EntityRef.index(k))?
+}
+
+/// Borrows the value at `k` directly as `view V`; traps `bounds_check` if `k` is invalid.
+@inline
+pub fn PrimaryMap.at<K: EntityRef, V>(m: PrimaryMap<K, V>, k: K) -> view V from { m } {
+    m.elems.items.get(EntityRef.index(k))
+}
+
+/// Replaces the value at `k` in place; traps `bounds_check` if `k` is invalid.
+@inline
+pub fn PrimaryMap.set<K: EntityRef, V>(mut m: PrimaryMap<K, V>, k: K, move v: V) {
+    m.elems.items.set(EntityRef.index(k), move v)
+}
+
+/// Replaces the value at `k` in place and returns its previous value; traps `bounds_check` if
+/// `k` is invalid.
+@inline
+pub fn PrimaryMap.replace<K: EntityRef, V: std.Storable>(
+    mut m: PrimaryMap<K, V>,
+    k: K,
+    move v: V,
+) -> V {
+    let idx: u64 = EntityRef.index(k)
+    std.mem.replace<V>(mut m.elems.items[idx], move v)
+}
+
+/// Mutates the value at `k` in place via `f` without cloning; traps `bounds_check` if invalid.
+pub fn PrimaryMap.update<K: EntityRef, V>(
+    mut m: PrimaryMap<K, V>,
+    k: K,
+    f: |mut V| -> () fails E,
+) fails E {
+    let idx: u64 = EntityRef.index(k)
+    f(mut m.elems[idx])?
+}
+
+/// Removes all entries from `m`, retaining allocated capacity for reuse.
+@inline
+pub fn PrimaryMap.clear<K, V>(mut m: PrimaryMap<K, V>) {
+    m.elems.clear()
+}
+
+/// Reserves capacity for at least `additional` more entries.
+@inline
+pub fn PrimaryMap.reserve<K, V>(mut m: PrimaryMap<K, V>, additional: u64) {
+    m.elems.reserve(additional)
+}
+
+/// Returns all values in key order as a borrowed slice with zero allocations.
+@inline
+pub fn PrimaryMap.values_view<K, V>(m: PrimaryMap<K, V>) -> [V] from { m } {
+    m.elems.view_of()
+}
+
+/// Returns a `Vec<K>` containing every valid key in ascending order.
+pub fn PrimaryMap.keys<K: EntityRef, V>(m: PrimaryMap<K, V>) -> Vec<K> {
+    let n: u64 = m.elems.len()
+    let out: Vec<K> = Vec.with_capacity<K>(n)
+    for i: u64 in 0..n {
+        out.push(EntityRef.new(i))
+    }
+    out
+}
+
+/// Returns the last allocated key in `m`, or `.None` if `m` is empty.
+@inline
+pub fn PrimaryMap.last_key<K: EntityRef, V>(m: PrimaryMap<K, V>) -> Option<K> {
+    let n: u64 = m.elems.len()
+    if n == 0u64 {
+        Option<K>.None
+    } else {
+        Option<K>.Some(EntityRef.new(n - 1u64))
+    }
+}
+
+/// Visits every `(key, value)` entry in ascending key order, borrowing each value.
+pub fn PrimaryMap.for_each<K: EntityRef, V>(
+    m: PrimaryMap<K, V>,
+    f: |K, V| -> () fails E,
+) fails E {
+    let vals: [V] = m.elems.view_of()
+    for i: u64 in 0..vals.len {
+        let k: K = EntityRef.new(i)
+        f(k, vals[i])?
+    }
+}
+
+/// Binary searches sorted values using comparator `f` (returning `.Less` if an element is less
+/// than the target, `.Equal` on match, `.Greater` if greater than the target).
+///
+/// Returns `.Ok(k)` on a match, or `.Err(k)` with the key where the target could be inserted
+/// while preserving sorted order.
+pub fn PrimaryMap.binary_search_values_by<K: EntityRef, V>(
+    m: PrimaryMap<K, V>,
+    f: |V| -> std.Ordering fails E,
+) -> Result<K, K> fails E {
+    let vals: [V] = m.elems.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = vals.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        match f(vals[mid])? {
+            std.Ordering.Less => { lo = mid + 1u64 },
+            std.Ordering.Greater => { hi = mid },
+            std.Ordering.Equal => { return Result<K, K>.Ok(EntityRef.new(mid)) },
+        }
+    }
+    Result<K, K>.Err(EntityRef.new(lo))
+}
+
+impl<K, V: Eq> Eq for PrimaryMap<K, V> {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        std.Eq.eq(a.elems, b.elems)
+    }
+}
+
+impl<K, V: Hash> Hash for PrimaryMap<K, V> {
+    @inline
+    fn hash(v: Self) -> u64 {
+        std.Hash.hash(v.elems)
+    }
+}

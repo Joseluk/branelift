@@ -1,0 +1,222 @@
+/// Dense bitvector set (`EntitySet<K>`) keyed by `EntityRef` indices, packed 64 bits per word.
+namespace branelift_entity
+
+/// A set of densely indexed `EntityRef` keys backed by a canonical `Vec<u64>` bitvector.
+///
+/// Invariant: `words` never retains trailing zero words (`words.is_empty()` or its last word is
+/// non-zero), making `is_empty()`, `max()`, `pop()`, and `Eq` fast and canonical.
+pub struct EntitySet<K> {
+    priv words: Vec<u64>
+}
+
+/// Computes the number of 64-bit words required to hold `cap` bits.
+@inline
+priv fn words_for_bits(cap: u64) -> u64 {
+    if cap == 0u64 {
+        0u64
+    } else {
+        ((cap - 1u64) >> 6u64) + 1u64
+    }
+}
+
+/// Drops any trailing zero words in place while retaining backing capacity.
+@inline
+priv fn trim_trailing_zeros(mut words: Vec<u64>) {
+    let keep: u64 = words.len()
+    while keep > 0u64 && words[keep - 1u64] == 0u64 {
+        keep -= 1u64
+    }
+    if keep < words.len() {
+        words.truncate(keep)
+    }
+}
+
+/// Creates a new empty `EntitySet`.
+@inline
+pub fn EntitySet.new<K>() -> EntitySet<K> {
+    EntitySet<K> { words: Vec.new<u64>() }
+}
+
+/// Creates a new empty `EntitySet` with backing capacity reserved for at least `cap` keys.
+@inline
+pub fn EntitySet.with_capacity<K>(cap: u64) -> EntitySet<K> {
+    EntitySet<K> { words: Vec.with_capacity<u64>(words_for_bits(cap)) }
+}
+
+/// Ensures backing capacity is reserved for at least `cap` keys without mutating set membership.
+@inline
+pub fn EntitySet.ensure_capacity<K>(mut s: EntitySet<K>, cap: u64) {
+    let need: u64 = words_for_bits(cap)
+    let cur: u64 = s.words.len()
+    if need > cur {
+        s.words.reserve(need - cur)
+    }
+}
+
+/// Returns `true` if `k` is a member of `s`.
+@inline
+pub fn EntitySet.contains<K: EntityRef>(s: EntitySet<K>, k: K) -> bool {
+    let idx: u64 = EntityRef.index(k)
+    let wi: u64 = idx >> 6u64
+    if wi >= s.words.len() {
+        false
+    } else {
+        (s.words[wi] & (1u64 << (idx & 63u64))) != 0u64
+    }
+}
+
+/// Inserts `k` into `s`, returning `true` if `k` was newly added and `false` if already present.
+pub fn EntitySet.insert<K: EntityRef>(mut s: EntitySet<K>, k: K) -> bool {
+    let idx: u64 = EntityRef.index(k)
+    let wi: u64 = idx >> 6u64
+    let mask: u64 = 1u64 << (idx & 63u64)
+    let cur: u64 = s.words.len()
+    if wi >= cur {
+        let gap: u64 = wi - cur
+        s.words.reserve(gap + 1u64)
+        for _ in 0..gap {
+            s.words.push(0u64)
+        }
+        s.words.push(mask)
+        true
+    } else {
+        let old: u64 = s.words[wi]
+        if (old & mask) != 0u64 {
+            false
+        } else {
+            s.words.items.set(wi, old | mask)
+            true
+        }
+    }
+}
+
+/// Removes `k` from `s`, returning `true` if `k` was previously present.
+pub fn EntitySet.remove<K: EntityRef>(mut s: EntitySet<K>, k: K) -> bool {
+    let idx: u64 = EntityRef.index(k)
+    let wi: u64 = idx >> 6u64
+    let cur: u64 = s.words.len()
+    if wi >= cur {
+        return false
+    }
+    let mask: u64 = 1u64 << (idx & 63u64)
+    let old: u64 = s.words[wi]
+    if (old & mask) == 0u64 {
+        return false
+    }
+    let next: u64 = old & ~mask
+    s.words.items.set(wi, next)
+    if next == 0u64 && wi + 1u64 == cur {
+        trim_trailing_zeros(mut s.words)
+    }
+    true
+}
+
+/// Removes all elements from `s`, retaining allocated capacity for reuse.
+@inline
+pub fn EntitySet.clear<K>(mut s: EntitySet<K>) {
+    s.words.clear()
+}
+
+/// Returns `true` if `s` contains zero elements (`O(1)`).
+@inline
+pub fn EntitySet.is_empty<K>(s: EntitySet<K>) -> bool {
+    s.words.is_empty()
+}
+
+/// Returns the number of elements in `s` (`O(words)` via hardware popcount).
+pub fn EntitySet.len<K>(s: EntitySet<K>) -> u64 {
+    let ws: [u64] = s.words.view_of()
+    let total: u64 = 0u64
+    for i: u64 in 0..ws.len {
+        total += ws[i].popcount()
+    }
+    total
+}
+
+/// Returns the highest-index key present in `s`, or `.None` if `s` is empty (`O(1)`).
+@inline
+pub fn EntitySet.max<K: EntityRef>(s: EntitySet<K>) -> Option<K> {
+    let n: u64 = s.words.len()
+    if n == 0u64 {
+        Option<K>.None
+    } else {
+        let wi: u64 = n - 1u64
+        let w: u64 = s.words[wi]
+        let bit: u64 = 63u64 - w.leading_zeros()
+        Option<K>.Some(EntityRef.new((wi << 6u64) | bit))
+    }
+}
+
+/// Removes and returns the highest-index key present in `s`, or `.None` if empty.
+pub fn EntitySet.pop<K: EntityRef>(mut s: EntitySet<K>) -> Option<K> {
+    let n: u64 = s.words.len()
+    if n == 0u64 {
+        return Option<K>.None
+    }
+    let wi: u64 = n - 1u64
+    let w: u64 = s.words[wi]
+    let bit: u64 = 63u64 - w.leading_zeros()
+    let next: u64 = w & ~(1u64 << bit)
+    s.words.items.set(wi, next)
+    if next == 0u64 {
+        trim_trailing_zeros(mut s.words)
+    }
+    Option<K>.Some(EntityRef.new((wi << 6u64) | bit))
+}
+
+/// Adds every element of `other` into `s` in place (`s |= other`).
+pub fn EntitySet.union_with<K>(mut s: EntitySet<K>, other: EntitySet<K>) {
+    let ov: [u64] = other.words.view_of()
+    let slen: u64 = s.words.len()
+    let olen: u64 = ov.len
+    let common: u64 = if slen < olen { slen } else { olen }
+    for i: u64 in 0..common {
+        s.words.items.set(i, s.words[i] | ov[i])
+    }
+    if olen > slen {
+        s.words.reserve(olen - slen)
+        for i: u64 in slen..olen {
+            s.words.push(ov[i])
+        }
+    }
+}
+
+/// Retains only elements present in both `s` and `other` in place (`s &= other`).
+pub fn EntitySet.intersect_with<K>(mut s: EntitySet<K>, other: EntitySet<K>) {
+    let ov: [u64] = other.words.view_of()
+    let slen: u64 = s.words.len()
+    let olen: u64 = ov.len
+    let common: u64 = if slen < olen { slen } else { olen }
+    if common < slen {
+        s.words.truncate(common)
+    }
+    for i: u64 in 0..common {
+        s.words.items.set(i, s.words[i] & ov[i])
+    }
+    trim_trailing_zeros(mut s.words)
+}
+
+/// Visits every element in `s` in ascending key order.
+pub fn EntitySet.for_each<K: EntityRef>(
+    s: EntitySet<K>,
+    f: |K| -> () fails E,
+) fails E {
+    let ws: [u64] = s.words.view_of()
+    for wi: u64 in 0..ws.len {
+        let w: u64 = ws[wi]
+        let base: u64 = wi << 6u64
+        while w != 0u64 {
+            let bit: u64 = w.trailing_zeros()
+            let k: K = EntityRef.new(base | bit)
+            f(k)?
+            w = w.clear_lowest()
+        }
+    }
+}
+
+impl<K> Eq for EntitySet<K> {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        std.Eq.eq(a.words, b.words)
+    }
+}

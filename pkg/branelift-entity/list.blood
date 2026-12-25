@@ -1,0 +1,495 @@
+/// Compact pooled entity lists (`ListPool<T>` and `EntityList<T>`) using Cranelift's
+/// power-of-two chunk arena and per-size-class intrusive free lists.
+namespace branelift_entity
+
+/// A compact 4-byte handle to a list of `T` stored inside an associated `ListPool<T>`.
+///
+/// `index == 0` represents the empty list without allocating in the pool. Any non-zero `index`
+/// points to the first element in `pool.data`, with the list length stored at `index - 1`.
+@derive(Copy, Eq, Hash, Show)
+pub struct EntityList<T> {
+    priv index: u32
+}
+
+/// A power-of-two chunk arena storing all `EntityList<T>` instances in a single `Vec<T>`, with
+/// per-size-class intrusive free lists for O(1) recycling.
+pub struct ListPool<T> {
+    priv data: Vec<T>
+    priv free: Vec<u64>
+}
+
+/// Maximum list length representable in a 32-bit power-of-two size class (`2^30 - 1`).
+priv const MAX_LIST_LEN: u64 = 0x3FFF_FFFFu64
+
+/// Returns the block size (including the leading length slot) for `sclass`: `4 << sclass`.
+@inline
+priv fn sclass_size(sclass: u8) -> u64 {
+    4u64 << sclass.to_u64()
+}
+
+/// Returns the smallest size class `sc` such that `4 << sc >= len + 1`.
+@inline
+priv fn sclass_for_length(len: u64) -> u8 {
+    assert len <= MAX_LIST_LEN
+    (30u32 - (len.to_u32() | 3u32).leading_zeros()).to_u8()
+}
+
+/// Returns `true` if `len` is the minimum list length of its size class (`4, 8, 16, ...`).
+@inline
+priv fn is_sclass_min_length(len: u64) -> bool {
+    len > 3u64 && (len & (len - 1u64)) == 0u64
+}
+
+/// Reads the length header of `list` from `pool`, or `.None` for the empty (or invalidated) list.
+@inline
+priv fn pool_len_of<T: EntityRef + ReservedValue>(pool: ListPool<T>, list: EntityList<T>) -> Option<u64> {
+    if list.index == 0u32 {
+        return Option<u64>.None
+    }
+    let len_slot: u64 = list.index.to_u64() - 1u64
+    if len_slot >= pool.data.len() {
+        Option<u64>.None
+    } else {
+        Option<u64>.Some(EntityRef.index(pool.data[len_slot]))
+    }
+}
+
+/// Allocates a block of `sclass_size(sclass)` elements, recycling from the free list when available.
+priv fn pool_alloc<T: EntityRef + ReservedValue + Copy>(mut pool: ListPool<T>, sclass: u8) -> u64 {
+    let sc: u64 = sclass.to_u64()
+    if sc < pool.free.len() {
+        let head: u64 = pool.free[sc]
+        if head > 0u64 {
+            pool.free.items.set(sc, EntityRef.index(pool.data[head]))
+            return head - 1u64
+        }
+    }
+    let offset: u64 = pool.data.len()
+    let size: u64 = sclass_size(sclass)
+    let sentinel: T = ReservedValue.reserved_value()
+    pool.data.reserve(size)
+    for _ in 0..size {
+        pool.data.push(sentinel)
+    }
+    offset
+}
+
+/// Returns a block of `sclass` back to its per-size-class intrusive free list.
+priv fn pool_free<T: EntityRef + ReservedValue + Copy>(
+    mut pool: ListPool<T>,
+    block: u64,
+    sclass: u8,
+) {
+    let sc: u64 = sclass.to_u64()
+    if pool.free.len() <= sc {
+        let need: u64 = sc + 1u64 - pool.free.len()
+        pool.free.reserve(need)
+        for _ in 0..need {
+            pool.free.push(0u64)
+        }
+    }
+    pool.data.items.set(block, EntityRef.new(0u64))
+    pool.data.items.set(block + 1u64, EntityRef.new(pool.free[sc]))
+    pool.free.items.set(sc, block + 1u64)
+}
+
+/// Reallocates `block` from `from_sclass` to `to_sclass`, copying `elems_to_copy` slots.
+priv fn pool_realloc<T: EntityRef + ReservedValue + Copy>(
+    mut pool: ListPool<T>,
+    block: u64,
+    from_sclass: u8,
+    to_sclass: u8,
+    elems_to_copy: u64,
+) -> u64 {
+    let new_block: u64 = pool_alloc<T>(mut pool, to_sclass)
+    if elems_to_copy > 0u64 {
+        pool.data.copy_within(new_block, block, elems_to_copy)
+    }
+    pool_free<T>(mut pool, block, from_sclass)
+    new_block
+}
+
+/// Creates a new empty `ListPool`.
+@inline
+pub fn ListPool.new<T>() -> ListPool<T> {
+    ListPool<T> {
+        data: Vec.new<T>(),
+        free: Vec.new<u64>(),
+    }
+}
+
+/// Creates a new empty `ListPool` with `cap` backing elements pre-allocated.
+@inline
+pub fn ListPool.with_capacity<T>(cap: u64) -> ListPool<T> {
+    ListPool<T> {
+        data: Vec.with_capacity<T>(cap),
+        free: Vec.new<u64>(),
+    }
+}
+
+/// Clears all lists in `pool`, retaining backing capacity for fast reuse.
+@inline
+pub fn ListPool.clear<T>(mut pool: ListPool<T>) {
+    pool.data.clear()
+    pool.free.clear()
+}
+
+/// Returns the total number of backing slots currently materialized in `pool`.
+@inline
+pub fn ListPool.data_len<T>(pool: ListPool<T>) -> u64 {
+    pool.data.len()
+}
+
+/// Creates an empty `EntityList<T>` without allocating in any pool.
+@inline
+pub fn EntityList.new<T>() -> EntityList<T> {
+    EntityList<T> { index: 0u32 }
+}
+
+/// Allocates a new `EntityList<T>` in `pool` initialized from `xs`.
+pub fn EntityList.from_slice<T: EntityRef + ReservedValue + Copy>(
+    mut pool: ListPool<T>,
+    xs: [T],
+) -> EntityList<T> {
+    let len: u64 = xs.len
+    if len == 0u64 {
+        return EntityList.new<T>()
+    }
+    let block: u64 = pool_alloc<T>(mut pool, sclass_for_length(len))
+    pool.data.items.set(block, EntityRef.new(len))
+    pool.data.items.copy_from_slice(block + 1u64, xs, 0u64, len)
+    EntityList<T> { index: (block + 1u64).to_u32() }
+}
+
+/// Returns `true` if `list` is empty.
+@inline
+pub fn EntityList.is_empty<T>(list: EntityList<T>) -> bool {
+    list.index == 0u32
+}
+
+/// Returns the number of elements in `list`.
+@inline
+pub fn EntityList.len<T: EntityRef + ReservedValue>(list: EntityList<T>, pool: ListPool<T>) -> u64 {
+    match pool_len_of<T>(pool, list) {
+        .None => 0u64,
+        .Some(n) => n,
+    }
+}
+
+/// Borrows the elements of `list` directly from `pool` as a `[T]` slice with zero allocations.
+@inline
+pub fn EntityList.as_slice<T: EntityRef + ReservedValue>(
+    list: EntityList<T>,
+    pool: ListPool<T>,
+) -> [T] from { pool } {
+    match pool_len_of<T>(pool, list) {
+        .None => pool.data.items.slice(0u64, 0u64),
+        .Some(len) => {
+            let start: u64 = list.index.to_u64()
+            pool.data.items.slice(start, start + len)
+        },
+    }
+}
+
+/// Returns the element at `index`, or `.None` if out of bounds.
+@inline
+pub fn EntityList.get<T: EntityRef + ReservedValue + Copy>(
+    list: EntityList<T>,
+    index: u64,
+    pool: ListPool<T>,
+) -> Option<T> {
+    let s: [T] = list.as_slice(pool)
+    if index < s.len {
+        Option<T>.Some(s[index])
+    } else {
+        Option<T>.None
+    }
+}
+
+/// Returns the first element of `list`, or `.None` if empty.
+@inline
+pub fn EntityList.first<T: EntityRef + ReservedValue + Copy>(
+    list: EntityList<T>,
+    pool: ListPool<T>,
+) -> Option<T> {
+    let s: [T] = list.as_slice(pool)
+    if s.len == 0u64 {
+        Option<T>.None
+    } else {
+        Option<T>.Some(s[0u64])
+    }
+}
+
+/// Returns the last element of `list`, or `.None` if empty.
+@inline
+pub fn EntityList.last<T: EntityRef + ReservedValue + Copy>(
+    list: EntityList<T>,
+    pool: ListPool<T>,
+) -> Option<T> {
+    let s: [T] = list.as_slice(pool)
+    if s.len == 0u64 {
+        Option<T>.None
+    } else {
+        Option<T>.Some(s[s.len - 1u64])
+    }
+}
+
+/// Appends `x` to the end of `list`, reallocating to the next size class when full.
+pub fn EntityList.push<T: EntityRef + ReservedValue + Copy>(
+    mut list: EntityList<T>,
+    move x: T,
+    mut pool: ListPool<T>,
+) {
+    match pool_len_of<T>(pool, list) {
+        .None => {
+            assert list.index == 0u32
+            let block: u64 = pool_alloc<T>(mut pool, sclass_for_length(1u64))
+            pool.data.items.set(block, EntityRef.new(1u64))
+            pool.data.items.set(block + 1u64, x)
+            list.index = (block + 1u64).to_u32()
+        },
+        .Some(len) => {
+            let new_len: u64 = len + 1u64
+            let block: u64 = if is_sclass_min_length(new_len) {
+                let sclass: u8 = sclass_for_length(len)
+                let nb: u64 = pool_realloc<T>(
+                    mut pool,
+                    list.index.to_u64() - 1u64,
+                    sclass,
+                    sclass + 1u8,
+                    len + 1u64,
+                )
+                list.index = (nb + 1u64).to_u32()
+                nb
+            } else {
+                list.index.to_u64() - 1u64
+            }
+            pool.data.items.set(block + new_len, x)
+            pool.data.items.set(block, EntityRef.new(new_len))
+        },
+    }
+}
+
+/// Replaces the element at `index` in place; traps if `index >= len`.
+@inline
+pub fn EntityList.set<T: EntityRef + ReservedValue + Copy>(
+    list: EntityList<T>,
+    index: u64,
+    move x: T,
+    mut pool: ListPool<T>,
+) {
+    let len: u64 = list.len(pool)
+    assert index < len
+    pool.data.items.set(list.index.to_u64() + index, x)
+}
+
+/// Inserts `x` at `index`, shifting elements at `index..len` right by one. Traps if `index > len`.
+pub fn EntityList.insert<T: EntityRef + ReservedValue + Copy>(
+    mut list: EntityList<T>,
+    index: u64,
+    move x: T,
+    mut pool: ListPool<T>,
+) {
+    let old_len: u64 = list.len(pool)
+    assert index <= old_len
+    list.push(move x, mut pool)
+    if index < old_len {
+        let start: u64 = list.index.to_u64()
+        pool.data.copy_within(start + index + 1u64, start + index, old_len - index)
+        pool.data.items.set(start + index, x)
+    }
+}
+
+/// Removes and returns the element at `index`, shifting trailing elements left and shrinking
+/// size classes when appropriate. Traps if `index >= len`.
+pub fn EntityList.remove<T: EntityRef + ReservedValue + Copy>(
+    mut list: EntityList<T>,
+    index: u64,
+    mut pool: ListPool<T>,
+) -> T {
+    let len: u64 = list.len(pool)
+    assert index < len
+    let start: u64 = list.index.to_u64()
+    let removed: T = pool.data[start + index].clone()
+    if len == 1u64 {
+        list.clear(mut pool)
+        return removed
+    }
+    let tail: u64 = len - 1u64 - index
+    if tail > 0u64 {
+        pool.data.copy_within(start + index, start + index + 1u64, tail)
+    }
+    let block: u64 = start - 1u64
+    let next_block: u64 = if is_sclass_min_length(len) {
+        let sclass: u8 = sclass_for_length(len)
+        let nb: u64 = pool_realloc<T>(mut pool, block, sclass, sclass - 1u8, len)
+        list.index = (nb + 1u64).to_u32()
+        nb
+    } else {
+        block
+    }
+    pool.data.items.set(next_block, EntityRef.new(len - 1u64))
+    removed
+}
+
+/// Shortens `list` to at most `new_len` elements, shrinking to a smaller size class if possible.
+pub fn EntityList.truncate<T: EntityRef + ReservedValue + Copy>(
+    mut list: EntityList<T>,
+    new_len: u64,
+    mut pool: ListPool<T>,
+) {
+    if new_len == 0u64 {
+        list.clear(mut pool)
+        return
+    }
+    match pool_len_of<T>(pool, list) {
+        .None => {},
+        .Some(len) => {
+            if len <= new_len {
+                return
+            }
+            let block: u64 = list.index.to_u64() - 1u64
+            let sclass: u8 = sclass_for_length(len)
+            let new_sclass: u8 = sclass_for_length(new_len)
+            let next_block: u64 = if sclass != new_sclass {
+                let nb: u64 = pool_realloc<T>(mut pool, block, sclass, new_sclass, new_len + 1u64)
+                list.index = (nb + 1u64).to_u32()
+                nb
+            } else {
+                block
+            }
+            pool.data.items.set(next_block, EntityRef.new(new_len))
+        },
+    }
+}
+
+/// Removes all elements from `list`, returning its chunk to `pool`'s free list.
+pub fn EntityList.clear<T: EntityRef + ReservedValue + Copy>(
+    mut list: EntityList<T>,
+    mut pool: ListPool<T>,
+) {
+    match pool_len_of<T>(pool, list) {
+        .None => {
+            assert list.index == 0u32
+        },
+        .Some(len) => {
+            pool_free<T>(mut pool, list.index.to_u64() - 1u64, sclass_for_length(len))
+        },
+    }
+    list.index = 0u32
+}
+
+/// Resets `list` to an empty handle and returns the previous handle without freeing its storage.
+@inline
+pub fn EntityList.take<T>(mut list: EntityList<T>) -> EntityList<T> {
+    let prev: EntityList<T> = list
+    list.index = 0u32
+    prev
+}
+
+/// Appends every element of `xs` to `list`, performing at most one reallocation.
+pub fn EntityList.extend_from_slice<T: EntityRef + ReservedValue + Copy>(
+    mut list: EntityList<T>,
+    xs: [T],
+    mut pool: ListPool<T>,
+) {
+    let add: u64 = xs.len
+    if add == 0u64 {
+        return
+    }
+    match pool_len_of<T>(pool, list) {
+        .None => {
+            assert list.index == 0u32
+            let block: u64 = pool_alloc<T>(mut pool, sclass_for_length(add))
+            pool.data.items.set(block, EntityRef.new(add))
+            pool.data.items.copy_from_slice(block + 1u64, xs, 0u64, add)
+            list.index = (block + 1u64).to_u32()
+        },
+        .Some(len) => {
+            let new_len: u64 = len + add
+            let sclass: u8 = sclass_for_length(len)
+            let new_sclass: u8 = sclass_for_length(new_len)
+            let block: u64 = if new_sclass != sclass {
+                let nb: u64 = pool_realloc<T>(
+                    mut pool,
+                    list.index.to_u64() - 1u64,
+                    sclass,
+                    new_sclass,
+                    len + 1u64,
+                )
+                list.index = (nb + 1u64).to_u32()
+                nb
+            } else {
+                list.index.to_u64() - 1u64
+            }
+            pool.data.items.copy_from_slice(block + 1u64 + len, xs, 0u64, add)
+            pool.data.items.set(block, EntityRef.new(new_len))
+        },
+    }
+}
+
+/// Grows `list` to `new_len`, filling newly added slots with `fill`. No-op if `new_len <= len`.
+pub fn EntityList.grow_to<T: EntityRef + ReservedValue + Copy>(
+    mut list: EntityList<T>,
+    new_len: u64,
+    fill: T,
+    mut pool: ListPool<T>,
+) {
+    let old_len: u64 = list.len(pool)
+    if new_len <= old_len {
+        return
+    }
+    let block: u64 = match pool_len_of<T>(pool, list) {
+        .None => {
+            assert list.index == 0u32
+            let nb: u64 = pool_alloc<T>(mut pool, sclass_for_length(new_len))
+            list.index = (nb + 1u64).to_u32()
+            nb
+        },
+        .Some(len) => {
+            let sclass: u8 = sclass_for_length(len)
+            let new_sclass: u8 = sclass_for_length(new_len)
+            if new_sclass != sclass {
+                let nb: u64 = pool_realloc<T>(
+                    mut pool,
+                    list.index.to_u64() - 1u64,
+                    sclass,
+                    new_sclass,
+                    len + 1u64,
+                )
+                list.index = (nb + 1u64).to_u32()
+                nb
+            } else {
+                list.index.to_u64() - 1u64
+            }
+        },
+    }
+    for i: u64 in old_len..new_len {
+        pool.data.items.set(block + 1u64 + i, fill.clone())
+    }
+    pool.data.items.set(block, EntityRef.new(new_len))
+}
+
+/// Allocates an independent copy of `list` inside `pool` so subsequent mutations do not alias.
+pub fn EntityList.deep_clone<T: EntityRef + ReservedValue + Copy>(
+    list: EntityList<T>,
+    mut pool: ListPool<T>,
+) -> EntityList<T> {
+    match pool_len_of<T>(pool, list) {
+        .None => EntityList.new<T>(),
+        .Some(len) => {
+            let src: u64 = list.index.to_u64()
+            let block: u64 = pool_alloc<T>(mut pool, sclass_for_length(len))
+            pool.data.items.set(block, EntityRef.new(len))
+            pool.data.copy_within(block + 1u64, src, len)
+            EntityList<T> { index: (block + 1u64).to_u32() }
+        },
+    }
+}
+
+impl<T: Eq> Eq for ListPool<T> {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        std.Eq.eq(a.data, b.data)
+    }
+}

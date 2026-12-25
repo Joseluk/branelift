@@ -1,0 +1,199 @@
+/// Dense secondary entity map (`SecondaryMap<K, V>`) associating default-backed side data with keys.
+namespace branelift_entity
+
+/// A dense mapping `K -> V` associating secondary information with entity keys.
+///
+/// Unlike `PrimaryMap`, keys are not allocated here; any untouched key reads as `default_val`,
+/// and writing to a key past the current length grows the backing vector with clones of
+/// `default_val`.
+pub struct SecondaryMap<K, V> {
+    priv elems: Vec<V>
+    priv default_val: V
+}
+
+/// Creates a new empty `SecondaryMap` whose untouched entries map to `default_val`.
+@inline
+pub fn SecondaryMap.new<K, V>(move default_val: V) -> SecondaryMap<K, V> {
+    SecondaryMap<K, V> {
+        elems: Vec.new<V>(),
+        default_val: move default_val,
+    }
+}
+
+/// Creates a new empty `SecondaryMap` with space pre-allocated for `cap` entries.
+@inline
+pub fn SecondaryMap.with_capacity<K, V>(cap: u64, move default_val: V) -> SecondaryMap<K, V> {
+    SecondaryMap<K, V> {
+        elems: Vec.with_capacity<V>(cap),
+        default_val: move default_val,
+    }
+}
+
+/// Borrows the value associated with `k` without copying (returns `default_val` if untouched).
+@inline
+pub fn SecondaryMap.get_view<K: EntityRef, V>(m: SecondaryMap<K, V>, k: K) -> view V from { m } {
+    let idx: u64 = EntityRef.index(k)
+    if idx < m.elems.len() {
+        m.elems.items.get(idx)
+    } else {
+        m.default_val
+    }
+}
+
+/// Returns an owned clone of the value associated with `k` (or a clone of `default_val` if untouched).
+@inline
+pub fn SecondaryMap.get_cloned<K: EntityRef, V: Clone>(m: SecondaryMap<K, V>, k: K) -> V {
+    let idx: u64 = EntityRef.index(k)
+    if idx < m.elems.len() {
+        m.elems[idx].clone()
+    } else {
+        m.default_val.clone()
+    }
+}
+
+/// Borrows the map's configured default value.
+@inline
+pub fn SecondaryMap.default_value_view<K, V>(m: SecondaryMap<K, V>) -> view V from { m } {
+    m.default_val
+}
+
+/// Sets the entry for `k` to `v`, auto-growing intermediate slots with clones of `default_val`.
+pub fn SecondaryMap.set<K: EntityRef, V: Clone>(mut m: SecondaryMap<K, V>, k: K, move v: V) {
+    let idx: u64 = EntityRef.index(k)
+    let cur: u64 = m.elems.len()
+    if idx < cur {
+        m.elems.items.set(idx, move v)
+    } else {
+        let gap: u64 = idx - cur
+        m.elems.reserve(gap + 1u64)
+        for _ in 0..gap {
+            m.elems.push(m.default_val.clone())
+        }
+        m.elems.push(move v)
+    }
+}
+
+/// Inserts `v` at `k`, returning `.Some(old)` if `k` was within the current length, or `.None`
+/// if the backing vector had to grow.
+pub fn SecondaryMap.insert<K: EntityRef, V: Clone + std.Storable>(
+    mut m: SecondaryMap<K, V>,
+    k: K,
+    move v: V,
+) -> Option<V> {
+    let idx: u64 = EntityRef.index(k)
+    let cur: u64 = m.elems.len()
+    if idx < cur {
+        let prev: V = std.mem.replace<V>(mut m.elems.items[idx], move v)
+        Option<V>.Some(prev)
+    } else {
+        let gap: u64 = idx - cur
+        m.elems.reserve(gap + 1u64)
+        for _ in 0..gap {
+            m.elems.push(m.default_val.clone())
+        }
+        m.elems.push(move v)
+        Option<V>.None
+    }
+}
+
+/// Removes the entry at `k` by resetting it to a clone of `default_val`, returning the previous
+/// value if `k` was within the current length.
+pub fn SecondaryMap.remove<K: EntityRef, V: Clone + std.Storable>(
+    mut m: SecondaryMap<K, V>,
+    k: K,
+) -> Option<V> {
+    let idx: u64 = EntityRef.index(k)
+    if idx < m.elems.len() {
+        let prev: V = std.mem.replace<V>(mut m.elems.items[idx], m.default_val.clone())
+        Option<V>.Some(prev)
+    } else {
+        Option<V>.None
+    }
+}
+
+/// Resizes the backing table to `len` entries, truncating or extending with clones of `default_val`.
+pub fn SecondaryMap.resize<K, V: Clone>(mut m: SecondaryMap<K, V>, len: u64) {
+    let cur: u64 = m.elems.len()
+    if len < cur {
+        m.elems.truncate(len)
+    } else if len > cur {
+        let add: u64 = len - cur
+        m.elems.reserve(add)
+        for _ in 0..add {
+            m.elems.push(m.default_val.clone())
+        }
+    }
+}
+
+/// Clears all stored entries (every key reverts to `default_val`), keeping allocated capacity.
+@inline
+pub fn SecondaryMap.clear<K, V>(mut m: SecondaryMap<K, V>) {
+    m.elems.clear()
+}
+
+/// Returns the number of materialized slots currently stored in `m`.
+@inline
+pub fn SecondaryMap.len<K, V>(m: SecondaryMap<K, V>) -> u64 {
+    m.elems.len()
+}
+
+/// Returns `true` if `m` currently has zero materialized slots.
+@inline
+pub fn SecondaryMap.is_empty<K, V>(m: SecondaryMap<K, V>) -> bool {
+    m.elems.is_empty()
+}
+
+/// Returns a `Vec<K>` of all materialized keys `0..m.len()` in ascending order.
+pub fn SecondaryMap.keys<K: EntityRef, V>(m: SecondaryMap<K, V>) -> Vec<K> {
+    let n: u64 = m.elems.len()
+    let out: Vec<K> = Vec.with_capacity<K>(n)
+    for i: u64 in 0..n {
+        out.push(EntityRef.new(i))
+    }
+    out
+}
+
+/// Returns all materialized values as a borrowed slice with zero allocations.
+@inline
+pub fn SecondaryMap.values_view<K, V>(m: SecondaryMap<K, V>) -> [V] from { m } {
+    m.elems.view_of()
+}
+
+/// Visits every materialized `(key, value)` entry in ascending key order, borrowing each value.
+pub fn SecondaryMap.for_each<K: EntityRef, V>(
+    m: SecondaryMap<K, V>,
+    f: |K, V| -> () fails E,
+) fails E {
+    let vals: [V] = m.elems.view_of()
+    for i: u64 in 0..vals.len {
+        let k: K = EntityRef.new(i)
+        f(k, vals[i])?
+    }
+}
+
+impl<K, V: Eq> Eq for SecondaryMap<K, V> {
+    fn eq(a: Self, b: Self) -> bool {
+        if !std.Eq.eq(a.default_val, b.default_val) {
+            return false
+        }
+        let av: [V] = a.elems.view_of()
+        let bv: [V] = b.elems.view_of()
+        let common: u64 = if av.len < bv.len { av.len } else { bv.len }
+        for i: u64 in 0..common {
+            if !std.Eq.eq(av[i], bv[i]) {
+                return false
+            }
+        }
+        for i: u64 in common..av.len {
+            if !std.Eq.eq(av[i], a.default_val) {
+                return false
+            }
+        }
+        for i: u64 in common..bv.len {
+            if !std.Eq.eq(bv[i], b.default_val) {
+                return false
+            }
+        }
+        true
+    }
+}

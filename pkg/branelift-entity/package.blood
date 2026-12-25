@@ -1,0 +1,8 @@
+/// `branelift-entity`: densely numbered entity maps, sets, lists, and packed options, ported from `cranelift-entity`.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_entity"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

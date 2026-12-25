@@ -1,0 +1,298 @@
+/// Sparse entity sets (`SparseSet<K>`) and maps (`SparseMap<K, V>`) based on Briggs & Torczon's
+/// sparse-set representation: O(1) lookup, O(1) insert, O(1) swap-remove, and O(1) clear.
+namespace branelift_entity
+
+/// Ensures `sparse` has at least `idx + 1` slots, zero-extending any gap.
+priv fn ensure_sparse_slot(mut sparse: Vec<u32>, idx: u64) {
+    let cur: u64 = sparse.len()
+    if idx >= cur {
+        let add: u64 = idx - cur + 1u64
+        sparse.reserve(add)
+        for _ in 0..add {
+            sparse.push(0u32)
+        }
+    }
+}
+
+/// A sparse set of `EntityRef` keys with O(1) membership, insert, swap-remove, and O(1) clear.
+pub struct SparseSet<K> {
+    priv dense: Vec<K>
+    priv sparse: Vec<u32>
+}
+
+/// Creates a new empty `SparseSet`.
+@inline
+pub fn SparseSet.new<K>() -> SparseSet<K> {
+    SparseSet<K> {
+        dense: Vec.new<K>(),
+        sparse: Vec.new<u32>(),
+    }
+}
+
+/// Creates a new empty `SparseSet` with pre-allocated dense capacity for `cap` keys.
+@inline
+pub fn SparseSet.with_capacity<K>(cap: u64) -> SparseSet<K> {
+    SparseSet<K> {
+        dense: Vec.with_capacity<K>(cap),
+        sparse: Vec.new<u32>(),
+    }
+}
+
+/// Returns the number of keys currently in `s`.
+@inline
+pub fn SparseSet.len<K>(s: SparseSet<K>) -> u64 {
+    s.dense.len()
+}
+
+/// Returns `true` if `s` contains zero keys.
+@inline
+pub fn SparseSet.is_empty<K>(s: SparseSet<K>) -> bool {
+    s.dense.is_empty()
+}
+
+/// Removes all keys from `s` in O(1) time without touching the sparse index array.
+@inline
+pub fn SparseSet.clear<K>(mut s: SparseSet<K>) {
+    s.dense.clear()
+}
+
+/// Returns the dense index of `k` if present in `s`, or `.None`.
+@inline
+priv fn sparse_set_index<K: EntityRef>(s: SparseSet<K>, k: K) -> Option<u64> {
+    let ki: u64 = EntityRef.index(k)
+    if ki >= s.sparse.len() {
+        return Option<u64>.None
+    }
+    let di: u64 = s.sparse[ki].to_u64()
+    if di < s.dense.len() && EntityRef.index(s.dense[di]) == ki {
+        Option<u64>.Some(di)
+    } else {
+        Option<u64>.None
+    }
+}
+
+/// Returns `true` if `k` is currently in `s` (`O(1)`).
+@inline
+pub fn SparseSet.contains<K: EntityRef>(s: SparseSet<K>, k: K) -> bool {
+    sparse_set_index<K>(s, k).is_some()
+}
+
+/// Inserts `k` into `s` (`O(1)`), returning `true` if newly added and `false` if already present.
+pub fn SparseSet.insert<K: EntityRef + Copy>(mut s: SparseSet<K>, k: K) -> bool {
+    if s.contains(k) {
+        return false
+    }
+    let ki: u64 = EntityRef.index(k)
+    let di: u64 = s.dense.len()
+    assert di <= std.u32.MAX_U64
+    s.dense.push(k.clone())
+    ensure_sparse_slot(mut s.sparse, ki)
+    s.sparse.items.set(ki, di.to_u32())
+    true
+}
+
+/// Removes `k` from `s` in O(1) time via swap-remove, returning `true` if `k` was present.
+pub fn SparseSet.remove<K: EntityRef + Copy>(mut s: SparseSet<K>, k: K) -> bool {
+    let .Some(di) = sparse_set_index<K>(s, k) else {
+        return false
+    }
+    let last: K = s.dense.items.pop()
+    if di < s.dense.len() {
+        let moved_ki: u64 = EntityRef.index(last)
+        s.dense.items.set(di, last)
+        s.sparse.items.set(moved_ki, di.to_u32())
+    }
+    true
+}
+
+/// Removes and returns the last key in dense order, or `.None` if `s` is empty.
+@inline
+pub fn SparseSet.pop<K>(mut s: SparseSet<K>) -> Option<K> {
+    s.dense.try_pop()
+}
+
+/// Borrows the contained keys in dense order as a `[K]` slice with zero allocations.
+@inline
+pub fn SparseSet.as_slice<K>(s: SparseSet<K>) -> [K] from { s } {
+    s.dense.view_of()
+}
+
+/// Visits every key in `s` in dense order.
+pub fn SparseSet.for_each<K>(s: SparseSet<K>, f: |K| -> () fails E) fails E {
+    let ks: [K] = s.dense.view_of()
+    for i: u64 in 0..ks.len {
+        f(ks[i])?
+    }
+}
+
+/// A `(key, value)` entry stored inside a `SparseMap<K, V>`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SparseEntry<K, V> {
+    pub key: K
+    pub value: V
+}
+
+/// A sparse mapping `K -> V` storing `(K, V)` pairs in a dense vector indexed by a sparse
+/// `Vec<u32>`. Supports any `V` with O(1) lookup, insert, swap-remove, and O(1) clear.
+pub struct SparseMap<K, V> {
+    priv dense: Vec<SparseEntry<K, V>>
+    priv sparse: Vec<u32>
+}
+
+/// Creates a new empty `SparseMap`.
+@inline
+pub fn SparseMap.new<K, V>() -> SparseMap<K, V> {
+    SparseMap<K, V> {
+        dense: Vec.new<SparseEntry<K, V>>(),
+        sparse: Vec.new<u32>(),
+    }
+}
+
+/// Creates a new empty `SparseMap` with pre-allocated dense capacity for `cap` entries.
+@inline
+pub fn SparseMap.with_capacity<K, V>(cap: u64) -> SparseMap<K, V> {
+    SparseMap<K, V> {
+        dense: Vec.with_capacity<SparseEntry<K, V>>(cap),
+        sparse: Vec.new<u32>(),
+    }
+}
+
+/// Returns the number of entries currently in `m`.
+@inline
+pub fn SparseMap.len<K, V>(m: SparseMap<K, V>) -> u64 {
+    m.dense.len()
+}
+
+/// Returns `true` if `m` contains zero entries.
+@inline
+pub fn SparseMap.is_empty<K, V>(m: SparseMap<K, V>) -> bool {
+    m.dense.is_empty()
+}
+
+/// Removes all entries from `m` in O(1) time without touching the sparse index array.
+@inline
+pub fn SparseMap.clear<K, V>(mut m: SparseMap<K, V>) {
+    m.dense.clear()
+}
+
+/// Returns the dense index of `k` if present in `m`, or `.None`.
+@inline
+priv fn sparse_map_index<K: EntityRef, V>(m: SparseMap<K, V>, k: K) -> Option<u64> {
+    let ki: u64 = EntityRef.index(k)
+    if ki >= m.sparse.len() {
+        return Option<u64>.None
+    }
+    let di: u64 = m.sparse[ki].to_u64()
+    if di < m.dense.len() && EntityRef.index(m.dense[di].key) == ki {
+        Option<u64>.Some(di)
+    } else {
+        Option<u64>.None
+    }
+}
+
+/// Returns `true` if `m` contains an entry for `k` (`O(1)`).
+@inline
+pub fn SparseMap.contains_key<K: EntityRef, V>(m: SparseMap<K, V>, k: K) -> bool {
+    sparse_map_index<K, V>(m, k).is_some()
+}
+
+/// Borrows the value associated with `k` as `Option<view V>` without copying, or `.None`.
+@inline
+pub fn SparseMap.get_view<K: EntityRef, V>(m: SparseMap<K, V>, k: K) -> Option<view V> from { m } {
+    match sparse_map_index<K, V>(m, k) {
+        .None => Option<view V>.None,
+        .Some(di) => Option<view V>.Some(m.dense.items.get(di).value),
+    }
+}
+
+/// Returns an owned clone of the value associated with `k`, or `.None` if absent.
+@inline
+pub fn SparseMap.get_cloned<K: EntityRef, V: Clone>(m: SparseMap<K, V>, k: K) -> Option<V> {
+    match sparse_map_index<K, V>(m, k) {
+        .None => Option<V>.None,
+        .Some(di) => Option<V>.Some(m.dense[di].value.clone()),
+    }
+}
+
+/// Returns an owned clone of the value associated with `k`, or fails `std.NotFound`.
+@inline
+pub fn SparseMap.get<K: EntityRef, V: Clone>(
+    m: SparseMap<K, V>,
+    k: K,
+) -> V fails { std.NotFound } {
+    match sparse_map_index<K, V>(m, k) {
+        .None => fail std.NotFound {},
+        .Some(di) => m.dense[di].value.clone(),
+    }
+}
+
+/// Inserts `(k, v)` into `m` (`O(1)`). Returns `.Some(old)` if `k` was already present, else `.None`.
+pub fn SparseMap.insert<K: EntityRef + Copy, V>(
+    mut m: SparseMap<K, V>,
+    k: K,
+    move v: V,
+) -> Option<V> {
+    match sparse_map_index<K, V>(m, k) {
+        .Some(di) => {
+            let last_idx: u64 = m.dense.len()
+            m.dense.push(SparseEntry<K, V> { key: k.clone(), value: move v })
+            m.dense.swap(di, last_idx)
+            let old: SparseEntry<K, V> = m.dense.items.pop()
+            let SparseEntry { value, .. } = move old
+            Option<V>.Some(value)
+        },
+        .None => {
+            let ki: u64 = EntityRef.index(k)
+            let di: u64 = m.dense.len()
+            assert di <= std.u32.MAX_U64
+            m.dense.push(SparseEntry<K, V> { key: k.clone(), value: move v })
+            ensure_sparse_slot(mut m.sparse, ki)
+            m.sparse.items.set(ki, di.to_u32())
+            Option<V>.None
+        },
+    }
+}
+
+/// Removes the entry for `k` in O(1) time via swap-remove, returning its value if present.
+pub fn SparseMap.remove<K: EntityRef, V>(mut m: SparseMap<K, V>, k: K) -> Option<V> {
+    let .Some(di) = sparse_map_index<K, V>(m, k) else {
+        return Option<V>.None
+    }
+    let last_idx: u64 = m.dense.len() - 1u64
+    if di < last_idx {
+        m.dense.swap(di, last_idx)
+        let moved_ki: u64 = EntityRef.index(m.dense[di].key)
+        m.sparse.items.set(moved_ki, di.to_u32())
+    }
+    let removed: SparseEntry<K, V> = m.dense.items.pop()
+    let SparseEntry { value, .. } = move removed
+    Option<V>.Some(value)
+}
+
+/// Removes and returns the last `(K, V)` entry in dense order, or `.None` if `m` is empty.
+pub fn SparseMap.pop<K, V>(mut m: SparseMap<K, V>) -> Option<(K, V)> {
+    match m.dense.try_pop() {
+        .None => Option<(K, V)>.None,
+        .Some(entry) => {
+            let SparseEntry { key, value } = move entry
+            Option<(K, V)>.Some((key, value))
+        },
+    }
+}
+
+/// Borrows all entries in dense order as a `[SparseEntry<K, V>]` slice with zero allocations.
+@inline
+pub fn SparseMap.entries_view<K, V>(m: SparseMap<K, V>) -> [SparseEntry<K, V>] from { m } {
+    m.dense.view_of()
+}
+
+/// Visits every `(key, value)` entry in dense order, borrowing both key and value.
+pub fn SparseMap.for_each<K, V>(
+    m: SparseMap<K, V>,
+    f: |K, V| -> () fails E,
+) fails E {
+    let es: [SparseEntry<K, V>] = m.dense.view_of()
+    for i: u64 in 0..es.len {
+        f(es[i].key, es[i].value)?
+    }
+}

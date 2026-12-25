@@ -1,0 +1,175 @@
+/// Core entity reference traits (`EntityRef`, `ReservedValue`), compact sentinel-tagged
+/// `PackedOption<T>`, and the reusable 32-bit `EntityKey` type.
+namespace branelift_entity
+
+/// Reserved sentinel value for 32-bit entity references (`0xFFFF_FFFF`).
+pub const RESERVED_U32: u32 = 0xFFFF_FFFFu32
+
+/// A small integer index wrapper usable as a key in `PrimaryMap`, `SecondaryMap`, `EntitySet`,
+/// `SparseSet`, `SparseMap`, and `EntityList`.
+pub trait EntityRef {
+    fn new(index: u64) -> Self from {}
+    fn index(x: Self) -> u64
+}
+
+/// Types that reserve one sentinel bit pattern so `PackedOption<T>` fits in the same size as `T`.
+pub trait ReservedValue {
+    fn reserved_value() -> Self from {}
+    fn is_reserved_value(x: Self) -> bool
+}
+
+/// Compact representation of `Option<T>` storing a single `T`, using `ReservedValue.reserved_value()`
+/// to encode `None`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct PackedOption<T> {
+    priv raw: T
+}
+
+/// Creates a `PackedOption<T>` representing `None`.
+@inline
+pub fn PackedOption.none<T: ReservedValue>() -> PackedOption<T> {
+    PackedOption<T> { raw: ReservedValue.reserved_value() }
+}
+
+/// Wraps a raw `T` directly (reserved value becomes `None`, non-reserved becomes `Some`).
+@inline
+pub fn PackedOption.from_raw<T>(move raw: T) -> PackedOption<T> {
+    PackedOption<T> { raw: move raw }
+}
+
+/// Wraps a non-reserved value `v` as a packed `Some(v)`. Traps if `v` is the reserved sentinel.
+@inline
+pub fn PackedOption.from<T: ReservedValue>(move v: T) -> PackedOption<T> {
+    assert !ReservedValue.is_reserved_value(v)
+    PackedOption<T> { raw: move v }
+}
+
+/// Converts a standard `Option<T>` into a `PackedOption<T>`.
+@inline
+pub fn PackedOption.from_option<T: ReservedValue>(move opt: Option<T>) -> PackedOption<T> {
+    match move opt {
+        .None => PackedOption.none<T>(),
+        .Some(v) => PackedOption.from<T>(move v),
+    }
+}
+
+/// Returns `true` if `p` holds the reserved `None` sentinel.
+@inline
+pub fn PackedOption.is_none<T: ReservedValue>(p: PackedOption<T>) -> bool {
+    ReservedValue.is_reserved_value(p.raw)
+}
+
+/// Returns `true` if `p` holds a non-reserved `Some` value.
+@inline
+pub fn PackedOption.is_some<T: ReservedValue>(p: PackedOption<T>) -> bool {
+    !ReservedValue.is_reserved_value(p.raw)
+}
+
+/// Expands `p` into a standard `Option<T>`.
+@inline
+pub fn PackedOption.expand<T: ReservedValue>(move p: PackedOption<T>) -> Option<T> {
+    if ReservedValue.is_reserved_value(p.raw) {
+        Option<T>.None
+    } else {
+        Option<T>.Some(p.raw)
+    }
+}
+
+/// Unwraps the contained value, trapping if `p` is `None`.
+@inline
+pub fn PackedOption.unwrap<T: ReservedValue>(move p: PackedOption<T>) -> T {
+    assert !ReservedValue.is_reserved_value(p.raw)
+    p.raw
+}
+
+/// Takes the value out of `p`, leaving `PackedOption.none()` in its place.
+@inline
+pub fn PackedOption.take<T: ReservedValue + std.Storable>(mut p: PackedOption<T>) -> Option<T> {
+    let prev: T = std.mem.replace<T>(mut p.raw, ReservedValue.reserved_value())
+    if ReservedValue.is_reserved_value(prev) {
+        Option<T>.None
+    } else {
+        Option<T>.Some(prev)
+    }
+}
+
+/// Applies `f` to the contained value if present, returning `Option<U>`.
+@inline
+pub fn PackedOption.map<T: ReservedValue, U>(
+    move p: PackedOption<T>,
+    f: |move T| -> U fails E,
+) -> Option<U> fails E {
+    if ReservedValue.is_reserved_value(p.raw) {
+        Option<U>.None
+    } else {
+        Option<U>.Some(f(move p.raw)?)
+    }
+}
+
+impl<T: ReservedValue + Show> Show for PackedOption<T> {
+    fn show(x: Self, mut s: str) {
+        if ReservedValue.is_reserved_value(x.raw) {
+            s.push("None")
+        } else {
+            s.push("Some(")
+            std.Show.show(x.raw, mut s)
+            s.push(")")
+        }
+    }
+}
+
+/// Reusable 32-bit entity reference key, reserving `RESERVED_U32` (`0xFFFF_FFFF`) as its sentinel.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EntityKey {
+    pub raw: u32
+}
+
+impl EntityRef for EntityKey {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < RESERVED_U32.to_u64()
+        EntityKey { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl ReservedValue for EntityKey {
+    @inline
+    fn reserved_value() -> Self {
+        EntityKey { raw: RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == RESERVED_U32
+    }
+}
+
+/// Creates an `EntityKey` from a non-reserved `u32` index. Traps if `x == RESERVED_U32`.
+@inline
+pub fn EntityKey.from_u32(x: u32) -> EntityKey {
+    assert x < RESERVED_U32
+    EntityKey { raw: x }
+}
+
+/// Returns the underlying `u32` index of `k`.
+@inline
+pub fn EntityKey.as_u32(k: EntityKey) -> u32 {
+    k.raw
+}
+
+/// Creates an `EntityKey` from raw bit encoding (including the reserved sentinel).
+@inline
+pub fn EntityKey.from_bits(x: u32) -> EntityKey {
+    EntityKey { raw: x }
+}
+
+/// Returns the opaque raw `u32` bit encoding of `k`.
+@inline
+pub fn EntityKey.as_bits(k: EntityKey) -> u32 {
+    k.raw
+}

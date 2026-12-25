@@ -1,0 +1,532 @@
+/// Comprehensive unit and edge-case tests for `branelift_entity`.
+namespace branelift_entity
+
+/// Custom 32-bit entity reference type to verify generic trait polymorphism.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct TestBlock { pub idx: u32 }
+
+impl EntityRef for TestBlock {
+    fn new(index: u64) -> Self {
+        assert index < RESERVED_U32.to_u64()
+        TestBlock { idx: index.to_u32() }
+    }
+    fn index(x: Self) -> u64 { x.idx.to_u64() }
+}
+
+impl ReservedValue for TestBlock {
+    fn reserved_value() -> Self { TestBlock { idx: RESERVED_U32 } }
+    fn is_reserved_value(x: Self) -> bool { x.idx == RESERVED_U32 }
+}
+
+/// Non-Copy sentinel type to verify `PackedOption<T>` works on move-only values.
+@derive(Eq, Show)
+priv struct NonCopyToken { pub id: u32, pub tag: str }
+
+impl ReservedValue for NonCopyToken {
+    fn reserved_value() -> Self { NonCopyToken { id: RESERVED_U32, tag: "" } }
+    fn is_reserved_value(x: Self) -> bool { x.id == RESERVED_U32 }
+}
+
+/// Helper with zero heap allocation budget to verify `EntityList.as_slice` never allocates.
+@budget(max_heap_allocs: 0)
+priv fn sum_list_zero_alloc(list: EntityList<EntityKey>, pool: ListPool<EntityKey>) -> u64 {
+    let s: [EntityKey] = list.as_slice(pool)
+    let acc: u64 = 0u64
+    for i: u64 in 0..s.len { acc += EntityRef.index(s[i]) }
+    acc
+}
+
+test "entity_key basic construction, bits, and sentinel" {
+    let k0: EntityKey = EntityRef.new(0u64)
+    let k42: EntityKey = EntityKey.from_u32(42u32)
+    let k42b: EntityKey = EntityRef.new(42u64)
+    assert EntityRef.index(k0) == 0u64 && EntityKey.as_u32(k42) == 42u32
+    assert EntityRef.index(k42) == 42u64 && k42 == k42b && k0 < k42
+
+    let res: EntityKey = ReservedValue.reserved_value()
+    assert ReservedValue.is_reserved_value(res) && !ReservedValue.is_reserved_value(k0)
+    assert !ReservedValue.is_reserved_value(k42) && EntityKey.as_bits(res) == RESERVED_U32
+    assert ReservedValue.is_reserved_value(EntityKey.from_bits(EntityKey.as_bits(res)))
+}
+
+test "packed_option copy entity sentinel, expand, unwrap, take, map, and size" {
+    assert std.mem.size_of<PackedOption<EntityKey>>() == 4u64
+
+    let none_opt: PackedOption<EntityKey> = PackedOption.none<EntityKey>()
+    assert none_opt.is_none() && !none_opt.is_some() && none_opt.expand().is_none()
+    assert std.text.show(none_opt) == "None"
+
+    let k7: EntityKey = EntityKey.from_u32(7u32)
+    let some_opt: PackedOption<EntityKey> = PackedOption.from<EntityKey>(k7)
+    assert some_opt.is_some() && !some_opt.is_none() && some_opt.unwrap() == k7
+    assert some_opt.expand() == Option<EntityKey>.Some(k7)
+    assert some_opt == PackedOption.from_option<EntityKey>(Option<EntityKey>.Some(k7))
+    assert none_opt == PackedOption.from_option<EntityKey>(Option<EntityKey>.None)
+
+    assert some_opt.map { move x => EntityRef.index(x) * 2u64 } == Option<u64>.Some(14u64)
+    assert none_opt.map { move x => EntityRef.index(x) * 2u64 }.is_none()
+
+    let slot: PackedOption<EntityKey> = PackedOption.from<EntityKey>(k7)
+    assert slot.take() == Option<EntityKey>.Some(k7)
+    assert slot.is_none() && slot.take().is_none()
+    assert PackedOption.from_raw<EntityKey>(ReservedValue.reserved_value()).is_none()
+}
+
+test "packed_option supports non-copy reserved values" {
+    let slot: PackedOption<NonCopyToken> = PackedOption.from<NonCopyToken>(
+        NonCopyToken { id: 9u32, tag: "alpha" },
+    )
+    assert slot.is_some()
+    let taken: Option<NonCopyToken> = slot.take()
+    assert slot.is_none()
+    match move taken {
+        .None => assert false,
+        .Some(tok) => assert tok.id == 9u32 && tok.tag == "alpha",
+    }
+
+    let p2: PackedOption<NonCopyToken> = PackedOption.from<NonCopyToken>(
+        NonCopyToken { id: 3u32, tag: "beta" },
+    )
+    match p2.expand() {
+        .None => assert false,
+        .Some(tok) => assert tok.id == 3u32 && tok.tag == "beta",
+    }
+}
+
+test "primary_map empty, push, access, set, replace, update, clear" {
+    let m: PrimaryMap<EntityKey, str> = PrimaryMap.new<EntityKey, str>()
+    assert m.is_empty() && m.len() == 0u64 && m.last_key().is_none()
+    assert !m.is_valid(EntityKey.from_u32(0u32)) && m.get_view(EntityKey.from_u32(0u32)).is_none()
+    assert m.keys().is_empty() && m.values_view().len == 0u64
+    let miss_ok: bool = try { let _ = m.get(EntityKey.from_u32(0u32))?; false } catch { std.NotFound { .. } => true }
+    assert miss_ok
+
+    m.reserve(8u64)
+    assert m.next_key() == EntityKey.from_u32(0u32)
+    let k0: EntityKey = m.push("zero")
+    let k1: EntityKey = m.push("one")
+    let k2: EntityKey = m.push("two")
+    assert k0 == EntityKey.from_u32(0u32) && k1 == EntityKey.from_u32(1u32) && k2 == EntityKey.from_u32(2u32)
+    assert m.len() == 3u64 && !m.is_empty() && m.is_valid(k0) && m.is_valid(k2)
+    assert !m.is_valid(EntityKey.from_u32(3u32)) && m.next_key() == EntityKey.from_u32(3u32)
+    assert m.last_key() == Option<EntityKey>.Some(k2)
+    assert m.at(k0) == "zero" && m.at(k1) == "one" && m.at(k2) == "two" && m.get(k1)? == "one"
+    match m.get_view(k2) {
+        .None => assert false,
+        .Some(v) => assert v == "two",
+    }
+
+    m.set(k1, "ONE")
+    assert m.at(k1) == "ONE" && m.replace(k1, "uno") == "ONE" && m.at(k1) == "uno"
+    m.update(k0) { mut s => s.push("!") }
+    assert m.at(k0) == "zero!"
+
+    let ks: Vec<EntityKey> = m.keys()
+    assert ks.len() == 3u64 && ks[0u64] == k0 && ks[1u64] == k1 && ks[2u64] == k2
+    let vs: [str] = m.values_view()
+    assert vs.len == 3u64 && vs[0u64] == "zero!" && vs[1u64] == "uno" && vs[2u64] == "two"
+
+    let visited: u64 = 0u64
+    m.for_each { k, v =>
+        if EntityRef.index(k) == 0u64 { assert v == "zero!" }
+        visited += 1u64
+    }
+    assert visited == 3u64
+
+    m.clear()
+    assert m.is_empty() && m.len() == 0u64 && m.last_key().is_none()
+}
+
+test "primary_map binary_search_values_by and custom entity type" {
+    let empty: PrimaryMap<TestBlock, u64> = PrimaryMap.with_capacity<TestBlock, u64>(4u64)
+    assert empty.binary_search_values_by { x => std.Ord.cmp(x, 10u64) } == Result<TestBlock, TestBlock>.Err(TestBlock { idx: 0u32 })
+
+    let m: PrimaryMap<TestBlock, u64> = PrimaryMap.new<TestBlock, u64>()
+    let b0: TestBlock = m.push(10u64)
+    let b1: TestBlock = m.push(20u64)
+    let b2: TestBlock = m.push(30u64)
+    let b3: TestBlock = m.push(40u64)
+    let b4: TestBlock = m.push(50u64)
+
+    assert m.binary_search_values_by { x => std.Ord.cmp(x, 10u64) } == Result<TestBlock, TestBlock>.Ok(b0)
+    assert m.binary_search_values_by { x => std.Ord.cmp(x, 30u64) } == Result<TestBlock, TestBlock>.Ok(b2)
+    assert m.binary_search_values_by { x => std.Ord.cmp(x, 50u64) } == Result<TestBlock, TestBlock>.Ok(b4)
+    assert m.binary_search_values_by { x => std.Ord.cmp(x, 5u64) } == Result<TestBlock, TestBlock>.Err(b0)
+    assert m.binary_search_values_by { x => std.Ord.cmp(x, 25u64) } == Result<TestBlock, TestBlock>.Err(b2)
+    assert m.binary_search_values_by { x => std.Ord.cmp(x, 35u64) } == Result<TestBlock, TestBlock>.Err(b3)
+    assert m.binary_search_values_by { x => std.Ord.cmp(x, 99u64) } == Result<TestBlock, TestBlock>.Err(TestBlock { idx: 5u32 })
+
+    let m2: PrimaryMap<TestBlock, u64> = PrimaryMap.from_vec<TestBlock, u64>([10u64, 20u64, 30u64, 40u64, 50u64])
+    assert m == m2
+    let raw_vec: Vec<u64> = PrimaryMap.into_vec<TestBlock, u64>(move m2)
+    assert raw_vec.len() == 5u64 && raw_vec[1u64] == 20u64 && b1 == TestBlock { idx: 1u32 }
+}
+
+test "secondary_map defaults, auto-grow, resize, insert, remove, and logical eq" {
+    let m: SecondaryMap<EntityKey, i64> = SecondaryMap.new<EntityKey, i64>(-1i64)
+    assert m.is_empty() && m.len() == 0u64 && m.default_value_view() == -1i64
+    assert m.get_view(EntityKey.from_u32(0u32)) == -1i64
+    assert m.get_cloned(EntityKey.from_u32(99u32)) == -1i64
+
+    let k0: EntityKey = EntityKey.from_u32(0u32)
+    let k1: EntityKey = EntityKey.from_u32(1u32)
+    let k2: EntityKey = EntityKey.from_u32(2u32)
+    let k4: EntityKey = EntityKey.from_u32(4u32)
+
+    m.set(k4, 44i64)
+    assert m.len() == 5u64 && !m.is_empty()
+    assert m.get_view(k0) == -1i64 && m.get_view(k1) == -1i64 && m.get_view(k2) == -1i64 && m.get_view(k4) == 44i64
+
+    m.set(k1, 11i64)
+    assert m.get_cloned(k1) == 11i64
+    assert m.insert(k1, 111i64) == Option<i64>.Some(11i64)
+    assert m.insert(EntityKey.from_u32(6u32), 66i64).is_none() && m.len() == 7u64
+    assert m.remove(EntityKey.from_u32(6u32)) == Option<i64>.Some(66i64)
+    assert m.get_view(EntityKey.from_u32(6u32)) == -1i64 && m.remove(EntityKey.from_u32(20u32)).is_none()
+
+    // Logical equality ignores trailing defaults beyond shorter map length.
+    let m2: SecondaryMap<EntityKey, i64> = SecondaryMap.with_capacity<EntityKey, i64>(4u64, -1i64)
+    m2.set(k1, 111i64)
+    m2.set(k4, 44i64)
+    assert m == m2
+
+    m.resize(2u64)
+    assert m.len() == 2u64 && m.get_view(k4) == -1i64 && m.keys().len() == 2u64 && m.values_view().len == 2u64
+    m.resize(5u64)
+    assert m.len() == 5u64 && m.get_view(k4) == -1i64
+    m.clear()
+    assert m.is_empty() && m.get_view(k1) == -1i64
+}
+
+test "secondary_map with non-copy string defaults" {
+    let m: SecondaryMap<EntityKey, str> = SecondaryMap.new<EntityKey, str>("none")
+    let k3: EntityKey = EntityKey.from_u32(3u32)
+    assert m.get_view(k3) == "none"
+    m.set(k3, "assigned")
+    assert m.get_view(EntityKey.from_u32(0u32)) == "none"
+    assert m.get_view(k3) == "assigned" && m.get_cloned(k3) == "assigned"
+}
+
+test "entity_set word boundaries, pop, max, union, intersect, and for_each" {
+    let s: EntitySet<EntityKey> = EntitySet.with_capacity<EntityKey>(128u64)
+    assert s.is_empty() && s.len() == 0u64 && s.max().is_none() && s.pop().is_none()
+    s.ensure_capacity(256u64)
+    assert s.is_empty()
+
+    let boundaries: Vec<u32> = [0u32, 1u32, 62u32, 63u32, 64u32, 65u32, 126u32, 127u32, 128u32, 129u32, 191u32, 192u32]
+    for b in boundaries {
+        assert s.insert(EntityKey.from_u32(b))
+        assert !s.insert(EntityKey.from_u32(b))
+    }
+    assert !s.is_empty() && s.len() == boundaries.len()
+    assert s.max() == Option<EntityKey>.Some(EntityKey.from_u32(192u32))
+    assert !s.contains(EntityKey.from_u32(2u32)) && !s.contains(EntityKey.from_u32(61u32))
+    assert !s.contains(EntityKey.from_u32(193u32)) && !s.contains(EntityKey.from_u32(9999u32))
+
+    let collected: Vec<u32> = []
+    s.for_each { k => collected.push(EntityKey.as_u32(k)) }
+    assert collected == boundaries
+
+    // Removing the highest bit trims trailing zero words and updates max.
+    assert s.remove(EntityKey.from_u32(192u32)) && !s.remove(EntityKey.from_u32(192u32))
+    assert !s.remove(EntityKey.from_u32(500u32))
+    assert s.max() == Option<EntityKey>.Some(EntityKey.from_u32(191u32))
+    assert s.len() == boundaries.len() - 1u64
+
+    // Pop drains strictly in descending order.
+    let prev_max: u64 = 1000u64
+    let popped_count: u64 = 0u64
+    loop () {
+        match s.pop() {
+            .None => break,
+            .Some(k) => {
+                let idx: u64 = EntityRef.index(k)
+                assert idx < prev_max
+                prev_max = idx
+                popped_count += 1u64
+                continue()
+            },
+        }
+    }
+    assert popped_count == boundaries.len() - 1u64 && s.is_empty() && s.len() == 0u64 && s.max().is_none()
+
+    // Union and intersection across different word lengths.
+    let a: EntitySet<EntityKey> = EntitySet.new<EntityKey>()
+    let b: EntitySet<EntityKey> = EntitySet.new<EntityKey>()
+    let _ = a.insert(EntityKey.from_u32(3u32))
+    let _ = a.insert(EntityKey.from_u32(64u32))
+    let _ = a.insert(EntityKey.from_u32(200u32))
+    let _ = b.insert(EntityKey.from_u32(64u32))
+    let _ = b.insert(EntityKey.from_u32(127u32))
+    let _ = b.insert(EntityKey.from_u32(300u32))
+
+    let u: EntitySet<EntityKey> = a.clone()
+    u.union_with(b)
+    assert u.len() == 5u64 && u.contains(EntityKey.from_u32(3u32)) && u.contains(EntityKey.from_u32(64u32))
+    assert u.contains(EntityKey.from_u32(127u32)) && u.contains(EntityKey.from_u32(200u32))
+    assert u.contains(EntityKey.from_u32(300u32)) && u.max() == Option<EntityKey>.Some(EntityKey.from_u32(300u32))
+
+    let inter: EntitySet<EntityKey> = a.clone()
+    inter.intersect_with(b)
+    assert inter.len() == 1u64 && inter.contains(EntityKey.from_u32(64u32))
+    assert inter.max() == Option<EntityKey>.Some(EntityKey.from_u32(64u32))
+
+    // Disjoint intersection trims back to canonical empty.
+    let c: EntitySet<EntityKey> = EntitySet.new<EntityKey>()
+    let _ = c.insert(EntityKey.from_u32(5u32))
+    inter.intersect_with(c)
+    assert inter.is_empty() && inter == EntitySet.new<EntityKey>()
+    u.clear()
+    assert u.is_empty()
+}
+
+test "list_pool and entity_list growth across power-of-two size classes and zero-alloc slice" {
+    assert std.mem.size_of<EntityList<EntityKey>>() == 4u64
+    let pool: ListPool<EntityKey> = ListPool.new<EntityKey>()
+    let list: EntityList<EntityKey> = EntityList.new<EntityKey>()
+    assert list.is_empty() && list.len(pool) == 0u64 && list.as_slice(pool).len == 0u64
+    assert list.get(0u64, pool).is_none() && list.first(pool).is_none() && list.last(pool).is_none()
+    list.clear(mut pool)
+    assert list.is_empty()
+
+    // Grow across size classes 0 (<=3), 1 (<=7), 2 (<=15), 3 (<=31), 4 (<=63).
+    let expected_sum: u64 = 0u64
+    for i: u64 in 0..40 {
+        let k: EntityKey = EntityRef.new(i)
+        list.push(k, mut pool)
+        expected_sum += i
+        assert !list.is_empty() && list.len(pool) == i + 1u64
+        assert list.first(pool) == Option<EntityKey>.Some(EntityRef.new(0u64))
+        assert list.last(pool) == Option<EntityKey>.Some(k)
+        assert list.get(i, pool) == Option<EntityKey>.Some(k) && list.get(i + 1u64, pool).is_none()
+    }
+    assert sum_list_zero_alloc(list, pool) == expected_sum
+
+    let s: [EntityKey] = list.as_slice(pool)
+    assert s.len == 40u64
+    for i: u64 in 0..40 { assert EntityRef.index(s[i]) == i }
+}
+
+test "list_pool free-list reuse across multiple size classes" {
+    let pool: ListPool<EntityKey> = ListPool.new<EntityKey>()
+    let l0: EntityList<EntityKey> = EntityList.new<EntityKey>()
+    let l1: EntityList<EntityKey> = EntityList.new<EntityKey>()
+    let l2: EntityList<EntityKey> = EntityList.new<EntityKey>()
+    let l3: EntityList<EntityKey> = EntityList.new<EntityKey>()
+
+    l0.grow_to(2u64, EntityKey.from_u32(10u32), mut pool)
+    l1.grow_to(5u64, EntityKey.from_u32(20u32), mut pool)
+    l2.grow_to(10u64, EntityKey.from_u32(30u32), mut pool)
+    l3.grow_to(20u64, EntityKey.from_u32(40u32), mut pool)
+    let peak_data_len: u64 = pool.data_len()
+
+    l0.clear(mut pool)
+    l1.clear(mut pool)
+    l2.clear(mut pool)
+    l3.clear(mut pool)
+
+    // Reallocating the same size classes must reuse freed blocks without growing pool.data.
+    for _ in 0..5 {
+        let a0: EntityList<EntityKey> = EntityList.new<EntityKey>()
+        let a1: EntityList<EntityKey> = EntityList.new<EntityKey>()
+        let a2: EntityList<EntityKey> = EntityList.new<EntityKey>()
+        let a3: EntityList<EntityKey> = EntityList.new<EntityKey>()
+        a0.grow_to(3u64, EntityKey.from_u32(1u32), mut pool)
+        a1.grow_to(7u64, EntityKey.from_u32(2u32), mut pool)
+        a2.grow_to(15u64, EntityKey.from_u32(3u32), mut pool)
+        a3.grow_to(31u64, EntityKey.from_u32(4u32), mut pool)
+        assert pool.data_len() == peak_data_len
+        assert a0.len(pool) == 3u64 && a1.len(pool) == 7u64 && a2.len(pool) == 15u64 && a3.len(pool) == 31u64
+        a0.clear(mut pool)
+        a1.clear(mut pool)
+        a2.clear(mut pool)
+        a3.clear(mut pool)
+    }
+
+    pool.clear()
+    assert pool.data_len() == 0u64
+}
+
+test "entity_list from_slice, set, insert, remove, truncate, extend, grow_to, and deep_clone" {
+    let pool: ListPool<EntityKey> = ListPool.with_capacity<EntityKey>(32u64)
+    let k1: EntityKey = EntityKey.from_u32(1u32)
+    let k2: EntityKey = EntityKey.from_u32(2u32)
+    let k3: EntityKey = EntityKey.from_u32(3u32)
+    let k4: EntityKey = EntityKey.from_u32(4u32)
+    let k9: EntityKey = EntityKey.from_u32(9u32)
+
+    let empty_src: Vec<EntityKey> = []
+    assert EntityList.from_slice<EntityKey>(mut pool, empty_src.view_of()).is_empty()
+
+    let init_vec: Vec<EntityKey> = [k1, k2, k3]
+    let list: EntityList<EntityKey> = EntityList.from_slice<EntityKey>(mut pool, init_vec.view_of())
+    assert list.len(pool) == 3u64
+
+    // deep_clone creates an independent copy.
+    let copy_list: EntityList<EntityKey> = list.deep_clone(mut pool)
+    list.set(1u64, k9, mut pool)
+    assert list.get(1u64, pool) == Option<EntityKey>.Some(k9)
+    assert copy_list.get(1u64, pool) == Option<EntityKey>.Some(k2)
+
+    // insert at front and middle (crossing size class 0 -> 1).
+    list.insert(0u64, k4, mut pool)
+    let s1: [EntityKey] = list.as_slice(pool)
+    assert s1.len == 4u64 && s1[0u64] == k4 && s1[1u64] == k1 && s1[2u64] == k9 && s1[3u64] == k3
+
+    list.insert(2u64, k2, mut pool)
+    let s2: [EntityKey] = list.as_slice(pool)
+    assert s2.len == 5u64 && s2[0u64] == k4 && s2[1u64] == k1 && s2[2u64] == k2 && s2[3u64] == k9 && s2[4u64] == k3
+
+    // remove shrinks back across size class boundary 4 -> 3.
+    assert list.remove(3u64, mut pool) == k9 && list.len(pool) == 4u64
+    assert list.remove(0u64, mut pool) == k4 && list.len(pool) == 3u64
+    let s3: [EntityKey] = list.as_slice(pool)
+    assert s3[0u64] == k1 && s3[1u64] == k2 && s3[2u64] == k3
+
+    // extend_from_slice crosses size classes 0 -> 2.
+    let extra: Vec<EntityKey> = [k4, k1, k2, k3, k4, k9]
+    list.extend_from_slice(extra.view_of(), mut pool)
+    assert list.len(pool) == 9u64 && list.last(pool) == Option<EntityKey>.Some(k9)
+
+    // truncate larger is no-op, smaller shrinks across size classes, 0 clears.
+    list.truncate(20u64, mut pool)
+    assert list.len(pool) == 9u64
+    list.truncate(5u64, mut pool)
+    assert list.len(pool) == 5u64
+    list.truncate(2u64, mut pool)
+    let s4: [EntityKey] = list.as_slice(pool)
+    assert s4.len == 2u64 && s4[0u64] == k1 && s4[1u64] == k2
+
+    // grow_to shorter is no-op, longer fills.
+    list.grow_to(1u64, k9, mut pool)
+    assert list.len(pool) == 2u64
+    list.grow_to(6u64, k9, mut pool)
+    assert list.len(pool) == 6u64 && list.get(2u64, pool) == Option<EntityKey>.Some(k9)
+    assert list.get(5u64, pool) == Option<EntityKey>.Some(k9)
+
+    list.truncate(0u64, mut pool)
+    assert list.is_empty() && list.len(pool) == 0u64
+
+    // copy_list remained intact; remove all its elements down to empty, plus take.
+    assert copy_list.len(pool) == 3u64 && copy_list.remove(2u64, mut pool) == k3
+    assert copy_list.remove(0u64, mut pool) == k1 && copy_list.remove(0u64, mut pool) == k2
+    assert copy_list.is_empty() && copy_list.len(pool) == 0u64 && copy_list.deep_clone(mut pool).is_empty()
+
+    let taker: EntityList<EntityKey> = EntityList.new<EntityKey>()
+    taker.insert(0u64, k1, mut pool)
+    taker.insert(1u64, k2, mut pool)
+    let taken: EntityList<EntityKey> = taker.take()
+    assert taker.is_empty() && taken.len(pool) == 2u64
+    assert taken.get(0u64, pool) == Option<EntityKey>.Some(k1) && taken.get(1u64, pool) == Option<EntityKey>.Some(k2)
+    taken.clear(mut pool)
+}
+
+test "sparse_set insert, swap-remove, pop, and O(1) clear stale-index safety" {
+    let s: SparseSet<EntityKey> = SparseSet.with_capacity<EntityKey>(8u64)
+    assert s.is_empty() && s.len() == 0u64
+
+    let k10: EntityKey = EntityKey.from_u32(10u32)
+    let k50: EntityKey = EntityKey.from_u32(50u32)
+    let k99: EntityKey = EntityKey.from_u32(99u32)
+
+    assert s.insert(k50) && !s.insert(k50) && s.insert(k10) && s.insert(k99)
+    assert s.len() == 3u64 && s.contains(k10) && s.contains(k50) && s.contains(k99)
+    assert !s.contains(EntityKey.from_u32(0u32))
+
+    // Remove front entry (k50), swapping k99 into dense[0].
+    assert s.remove(k50) && !s.remove(k50) && s.len() == 2u64
+    assert !s.contains(k50) && s.contains(k10) && s.contains(k99)
+
+    // O(1) clear leaves stale sparse indices that must never false-positive.
+    s.clear()
+    assert s.is_empty() && !s.contains(k10) && !s.contains(k50) && !s.contains(k99)
+
+    // Inserting a new key at dense[0] must not resurrect stale k99 whose sparse[99] == 0.
+    let k7: EntityKey = EntityKey.from_u32(7u32)
+    assert s.insert(k7) && s.contains(k7) && !s.contains(k99) && s.as_slice().len == 1u64
+    assert s.pop() == Option<EntityKey>.Some(k7) && s.pop().is_none()
+}
+
+test "sparse_map insert, overwrite, remove, pop, views, and non-copy values" {
+    let m: SparseMap<EntityKey, str> = SparseMap.with_capacity<EntityKey, str>(8u64)
+    assert m.is_empty() && m.len() == 0u64
+
+    let k0: EntityKey = EntityKey.from_u32(0u32)
+    let k1: EntityKey = EntityKey.from_u32(1u32)
+    let k2: EntityKey = EntityKey.from_u32(2u32)
+    let k3: EntityKey = EntityKey.from_u32(3u32)
+
+    assert m.insert(k2, "foo").is_none() && m.insert(k1, "bar").is_none() && m.insert(k0, "baz").is_none()
+    assert m.len() == 3u64 && m.contains_key(k0) && m.contains_key(k1) && m.contains_key(k2) && !m.contains_key(k3)
+
+    match m.get_view(k1) {
+        .None => assert false,
+        .Some(v) => assert v == "bar",
+    }
+    assert m.get_cloned(k2) == Option<str>.Some("foo") && m.get(k0)? == "baz"
+    let not_found: bool = try { let _ = m.get(k3)?; false } catch { std.NotFound { .. } => true }
+    assert not_found
+
+    // Overwrite returns previous value; swap-remove preserves moved entry's lookup.
+    assert m.insert(k1, "BAR") == Option<str>.Some("bar") && m.len() == 3u64 && m.get(k1)? == "BAR"
+    assert m.remove(k1) == Option<str>.Some("BAR") && m.remove(k1).is_none() && m.len() == 2u64
+    assert !m.contains_key(k1) && m.get(k0)? == "baz" && m.get(k2)? == "foo"
+
+    let count: u64 = 0u64
+    m.for_each { _, _ => count += 1u64 }
+    assert count == 2u64 && m.entries_view().len == 2u64
+    assert m.pop().is_some() && m.len() == 1u64
+    m.clear()
+    assert m.is_empty()
+}
+
+test "sparse_map stress test across insert, overwrite, remove, and clear cycles" {
+    let m: SparseMap<EntityKey, u64> = SparseMap.new<EntityKey, u64>()
+    let oracle: Vec<Option<u64>> = Vec.filled<Option<u64>>(256u64, Option<u64>.None)
+
+    // Cycle 1: insert 120 sparse keys, overwrite half, remove every 3rd.
+    for i: u64 in 0..120 {
+        let raw: u64 = (i * 2u64 + 3u64) % 256u64
+        let val: u64 = i * 17u64 + 1u64
+        assert m.insert(EntityRef.new(raw), val) == oracle[raw]
+        oracle.items.set(raw, Option<u64>.Some(val))
+    }
+    for i: u64 in 0..60 {
+        let raw: u64 = (i * 2u64 + 3u64) % 256u64
+        let val: u64 = i * 100u64 + 5u64
+        assert m.insert(EntityRef.new(raw), val) == oracle[raw]
+        oracle.items.set(raw, Option<u64>.Some(val))
+    }
+    for i: u64 in 0..120 {
+        if i % 3u64 == 0u64 {
+            let raw: u64 = (i * 2u64 + 3u64) % 256u64
+            assert m.remove(EntityRef.new(raw)) == oracle[raw]
+            oracle.items.set(raw, Option<u64>.None)
+        }
+    }
+
+    let expected_len: u64 = 0u64
+    for raw: u64 in 0..256 {
+        assert m.get_cloned(EntityRef.new(raw)) == oracle[raw]
+        if oracle[raw].is_some() { expected_len += 1u64 }
+    }
+    assert m.len() == expected_len
+
+    // O(1) clear and Cycle 2: verify no stale entries leak after clear + re-population.
+    m.clear()
+    for raw: u64 in 0..256 {
+        oracle.items.set(raw, Option<u64>.None)
+        assert !m.contains_key(EntityRef.new(raw))
+    }
+    assert m.is_empty()
+
+    for i: u64 in 0..80 {
+        let raw: u64 = (i * 3u64 + 7u64) % 256u64
+        let val: u64 = raw + 1000u64
+        assert m.insert(EntityRef.new(raw), val) == oracle[raw]
+        oracle.items.set(raw, Option<u64>.Some(val))
+    }
+    for raw: u64 in 0..256 {
+        assert m.get_cloned(EntityRef.new(raw)) == oracle[raw]
+    }
+}
