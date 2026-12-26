@@ -186,7 +186,7 @@ jobs:
   apple:
     name: macOS arm64, macOS x86_64, iOS XCFramework (arm64 + simulator + Catalyst)
     needs: [meta]
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     env:
       TAG: ${{ needs.meta.outputs.tag }}
