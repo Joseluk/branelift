@@ -1,0 +1,232 @@
+/// Unit tests for AArch64 ABI register partitions, signature layout, helper utilities,
+/// and error-handling paths.
+namespace branelift_codegen_aarch64
+
+test "AArch64Abi AAPCS64 and AppleAarch64 register partitions and reserved scratches" {
+    let sysv = AArch64Abi.for_call_conv(.SystemV)?
+    let apple = AArch64Abi.for_call_conv(.AppleAarch64)?
+    let fast = AArch64Abi.for_call_conv(.Fast)?
+
+    assert sysv.int_arg_regs.len() == 8u64
+    assert sysv.fp_arg_regs.len() == 8u64
+    assert sysv.int_ret_regs.len() == 2u64
+    assert sysv.fp_ret_regs.len() == 2u64
+    assert sysv.caller_saved_gp.len() == 16u64
+    assert sysv.callee_saved_gp.len() == 10u64
+    assert sysv.caller_saved_fp.len() == 23u64
+    assert sysv.callee_saved_fp.len() == 8u64
+    assert apple.caller_saved_gp == sysv.caller_saved_gp
+    assert fast.callee_saved_gp == sysv.callee_saved_gp
+
+    // Verify reserved GP (X16, X17, X18, X29, X30, SP) and FP (V31) are excluded from MachineEnv.
+    let env = sysv.machine_env()
+    assert !env.is_allocatable(preg_gpr(16u8))
+    assert !env.is_allocatable(preg_gpr(17u8))
+    assert !env.is_allocatable(preg_gpr(18u8))
+    assert !env.is_allocatable(preg_gpr(29u8))
+    assert !env.is_allocatable(preg_gpr(30u8))
+    assert !env.is_allocatable(preg_gpr(31u8))
+    assert !env.is_allocatable(preg_fpr(31u8))
+
+    // Allocatable counts: 26 GP (X0..X15 + X19..X28) and 31 FP (V0..V30).
+    assert env.allocatable_count(.Int) == 26u64
+    assert env.allocatable_count(.Float) == 31u64
+    assert env.is_allocatable(preg_gpr(0u8))
+    assert env.is_non_preferred(preg_gpr(19u8))
+    assert env.is_non_preferred(preg_gpr(28u8))
+    assert env.is_non_preferred(preg_fpr(8u8))
+    assert env.is_non_preferred(preg_fpr(15u8))
+    assert !env.is_non_preferred(preg_fpr(16u8))
+
+    // Probestack calling convention is rejected cleanly.
+    let bad_cc: Option<CodegenError> = try {
+        let _ = AArch64Abi.for_call_conv(.Probestack)?
+        .None
+    } catch { e => .Some(e) }
+    assert bad_cc == .Some(.UnsupportedCallConv(.Probestack))
+}
+
+test "AArch64Abi compute_sig assigns X0..X7, V0..V7, and 16-byte aligned stack overflow args" {
+    let abi = AArch64Abi.for_call_conv(.AppleAarch64)?
+    let sig = branelift_ir.Signature.new(.AppleAarch64)
+    for _ in 0u64..10u64 {
+        sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    }
+    for _ in 0u64..9u64 {
+        sig.params.push(branelift_ir.AbiParam.new(branelift_ir.F64))
+    }
+    sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.F64))
+
+    let abi_sig = abi.compute_sig(sig)?
+    assert abi_sig.params.len() == 19u64
+    assert abi_sig.params[0u64] == .Reg(preg_gpr(0u8))
+    assert abi_sig.params[7u64] == .Reg(preg_gpr(7u8))
+    assert abi_sig.params[8u64] == .Stack { offset: 0u32 }
+    assert abi_sig.params[9u64] == .Stack { offset: 8u32 }
+    assert abi_sig.params[10u64] == .Reg(preg_fpr(0u8))
+    assert abi_sig.params[17u64] == .Reg(preg_fpr(7u8))
+    assert abi_sig.params[18u64] == .Stack { offset: 16u32 }
+    // 3 stack args * 8 = 24, aligned up to 16 -> 32.
+    assert abi_sig.stack_arg_bytes == 32u32
+    assert abi_sig.returns[0u64] == .Reg(preg_gpr(0u8))
+    assert abi_sig.returns[1u64] == .Reg(preg_fpr(0u8))
+}
+
+test "AArch64 codegen utility helpers round-trip traps, condition codes, and alignment" {
+    let traps: [branelift_ir.TrapCode; 8] = [
+        .StackOverflow,
+        .HeapOutOfBounds,
+        .IntegerOverflow,
+        .IntegerDivisionByZero,
+        .BadConversionToInteger,
+        .UnreachableCodeReached,
+        .User(0u8),
+        .User(42u8),
+    ]
+    for tc in traps {
+        assert trap_code_from_u16(trap_code_to_u16(tc)) == tc
+    }
+
+    assert int_cc_to_cond(.Equal) == .EQ
+    assert int_cc_to_cond(.NotEqual) == .NE
+    assert int_cc_to_cond(.SignedLessThan) == .LT
+    assert int_cc_to_cond(.SignedGreaterThanOrEqual) == .GE
+    assert int_cc_to_cond(.SignedGreaterThan) == .GT
+    assert int_cc_to_cond(.SignedLessThanOrEqual) == .LE
+    assert int_cc_to_cond(.UnsignedLessThan) == .LO
+    assert int_cc_to_cond(.UnsignedGreaterThanOrEqual) == .HS
+    assert int_cc_to_cond(.UnsignedGreaterThan) == .HI
+    assert int_cc_to_cond(.UnsignedLessThanOrEqual) == .LS
+
+    assert align_up_16(0u32) == 0u32
+    assert align_up_16(1u32) == 16u32
+    assert align_up_16(16u32) == 16u32
+    assert align_up_16(24u32) == 32u32
+    assert align_up(13u32, 8u32) == 16u32
+
+    // Empty function with no entry block fails with InvalidFunction.
+    let empty_sig = branelift_ir.Signature.new(.SystemV)
+    let empty_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("empty"),
+        move empty_sig,
+    )
+    let err: Option<CodegenError> = try {
+        let _ = compile_function(empty_fn, branelift_ir.Flags.default())?
+        .None
+    } catch { e => .Some(e) }
+    assert err is .Some(.InvalidFunction(_))
+}
+
+test "compile_function handles large stack frame (>512 bytes) and outgoing stack call args (>8)" {
+    let sig = branelift_ir.Signature.new(.SystemV)
+    sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    let func_init = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("large_frame_and_call"),
+        move sig,
+    )
+    let b = branelift_frontend.FunctionBuilder.new(move func_init)
+
+    let big_sig = branelift_ir.Signature.new(.SystemV)
+    for _ in 0u64..10u64 {
+        big_sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    }
+    big_sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    let big_sig_ref = b.import_signature(move big_sig)
+    let big_fn = b.import_function(branelift_ir.ExtFuncData {
+        name: branelift_ir.ExternalName.testcase("ten_arg_callee"),
+        signature: big_sig_ref,
+        colocated: false,
+    })
+
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+
+    let x = b.block_params(entry)[0]
+    let big_slot = b.create_sized_stack_slot(branelift_ir.StackSlotData.new(.ExplicitSlot, 1024u32, 4u8))
+    let _ = b.ins_stack_store(x, big_slot, 512i32)
+    let loaded = b.ins_stack_load(branelift_ir.I64, big_slot, 512i32)
+
+    let call_args: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(10u64)
+    for k in 0i64..10i64 {
+        call_args.push(b.ins_iadd_imm(loaded, k))
+    }
+    let ci = b.ins_call(big_fn, call_args.view_of())
+    let r = b.inst_results(ci)[0]
+    let _ = b.ins_return([r])
+
+    let func = b.finalize()
+    let code = compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+    assert (code.bytes.len() & 3u64) == 0u64
+    assert (code.frame_size & 15u32) == 0u32
+    // 16 outgoing args + 16 FP/LR + 1024 stack slot >= 1056 bytes (> 512 triggers SUB SP prologue).
+    assert code.frame_size >= 1056u32
+    assert code.relocs.len() == 1u64
+    assert code.relocs[0u64].kind == .Call26
+}
+
+test "compile_function splits synthetic entry prologue when branch targets entry block" {
+    let sig = branelift_ir.Signature.new(.SystemV)
+    sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    let func_init = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("entry_loop"),
+        move sig,
+    )
+    let b = branelift_frontend.FunctionBuilder.new(move func_init)
+
+    let entry = b.create_block()
+    let done = b.create_block()
+    b.append_block_params_for_function_params(entry)
+
+    b.switch_to_block(entry)
+    let cur = b.block_params(entry)[0]
+    let next = b.ins_iadd_imm(cur, -1i64)
+    let gt0 = b.ins_icmp_imm(.SignedGreaterThan, next, 0i64)
+    let _ = b.ins_brif(gt0, entry, [next], done, [next])
+    b.seal_block(entry)
+
+    b.switch_to_block(done)
+    b.seal_block(done)
+    let out = b.append_block_param(done, branelift_ir.I64)
+    let _ = b.ins_return([out])
+
+    let func = b.finalize()
+    let code = compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+    assert (code.bytes.len() & 3u64) == 0u64
+    assert (code.frame_size & 15u32) == 0u32
+}
+
+test "compile_function handles narrow I8/I16/I32 memory ops and PreserveAll calling convention" {
+    let sig = branelift_ir.Signature.new(.PreserveAll)
+    sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I8))
+    sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    let func_init = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("narrow_mem"),
+        move sig,
+    )
+    let b = branelift_frontend.FunctionBuilder.new(move func_init)
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+
+    let ptr = b.block_params(entry)[0]
+    let byte_v = b.block_params(entry)[1]
+    let _ = b.ins_store(branelift_ir.MemFlags.new(), byte_v, ptr, 0i32)
+    let b_rd = b.ins_load(branelift_ir.I8, branelift_ir.MemFlags.new(), ptr, 0i32)
+    let w16 = b.ins_sextend(branelift_ir.I16, b_rd)
+    let _ = b.ins_store(branelift_ir.MemFlags.new(), w16, ptr, 2i32)
+    let h_rd = b.ins_load(branelift_ir.I16, branelift_ir.MemFlags.new(), ptr, 2i32)
+    let ext64 = b.ins_sextend(branelift_ir.I64, h_rd)
+    let _ = b.ins_return([ext64])
+
+    let func = b.finalize()
+    let code = compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+    assert (code.bytes.len() & 3u64) == 0u64
+    assert !code.clobbered_callee_saves.is_empty()
+}

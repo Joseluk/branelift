@@ -1,0 +1,437 @@
+/// Lowering helpers for ternary ops, integer/float comparisons, loads/stores, stack slots,
+/// direct/indirect calls, returns, and jump-table branches.
+namespace branelift_codegen_aarch64
+
+/// Lowers `Select`, `SelectSpectreGuard`, and `Fma`.
+priv fn lower_ternary(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+    op: branelift_ir.Opcode,
+    a0: branelift_ir.Value,
+    a1: branelift_ir.Value,
+    a2: branelift_ir.Value,
+) fails { CodegenError } {
+    let dst = first_result_vreg(mut ctx, func, inst)?
+    match op {
+        .Select | .SelectSpectreGuard => {
+            let cond_v = ctx.vreg_for_value(func, a0)?
+            let true_v = ctx.vreg_for_value(func, a1)?
+            let false_v = ctx.vreg_for_value(func, a2)?
+            let cond_ty = func.dfg.value_type(a0)
+            let val_ty = func.dfg.value_type(a1)
+            let zero = ctx.vcode.alloc_vreg(.Int)
+            ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst: zero, imm: 0u64 })
+            ctx.vcode.blocks[vb].insts.push(.CmpRR {
+                size: type_operand_size(cond_ty)?,
+                bits: int_type_bits(cond_ty)?,
+                signed: false,
+                lhs: cond_v,
+                rhs: zero,
+            })
+            let val_sz = type_operand_size(val_ty)?
+            if type_reg_class(val_ty)? is .Float {
+                ctx.vcode.blocks[vb].insts.push(.FpCsel {
+                    size: val_sz,
+                    cond: .NE,
+                    dst,
+                    if_true: true_v,
+                    if_false: false_v,
+                })
+            } else {
+                ctx.vcode.blocks[vb].insts.push(.Csel {
+                    size: val_sz,
+                    cond: .NE,
+                    dst,
+                    if_true: true_v,
+                    if_false: false_v,
+                })
+            }
+        }
+        .Fma => {
+            let va = ctx.vreg_for_value(func, a0)?
+            let vb_v = ctx.vreg_for_value(func, a1)?
+            let vc = ctx.vreg_for_value(func, a2)?
+            let sz = type_operand_size(func.dfg.value_type(a0))?
+            ctx.vcode.blocks[vb].insts.push(.FpFma { size: sz, dst, a: va, b: vb_v, c: vc })
+        }
+        _ => fail CodegenError.UnsupportedOpcode(op)
+    }
+}
+
+/// Lowers `icmp` into `CmpRR` + `Cset`.
+priv fn lower_icmp(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+    cond: branelift_ir.IntCC,
+    lhs_val: branelift_ir.Value,
+    rhs_val: branelift_ir.Value,
+) fails { CodegenError } {
+    let dst = first_result_vreg(mut ctx, func, inst)?
+    let lhs = ctx.vreg_for_value(func, lhs_val)?
+    let rhs = ctx.vreg_for_value(func, rhs_val)?
+    let ty = func.dfg.value_type(lhs_val)
+    let signed = cond is .SignedLessThan | .SignedGreaterThanOrEqual | .SignedGreaterThan | .SignedLessThanOrEqual
+    ctx.vcode.blocks[vb].insts.push(.CmpRR {
+        size: type_operand_size(ty)?,
+        bits: int_type_bits(ty)?,
+        signed,
+        lhs,
+        rhs,
+    })
+    ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: int_cc_to_cond(cond) })
+}
+
+/// Lowers `icmp_imm` into `MovImm64` + `CmpRR` + `Cset`.
+priv fn lower_icmp_imm(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+    cond: branelift_ir.IntCC,
+    arg_val: branelift_ir.Value,
+    imm: u64,
+) fails { CodegenError } {
+    let dst = first_result_vreg(mut ctx, func, inst)?
+    let lhs = ctx.vreg_for_value(func, arg_val)?
+    let ty = func.dfg.value_type(arg_val)
+    let imm_v = ctx.vcode.alloc_vreg(.Int)
+    ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst: imm_v, imm })
+    let signed = cond is .SignedLessThan | .SignedGreaterThanOrEqual | .SignedGreaterThan | .SignedLessThanOrEqual
+    ctx.vcode.blocks[vb].insts.push(.CmpRR {
+        size: type_operand_size(ty)?,
+        bits: int_type_bits(ty)?,
+        signed,
+        lhs,
+        rhs: imm_v,
+    })
+    ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: int_cc_to_cond(cond) })
+}
+
+/// Lowers `fcmp` into `FpCmp` + `Cset` (or `CsetOr` for `OrderedNotEqual`/`UnorderedOrEqual`).
+priv fn lower_fcmp(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+    cond: branelift_ir.FloatCC,
+    lhs_val: branelift_ir.Value,
+    rhs_val: branelift_ir.Value,
+) fails { CodegenError } {
+    let dst = first_result_vreg(mut ctx, func, inst)?
+    let lhs = ctx.vreg_for_value(func, lhs_val)?
+    let rhs = ctx.vreg_for_value(func, rhs_val)?
+    let sz = type_operand_size(func.dfg.value_type(lhs_val))?
+    ctx.vcode.blocks[vb].insts.push(.FpCmp { size: sz, lhs, rhs })
+
+    match cond {
+        .OrderedNotEqual => ctx.vcode.blocks[vb].insts.push(.CsetOr { dst, cond1: .MI, cond2: .GT })
+        .UnorderedOrEqual => ctx.vcode.blocks[vb].insts.push(.CsetOr { dst, cond1: .EQ, cond2: .VS })
+        .Equal => ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: .EQ })
+        .NotEqual => ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: .NE })
+        .Ordered => ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: .VC })
+        .Unordered => ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: .VS })
+        .LessThan => ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: .MI })
+        .LessThanOrEqual => ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: .LS })
+        .GreaterThan => ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: .GT })
+        .GreaterThanOrEqual => ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: .GE })
+        .UnorderedOrLessThan => ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: .LT })
+        .UnorderedOrLessThanOrEqual => ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: .LE })
+        .UnorderedOrGreaterThan => ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: .HI })
+        .UnorderedOrGreaterThanOrEqual => ctx.vcode.blocks[vb].insts.push(.Cset { dst, cond: .HS })
+    }
+}
+
+/// Maps a scalar IR `Type` to its exact `MemWidth`.
+priv fn mem_width_for_type(ty: branelift_ir.Type) -> MemWidth fails { CodegenError } {
+    if ty == branelift_ir.I8 { return .B8 }
+    if ty == branelift_ir.I16 { return .H16 }
+    if ty == branelift_ir.I32 { return .W32 }
+    if ty == branelift_ir.I64 { return .X64 }
+    if ty == branelift_ir.F32 { return .F32 }
+    if ty == branelift_ir.F64 { return .F64 }
+    fail CodegenError.UnsupportedType(ty)
+}
+
+/// Lowers `load`, `uload8/16/32`, and `sload8/16/32`.
+priv fn lower_load(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+    op: branelift_ir.Opcode,
+    addr_val: branelift_ir.Value,
+    offset: i32,
+) fails { CodegenError } {
+    let dst = first_result_vreg(mut ctx, func, inst)?
+    let base = ctx.vreg_for_value(func, addr_val)?
+    let res_ty = func.dfg.value_type(func.dfg.first_result(inst))
+
+    let (width, signed): (MemWidth, bool) = match op {
+        .Load => (mem_width_for_type(res_ty)?, false)
+        .Uload8 => (.B8, false)
+        .Sload8 => (.B8, true)
+        .Uload16 => (.H16, false)
+        .Sload16 => (.H16, true)
+        .Uload32 => (.W32, false)
+        .Sload32 => (.W32, true)
+        _ => fail CodegenError.UnsupportedOpcode(op)
+    }
+    ctx.vcode.blocks[vb].insts.push(.Load { width, signed, dst, base, offset })
+}
+
+/// Lowers `store`, `istore8`, `istore16`, and `istore32`.
+priv fn lower_store(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    op: branelift_ir.Opcode,
+    val: branelift_ir.Value,
+    addr_val: branelift_ir.Value,
+    offset: i32,
+) fails { CodegenError } {
+    let src = ctx.vreg_for_value(func, val)?
+    let base = ctx.vreg_for_value(func, addr_val)?
+    let width: MemWidth = match op {
+        .Store => mem_width_for_type(func.dfg.value_type(val))?
+        .Istore8 => .B8
+        .Istore16 => .H16
+        .Istore32 => .W32
+        _ => fail CodegenError.UnsupportedOpcode(op)
+    }
+    ctx.vcode.blocks[vb].insts.push(.Store { width, src, base, offset })
+}
+
+/// Lowers `stack_addr` and `stack_load`.
+priv fn lower_stack_load_or_addr(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+    op: branelift_ir.Opcode,
+    stack_slot: branelift_ir.StackSlot,
+    offset: i32,
+) fails { CodegenError } {
+    let dst = first_result_vreg(mut ctx, func, inst)?
+    match op {
+        .StackAddr => {
+            ctx.vcode.blocks[vb].insts.push(.StackAddr {
+                dst,
+                slot: stack_slot.as_u32(),
+                offset,
+            })
+        }
+        .StackLoad => {
+            let res_ty = func.dfg.value_type(func.dfg.first_result(inst))
+            let width = mem_width_for_type(res_ty)?
+            ctx.vcode.blocks[vb].insts.push(.StackLoad {
+                width,
+                signed: false,
+                dst,
+                slot: stack_slot.as_u32(),
+                offset,
+            })
+        }
+        _ => fail CodegenError.UnsupportedOpcode(op)
+    }
+}
+
+/// Lowers direct function call `call func_ref(args...)`.
+priv fn lower_call_direct(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+    func_ref: branelift_ir.FuncRef,
+    args_list: branelift_entity.EntityList<branelift_ir.Value>,
+) fails { CodegenError } {
+    let ext = func.dfg.ext_funcs.at(func_ref)
+    let sig = func.dfg.signatures.at(ext.signature)
+    let callee_abi = ctx.vcode.abi.compute_sig(sig)?
+    if callee_abi.stack_arg_bytes > ctx.vcode.max_outgoing_arg_bytes {
+        ctx.vcode.max_outgoing_arg_bytes = callee_abi.stack_arg_bytes
+    }
+
+    let arg_vals = args_list.as_slice(func.dfg.value_lists)
+    if arg_vals.len != callee_abi.params.len() {
+        fail CodegenError.InvalidFunction("call argument count does not match callee signature")
+    }
+
+    let uses: Vec<(branelift_regalloc.VReg, branelift_regalloc.PReg)> =
+        Vec.new<(branelift_regalloc.VReg, branelift_regalloc.PReg)>()
+    for i in 0u64..arg_vals.len {
+        let vr = ctx.vreg_for_value(func, arg_vals[i])?
+        let ty = func.dfg.value_type(arg_vals[i])
+        match callee_abi.params[i] {
+            .Reg(p) => uses.push((vr, p))
+            .Stack { offset } => {
+                ctx.vcode.blocks[vb].insts.push(.StoreOutgoingArg {
+                    src: vr,
+                    offset,
+                    size: type_operand_size(ty)?,
+                    is_fp: type_reg_class(ty)? is .Float,
+                })
+            }
+        }
+    }
+
+    let defs = collect_call_ret_defs(mut ctx, func, inst, callee_abi)?
+    let clobbers = ctx.vcode.abi.call_clobbers()
+    ctx.vcode.blocks[vb].insts.push(.CallDirect {
+        symbol: func_ref.as_u32(),
+        uses: move uses,
+        defs: move defs,
+        clobbers: move clobbers,
+    })
+}
+
+/// Lowers indirect function call `call_indirect sig_ref, callee(args...)`.
+priv fn lower_call_indirect(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+    sig_ref: branelift_ir.SigRef,
+    args_list: branelift_entity.EntityList<branelift_ir.Value>,
+) fails { CodegenError } {
+    let all_args = args_list.as_slice(func.dfg.value_lists)
+    if all_args.len == 0u64 {
+        fail CodegenError.InvalidFunction("call_indirect missing callee operand")
+    }
+    let callee = ctx.vreg_for_value(func, all_args[0])?
+    let sig = func.dfg.signatures.at(sig_ref)
+    let callee_abi = ctx.vcode.abi.compute_sig(sig)?
+    if callee_abi.stack_arg_bytes > ctx.vcode.max_outgoing_arg_bytes {
+        ctx.vcode.max_outgoing_arg_bytes = callee_abi.stack_arg_bytes
+    }
+    if all_args.len - 1u64 != callee_abi.params.len() {
+        fail CodegenError.InvalidFunction("call_indirect argument count does not match signature")
+    }
+
+    let uses: Vec<(branelift_regalloc.VReg, branelift_regalloc.PReg)> =
+        Vec.new<(branelift_regalloc.VReg, branelift_regalloc.PReg)>()
+    for i in 0u64..callee_abi.params.len() {
+        let arg_val = all_args[i + 1u64]
+        let vr = ctx.vreg_for_value(func, arg_val)?
+        let ty = func.dfg.value_type(arg_val)
+        match callee_abi.params[i] {
+            .Reg(p) => uses.push((vr, p))
+            .Stack { offset } => {
+                ctx.vcode.blocks[vb].insts.push(.StoreOutgoingArg {
+                    src: vr,
+                    offset,
+                    size: type_operand_size(ty)?,
+                    is_fp: type_reg_class(ty)? is .Float,
+                })
+            }
+        }
+    }
+
+    let defs = collect_call_ret_defs(mut ctx, func, inst, callee_abi)?
+    let clobbers = ctx.vcode.abi.call_clobbers()
+    ctx.vcode.blocks[vb].insts.push(.CallIndirect {
+        callee,
+        uses: move uses,
+        defs: move defs,
+        clobbers: move clobbers,
+    })
+}
+
+/// Maps call instruction results onto their fixed ABI return registers.
+priv fn collect_call_ret_defs(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    inst: branelift_ir.Inst,
+    callee_abi: AbiSig,
+) -> Vec<(branelift_regalloc.VReg, branelift_regalloc.PReg)> fails { CodegenError } {
+    let res = func.dfg.inst_results(inst)
+    if res.len != callee_abi.returns.len() {
+        fail CodegenError.InvalidFunction("call result count does not match callee signature")
+    }
+    let defs: Vec<(branelift_regalloc.VReg, branelift_regalloc.PReg)> =
+        Vec.with_capacity<(branelift_regalloc.VReg, branelift_regalloc.PReg)>(res.len)
+    for i in 0u64..res.len {
+        let vr = ctx.vreg_for_value(func, res[i])?
+        match callee_abi.returns[i] {
+            .Reg(p) => defs.push((vr, p))
+            .Stack { .. } => fail CodegenError.InvalidFunction("stack return values unsupported")
+        }
+    }
+    defs
+}
+
+/// Lowers `return values...` onto the function's fixed ABI return registers.
+priv fn lower_return(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    args_list: branelift_entity.EntityList<branelift_ir.Value>,
+) fails { CodegenError } {
+    let vals = args_list.as_slice(func.dfg.value_lists)
+    if vals.len != ctx.func_sig.returns.len() {
+        fail CodegenError.InvalidFunction("return value count does not match function signature")
+    }
+    let uses: Vec<(branelift_regalloc.VReg, branelift_regalloc.PReg)> =
+        Vec.with_capacity<(branelift_regalloc.VReg, branelift_regalloc.PReg)>(vals.len)
+    for i in 0u64..vals.len {
+        let vr = ctx.vreg_for_value(func, vals[i])?
+        match ctx.func_sig.returns[i] {
+            .Reg(p) => uses.push((vr, p))
+            .Stack { .. } => fail CodegenError.InvalidFunction("stack return values unsupported")
+        }
+    }
+    ctx.vcode.blocks[vb].insts.push(.Ret { uses: move uses })
+}
+
+/// Lowers `br_table` into `AArch64Inst.BrTable` and records all outgoing CFG edges.
+priv fn lower_br_table(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    idx_val: branelift_ir.Value,
+    table: branelift_ir.JumpTable,
+) fails { CodegenError } {
+    let idx_raw = ctx.vreg_for_value(func, idx_val)?
+    let idx_ty = func.dfg.value_type(idx_val)
+    let idx = maybe_extend_narrow_int(mut ctx, vb, idx_raw, idx_ty, false)?
+    let sz = type_operand_size(idx_ty)?
+    let jtd = func.jump_tables.at(table)
+
+    let def_b = ctx.vblock_for(func.dfg.block_call_target(jtd.default_block))?
+    let def_args = lower_block_call_args(mut ctx, func, jtd.default_block)?
+    ctx.vcode.blocks[vb].succs.push(def_b)
+    ctx.vcode.blocks[vb].branch_args.push(move def_args)
+
+    let targets: Vec<u32> = Vec.with_capacity<u32>(jtd.targets.len())
+    for bc in jtd.targets {
+        let tb = ctx.vblock_for(func.dfg.block_call_target(bc))?
+        let targs = lower_block_call_args(mut ctx, func, bc)?
+        targets.push(tb)
+        ctx.vcode.blocks[vb].succs.push(tb)
+        ctx.vcode.blocks[vb].branch_args.push(move targs)
+    }
+
+    ctx.vcode.blocks[vb].insts.push(.BrTable {
+        idx,
+        size: sz,
+        default_target: def_b,
+        targets: move targets,
+    })
+}
+
+/// Lowers the SSA arguments carried by a `BlockCall` into `VReg`s.
+priv fn lower_block_call_args(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    bc: branelift_ir.BlockCall,
+) -> Vec<branelift_regalloc.VReg> fails { CodegenError } {
+    let ir_args = func.dfg.block_call_args(bc)
+    let out: Vec<branelift_regalloc.VReg> = Vec.with_capacity<branelift_regalloc.VReg>(ir_args.len)
+    for i in 0u64..ir_args.len {
+        out.push(ctx.vreg_for_value(func, ir_args[i])?)
+    }
+    out
+}

@@ -1,0 +1,589 @@
+/// AArch64 virtual-register machine IR (`AArch64Inst`, `AArch64VCode`), critical-edge splitting,
+/// and `branelift_regalloc.RegAllocFunction` conversion.
+namespace branelift_codegen_aarch64
+
+/// Binary integer ALU operation supported by `AArch64Inst.AluRR`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AluOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Mul,
+    Sdiv,
+    Udiv,
+    Srem,
+    Urem,
+    Lsl,
+    Lsr,
+    Asr,
+    Ror,
+}
+
+/// Integer width-conversion operation supported by `AArch64Inst.ExtR`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ExtOp {
+    Uextend,
+    Sextend,
+    Ireduce,
+}
+
+/// Memory access width and register-bank tag for AArch64 loads and stores.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MemWidth {
+    B8,
+    H16,
+    W32,
+    X64,
+    F32,
+    F64,
+}
+
+/// Scalar floating-point binary operation supported by `AArch64Inst.FpBin`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FpBinOp {
+    Fadd,
+    Fsub,
+    Fmul,
+    Fdiv,
+    Fmin,
+    Fmax,
+}
+
+/// Scalar floating-point rounding operation supported by `AArch64Inst.FpRound`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FpRoundOp {
+    Ceil,
+    Floor,
+    Trunc,
+    Nearest,
+}
+
+/// Scalar floating-point conversion or bitwise reinterpretation op for `AArch64Inst.FpCvt`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FpCvtOp {
+    Fpromote,
+    Fdemote,
+    FcvtFromSint,
+    FcvtFromUint,
+    FcvtToSint,
+    FcvtToUint,
+    Bitcast,
+}
+
+/// Metadata for an explicit stack slot lowered from `branelift_ir.Function.stack_slots`.
+@derive(Copy, Eq, Show)
+pub struct StackSlotInfo {
+    pub size: u32
+    pub align: u32
+}
+
+/// Virtual-register AArch64 machine instruction lowered from Cranelift IR before register allocation.
+@derive(Eq, Show)
+pub enum AArch64Inst {
+    /// Entry-block pseudo-instruction defining incoming register arguments in fixed ABI registers.
+    Args { pub defs: Vec<(branelift_regalloc.VReg, branelift_regalloc.PReg)> },
+    /// Loads an overflow incoming argument from the caller's stack area (`[SP + frame_size + offset]`).
+    LoadIncomingArg {
+        pub dst: branelift_regalloc.VReg,
+        pub offset: u32,
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub is_fp: bool,
+    },
+    /// Stores an overflow outgoing call argument into `[SP + offset]` before a call.
+    StoreOutgoingArg {
+        pub src: branelift_regalloc.VReg,
+        pub offset: u32,
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub is_fp: bool,
+    },
+    /// Function return terminator consuming return values in fixed ABI registers.
+    Ret { pub uses: Vec<(branelift_regalloc.VReg, branelift_regalloc.PReg)> },
+    /// Register-to-register move (`MOV` or `FMOV`).
+    MovRR {
+        pub dst: branelift_regalloc.VReg,
+        pub src: branelift_regalloc.VReg,
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub is_fp: bool,
+    },
+    /// Materializes a 64-bit integer constant via `MOVZ`/`MOVN`/`MOVK`.
+    MovImm64 { pub dst: branelift_regalloc.VReg, pub imm: u64 },
+    /// Materializes an IEEE-754 `f32`/`f64` bit pattern into an FP register.
+    MovFpImm {
+        pub dst: branelift_regalloc.VReg,
+        pub bits: u64,
+        pub size: branelift_aarch64_asm.OperandSize,
+    },
+    /// Materializes the address of an external symbol via `ADRP` + `ADD` (`Adrp21` + `AddLo12` relocs).
+    LoadSymbolAddr { pub dst: branelift_regalloc.VReg, pub symbol: u32, pub addend: i64 },
+    /// Binary integer register-register ALU operation.
+    AluRR {
+        pub op: AluOp,
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub dst: branelift_regalloc.VReg,
+        pub lhs: branelift_regalloc.VReg,
+        pub rhs: branelift_regalloc.VReg,
+    },
+    /// Integer two's-complement negation (`NEG`).
+    Neg {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub dst: branelift_regalloc.VReg,
+        pub src: branelift_regalloc.VReg,
+    },
+    /// Bitwise NOT (`MVN`).
+    Not {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub dst: branelift_regalloc.VReg,
+        pub src: branelift_regalloc.VReg,
+    },
+    /// Count leading zero bits (`CLZ`).
+    Clz {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub dst: branelift_regalloc.VReg,
+        pub src: branelift_regalloc.VReg,
+    },
+    /// Byte-reverse (`REV` / `REV16`).
+    Rev {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub bits: u8,
+        pub dst: branelift_regalloc.VReg,
+        pub src: branelift_regalloc.VReg,
+    },
+    /// Bit-reverse (`RBIT`).
+    Rbit {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub dst: branelift_regalloc.VReg,
+        pub src: branelift_regalloc.VReg,
+    },
+    /// Integer comparison setting NZCV flags (`CMP`).
+    CmpRR {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub bits: u8,
+        pub signed: bool,
+        pub lhs: branelift_regalloc.VReg,
+        pub rhs: branelift_regalloc.VReg,
+    },
+    /// Materializes `0` or `1` from NZCV flags (`CSET`).
+    Cset { pub dst: branelift_regalloc.VReg, pub cond: branelift_aarch64_asm.Cond },
+    /// Materializes `(cond1 || cond2) ? 1 : 0` from NZCV flags (for compound `FloatCC`).
+    CsetOr {
+        pub dst: branelift_regalloc.VReg,
+        pub cond1: branelift_aarch64_asm.Cond,
+        pub cond2: branelift_aarch64_asm.Cond,
+    },
+    /// Integer conditional select (`CSEL`) reading NZCV flags.
+    Csel {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub cond: branelift_aarch64_asm.Cond,
+        pub dst: branelift_regalloc.VReg,
+        pub if_true: branelift_regalloc.VReg,
+        pub if_false: branelift_regalloc.VReg,
+    },
+    /// Floating-point conditional select (`FCSEL`) reading NZCV flags.
+    FpCsel {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub cond: branelift_aarch64_asm.Cond,
+        pub dst: branelift_regalloc.VReg,
+        pub if_true: branelift_regalloc.VReg,
+        pub if_false: branelift_regalloc.VReg,
+    },
+    /// Integer extension or truncation (`UXTB`/`UXTH`/`SXTB`/`SXTH`/`SXTW`/`MOV`).
+    ExtR {
+        pub op: ExtOp,
+        pub from_bits: u8,
+        pub to_bits: u8,
+        pub dst: branelift_regalloc.VReg,
+        pub src: branelift_regalloc.VReg,
+    },
+    /// Computes address of explicit stack slot `slot` plus `offset`.
+    StackAddr { pub dst: branelift_regalloc.VReg, pub slot: u32, pub offset: i32 },
+    /// Loads from explicit stack slot `slot` plus `offset`.
+    StackLoad {
+        pub width: MemWidth,
+        pub signed: bool,
+        pub dst: branelift_regalloc.VReg,
+        pub slot: u32,
+        pub offset: i32,
+    },
+    /// Stores into explicit stack slot `slot` plus `offset`.
+    StackStore { pub width: MemWidth, pub src: branelift_regalloc.VReg, pub slot: u32, pub offset: i32 },
+    /// Loads from `[base + offset]`.
+    Load {
+        pub width: MemWidth,
+        pub signed: bool,
+        pub dst: branelift_regalloc.VReg,
+        pub base: branelift_regalloc.VReg,
+        pub offset: i32,
+    },
+    /// Stores `src` to `[base + offset]`.
+    Store {
+        pub width: MemWidth,
+        pub src: branelift_regalloc.VReg,
+        pub base: branelift_regalloc.VReg,
+        pub offset: i32,
+    },
+    /// Binary scalar floating-point arithmetic (`FADD`/`FSUB`/`FMUL`/`FDIV`/`FMIN`/`FMAX`).
+    FpBin {
+        pub op: FpBinOp,
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub dst: branelift_regalloc.VReg,
+        pub lhs: branelift_regalloc.VReg,
+        pub rhs: branelift_regalloc.VReg,
+    },
+    /// Scalar floating-point square root (`FSQRT`).
+    FpSqrt {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub dst: branelift_regalloc.VReg,
+        pub src: branelift_regalloc.VReg,
+    },
+    /// Scalar floating-point negation (`FNEG`).
+    FpNeg {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub dst: branelift_regalloc.VReg,
+        pub src: branelift_regalloc.VReg,
+    },
+    /// Scalar floating-point absolute value (`FABS`).
+    FpAbs {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub dst: branelift_regalloc.VReg,
+        pub src: branelift_regalloc.VReg,
+    },
+    /// Scalar floating-point rounding (`FRINTP`/`FRINTM`/`FRINTZ`/`FRINTN`).
+    FpRound {
+        pub op: FpRoundOp,
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub dst: branelift_regalloc.VReg,
+        pub src: branelift_regalloc.VReg,
+    },
+    /// Scalar fused multiply-add (`FMADD`: `dst = a * b + c`).
+    FpFma {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub dst: branelift_regalloc.VReg,
+        pub a: branelift_regalloc.VReg,
+        pub b: branelift_regalloc.VReg,
+        pub c: branelift_regalloc.VReg,
+    },
+    /// Scalar floating-point comparison setting NZCV flags (`FCMP`).
+    FpCmp {
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub lhs: branelift_regalloc.VReg,
+        pub rhs: branelift_regalloc.VReg,
+    },
+    /// Scalar floating-point / integer conversion or bitcast (`FCVT`/`SCVTF`/`UCVTF`/`FCVTZS`/`FCVTZU`/`FMOV`).
+    FpCvt {
+        pub op: FpCvtOp,
+        pub src_size: branelift_aarch64_asm.OperandSize,
+        pub dst_size: branelift_aarch64_asm.OperandSize,
+        pub dst: branelift_regalloc.VReg,
+        pub src: branelift_regalloc.VReg,
+    },
+    /// Direct external function call (`BL symbol` with `Call26` relocation).
+    CallDirect {
+        pub symbol: u32,
+        pub uses: Vec<(branelift_regalloc.VReg, branelift_regalloc.PReg)>,
+        pub defs: Vec<(branelift_regalloc.VReg, branelift_regalloc.PReg)>,
+        pub clobbers: Vec<branelift_regalloc.PReg>,
+    },
+    /// Indirect function call (`BLR Xn`).
+    CallIndirect {
+        pub callee: branelift_regalloc.VReg,
+        pub uses: Vec<(branelift_regalloc.VReg, branelift_regalloc.PReg)>,
+        pub defs: Vec<(branelift_regalloc.VReg, branelift_regalloc.PReg)>,
+        pub clobbers: Vec<branelift_regalloc.PReg>,
+    },
+    /// Unconditional branch (`B target`).
+    Jump { pub target: u32 },
+    /// Conditional branch on nonzero `cond` (`CBNZ` + `B`).
+    CondBr { pub cond: branelift_regalloc.VReg, pub bits: u8, pub then_target: u32, pub else_target: u32 },
+    /// Bounds-checked jump-table switch (`CMP` + `B.HS` + `ADR` + `ADD` + `BR` + `B` table).
+    BrTable {
+        pub idx: branelift_regalloc.VReg,
+        pub size: branelift_aarch64_asm.OperandSize,
+        pub default_target: u32,
+        pub targets: Vec<u32>,
+    },
+    /// Unconditional trap (`UDF` + `TrapRecord`).
+    Trap { pub code: branelift_ir.TrapCode },
+    /// Conditional trap (`CBZ`/`CBNZ` skipping `UDF` + `TrapRecord`).
+    TrapIf {
+        pub cond: branelift_regalloc.VReg,
+        pub bits: u8,
+        pub trap_on_zero: bool,
+        pub code: branelift_ir.TrapCode,
+    },
+    /// No-operation (`NOP`).
+    Nop,
+    /// Full inner-shareable memory barrier (`DMB ISH`).
+    Fence,
+}
+
+/// A single basic block inside `AArch64VCode` with SSA block parameters and outgoing CFG edges.
+pub struct AArch64Block {
+    pub insts: Vec<AArch64Inst>
+    pub block_params: Vec<branelift_regalloc.VReg>
+    pub succs: Vec<u32>
+    pub branch_args: Vec<Vec<branelift_regalloc.VReg>>
+}
+
+/// Complete lowered virtual-register AArch64 function ready for critical-edge splitting and regalloc.
+pub struct AArch64VCode {
+    pub abi: AArch64Abi
+    pub blocks: Vec<AArch64Block>
+    pub vreg_classes: Vec<branelift_regalloc.RegClass>
+    pub stack_slots: Vec<StackSlotInfo>
+    pub max_outgoing_arg_bytes: u32
+}
+
+/// Allocates a fresh `VReg` of `class` in `vcode`.
+pub fn AArch64VCode.alloc_vreg(
+    mut vcode: AArch64VCode,
+    class: branelift_regalloc.RegClass,
+) -> branelift_regalloc.VReg {
+    let idx = vcode.vreg_classes.len().to_u32()
+    vcode.vreg_classes.push(class)
+    branelift_regalloc.VReg.new(idx, class)
+}
+
+/// Splits every critical edge in `vcode` (`pred.succs.len() > 1 && succ_in_edges > 1`) by inserting
+/// a trampoline block holding a single `Jump(succ)` so SSA block-parameter moves execute only on
+/// the taken edge.
+pub fn AArch64VCode.split_critical_edges(mut vcode: AArch64VCode) {
+    let orig_blocks = vcode.blocks.len()
+    let in_edges: Vec<u32> = Vec.filled<u32>(orig_blocks, 0u32)
+
+    for b in 0u64..orig_blocks {
+        for s in vcode.blocks[b].succs {
+            let si = s.to_u64()
+            in_edges.items.set(si, in_edges[si] + 1u32)
+        }
+    }
+
+    for b in 0u64..orig_blocks {
+        let succ_count = vcode.blocks[b].succs.len()
+        if succ_count <= 1u64 {
+            continue
+        }
+        for s_pos in 0u64..succ_count {
+            let succ = vcode.blocks[b].succs[s_pos]
+            if in_edges[succ.to_u64()] <= 1u32 {
+                continue
+            }
+            let edge_args = vcode.blocks[b].branch_args[s_pos].clone()
+            let tramp_id = vcode.blocks.len().to_u32()
+
+            let tramp_insts: Vec<AArch64Inst> = [AArch64Inst.Jump { target: succ }]
+            let tramp_succs: Vec<u32> = [succ]
+            let tramp_bargs: Vec<Vec<branelift_regalloc.VReg>> = [move edge_args]
+            vcode.blocks.push(AArch64Block {
+                insts: move tramp_insts,
+                block_params: Vec.new<branelift_regalloc.VReg>(),
+                succs: move tramp_succs,
+                branch_args: move tramp_bargs,
+            })
+
+            vcode.blocks[b].succs.items.set(s_pos, tramp_id)
+            vcode.blocks[b].branch_args.items.set(s_pos, Vec.new<branelift_regalloc.VReg>())
+            retarget_terminator(mut vcode.blocks[b], s_pos, tramp_id)
+        }
+    }
+}
+
+/// Rewrites edge `s_pos` of `blk`'s final branch terminator to target `new_target`.
+priv fn retarget_terminator(mut blk: AArch64Block, s_pos: u64, new_target: u32) {
+    let last_idx = blk.insts.len() - 1u64
+    let updated = match blk.insts[last_idx] {
+        .CondBr { cond, bits, then_target, else_target } => {
+            if s_pos == 0u64 {
+                AArch64Inst.CondBr { cond, bits, then_target: new_target, else_target }
+            } else {
+                AArch64Inst.CondBr { cond, bits, then_target, else_target: new_target }
+            }
+        }
+        .BrTable { idx, size, default_target, targets } => {
+            let new_targets = targets.clone()
+            if s_pos == 0u64 {
+                AArch64Inst.BrTable { idx, size, default_target: new_target, targets: move new_targets }
+            } else {
+                new_targets.items.set(s_pos - 1u64, new_target)
+                AArch64Inst.BrTable { idx, size, default_target, targets: move new_targets }
+            }
+        }
+        .Jump { .. } => AArch64Inst.Jump { target: new_target }
+        _ => return
+    }
+    blk.insts.items.set(last_idx, move updated)
+}
+
+/// Converts a single `AArch64Inst` into its `branelift_regalloc.RegAllocInst` operand description.
+pub fn inst_to_regalloc(inst: AArch64Inst) -> branelift_regalloc.RegAllocInst {
+    match inst {
+        .Args { defs } => {
+            let ops: Vec<branelift_regalloc.Operand> = Vec.with_capacity<branelift_regalloc.Operand>(defs.len())
+            for dp in defs {
+                ops.push(branelift_regalloc.Operand.reg_fixed_def(dp.0, dp.1))
+            }
+            branelift_regalloc.RegAllocInst.new(move ops)
+        }
+        .LoadIncomingArg { dst, .. }
+        | .MovImm64 { dst, .. }
+        | .MovFpImm { dst, .. }
+        | .LoadSymbolAddr { dst, .. }
+        | .Cset { dst, .. }
+        | .CsetOr { dst, .. }
+        | .StackAddr { dst, .. }
+        | .StackLoad { dst, .. } => {
+            branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_def(dst)])
+        }
+        .StoreOutgoingArg { src, .. } | .StackStore { src, .. } => {
+            branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_use(src)])
+        }
+        .Ret { uses } => {
+            let ops: Vec<branelift_regalloc.Operand> = Vec.with_capacity<branelift_regalloc.Operand>(uses.len())
+            for up in uses {
+                ops.push(branelift_regalloc.Operand.reg_fixed_use(up.0, up.1))
+            }
+            branelift_regalloc.RegAllocInst.ret(move ops)
+        }
+        .MovRR { dst, src, .. }
+        | .Neg { dst, src, .. }
+        | .Not { dst, src, .. }
+        | .Clz { dst, src, .. }
+        | .Rev { dst, src, .. }
+        | .Rbit { dst, src, .. }
+        | .ExtR { dst, src, .. }
+        | .FpSqrt { dst, src, .. }
+        | .FpNeg { dst, src, .. }
+        | .FpAbs { dst, src, .. }
+        | .FpRound { dst, src, .. }
+        | .FpCvt { dst, src, .. } => {
+            branelift_regalloc.RegAllocInst.new([
+                branelift_regalloc.Operand.reg_def(dst),
+                branelift_regalloc.Operand.reg_use(src),
+            ])
+        }
+        .Load { dst, base, .. } => {
+            branelift_regalloc.RegAllocInst.new([
+                branelift_regalloc.Operand.reg_def(dst),
+                branelift_regalloc.Operand.reg_use(base),
+            ])
+        }
+        .Store { src, base, .. } => {
+            branelift_regalloc.RegAllocInst.new([
+                branelift_regalloc.Operand.reg_use(src),
+                branelift_regalloc.Operand.reg_use(base),
+            ])
+        }
+        .AluRR { dst, lhs, rhs, .. } | .FpBin { dst, lhs, rhs, .. } => {
+            branelift_regalloc.RegAllocInst.new([
+                branelift_regalloc.Operand.reg_def(dst),
+                branelift_regalloc.Operand.reg_use(lhs),
+                branelift_regalloc.Operand.reg_use(rhs),
+            ])
+        }
+        .CmpRR { lhs, rhs, .. } | .FpCmp { lhs, rhs, .. } => {
+            branelift_regalloc.RegAllocInst.new([
+                branelift_regalloc.Operand.reg_use(lhs),
+                branelift_regalloc.Operand.reg_use(rhs),
+            ])
+        }
+        .Csel { dst, if_true, if_false, .. } | .FpCsel { dst, if_true, if_false, .. } => {
+            branelift_regalloc.RegAllocInst.new([
+                branelift_regalloc.Operand.reg_def(dst),
+                branelift_regalloc.Operand.reg_use(if_true),
+                branelift_regalloc.Operand.reg_use(if_false),
+            ])
+        }
+        .FpFma { dst, a, b, c, .. } => {
+            branelift_regalloc.RegAllocInst.new([
+                branelift_regalloc.Operand.reg_def(dst),
+                branelift_regalloc.Operand.reg_use(a),
+                branelift_regalloc.Operand.reg_use(b),
+                branelift_regalloc.Operand.reg_use(c),
+            ])
+        }
+        .CallDirect { uses, defs, clobbers, .. } => {
+            let ops: Vec<branelift_regalloc.Operand> = Vec.with_capacity<branelift_regalloc.Operand>(
+                uses.len() + defs.len(),
+            )
+            for up in uses {
+                ops.push(branelift_regalloc.Operand.reg_fixed_use(up.0, up.1))
+            }
+            for dp in defs {
+                ops.push(branelift_regalloc.Operand.reg_fixed_def(dp.0, dp.1))
+            }
+            branelift_regalloc.RegAllocInst.with_clobbers(move ops, clobbers.clone())
+        }
+        .CallIndirect { callee, uses, defs, clobbers } => {
+            let ops: Vec<branelift_regalloc.Operand> = Vec.with_capacity<branelift_regalloc.Operand>(
+                1u64 + uses.len() + defs.len(),
+            )
+            ops.push(branelift_regalloc.Operand.reg_use(callee))
+            for up in uses {
+                ops.push(branelift_regalloc.Operand.reg_fixed_use(up.0, up.1))
+            }
+            for dp in defs {
+                ops.push(branelift_regalloc.Operand.reg_fixed_def(dp.0, dp.1))
+            }
+            branelift_regalloc.RegAllocInst.with_clobbers(move ops, clobbers.clone())
+        }
+        .Jump { .. } => {
+            branelift_regalloc.RegAllocInst.branch(Vec.new<branelift_regalloc.Operand>())
+        }
+        .CondBr { cond, .. } => {
+            branelift_regalloc.RegAllocInst.branch([branelift_regalloc.Operand.reg_use(cond)])
+        }
+        .BrTable { idx, .. } => {
+            branelift_regalloc.RegAllocInst.branch([branelift_regalloc.Operand.reg_use(idx)])
+        }
+        .TrapIf { cond, .. } => {
+            branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_use(cond)])
+        }
+        .Trap { .. } | .Nop | .Fence => {
+            branelift_regalloc.RegAllocInst.new(Vec.new<branelift_regalloc.Operand>())
+        }
+    }
+}
+
+/// Flattens `vcode` into a `branelift_regalloc.RegAllocFunction` with block instruction ranges
+/// and reciprocal predecessor lists.
+pub fn AArch64VCode.to_regalloc_function(vcode: AArch64VCode) -> branelift_regalloc.RegAllocFunction {
+    let num_blocks = vcode.blocks.len()
+    let preds: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(num_blocks)
+    for _ in 0u64..num_blocks {
+        preds.push(Vec.new<u32>())
+    }
+    for b in 0u64..num_blocks {
+        for s in vcode.blocks[b].succs {
+            preds[s.to_u64()].push(b.to_u32())
+        }
+    }
+
+    let ra_insts: Vec<branelift_regalloc.RegAllocInst> = Vec.new<branelift_regalloc.RegAllocInst>()
+    let ra_blocks: Vec<branelift_regalloc.RegAllocBlock> = Vec.with_capacity<branelift_regalloc.RegAllocBlock>(num_blocks)
+
+    for b in 0u64..num_blocks {
+        let blk = vcode.blocks[b]
+        let inst_start = ra_insts.len().to_u32()
+        for inst in blk.insts {
+            ra_insts.push(inst_to_regalloc(inst))
+        }
+        let inst_end = ra_insts.len().to_u32()
+        ra_blocks.push(branelift_regalloc.RegAllocBlock {
+            inst_start,
+            inst_end,
+            succs: blk.succs.clone(),
+            preds: preds[b].clone(),
+            block_params_in: blk.block_params.clone(),
+            branch_args: blk.branch_args.clone(),
+        })
+    }
+
+    branelift_regalloc.RegAllocFunction {
+        blocks: move ra_blocks,
+        insts: move ra_insts,
+        entry_block: 0u32,
+        num_vregs: vcode.vreg_classes.len().to_u32(),
+        vreg_classes: vcode.vreg_classes.clone(),
+    }
+}

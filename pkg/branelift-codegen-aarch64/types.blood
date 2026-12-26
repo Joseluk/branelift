@@ -1,0 +1,170 @@
+/// Public code-generation output types, relocations, traps, error enum, and IR-to-AArch64 helpers.
+namespace branelift_codegen_aarch64
+
+/// Relocation kind recorded in `CompiledCode` for AArch64 machine code.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CodeRelocKind {
+    /// 26-bit PC-relative call/branch relocation (`R_AARCH64_CALL26`).
+    Call26,
+    /// 21-bit PC-relative page relocation (`R_AARCH64_ADR_PREL_PG_HI21`).
+    Adrp21,
+    /// 12-bit low page offset relocation (`R_AARCH64_ADD_ABS_LO12_NC`).
+    AddLo12,
+    /// 64-bit absolute address relocation (`R_AARCH64_ABS64`).
+    Abs64,
+}
+
+/// Converts an assembler `RelocKind` into a `CodeRelocKind`.
+pub fn CodeRelocKind.from_asm(kind: branelift_aarch64_asm.RelocKind) -> CodeRelocKind {
+    match kind {
+        .Call26 => .Call26
+        .Adrp21 => .Adrp21
+        .AddLo12 => .AddLo12
+        .Abs64 => .Abs64
+    }
+}
+
+/// A relocation record targeting `symbol` at byte `offset` in emitted machine code.
+@derive(Copy, Eq, Show)
+pub struct CodeReloc {
+    pub offset: u32
+    pub kind: CodeRelocKind
+    pub symbol: u32
+    pub addend: i64
+}
+
+/// A trap-site record mapping a machine-code byte `offset` to its Cranelift `TrapCode`.
+@derive(Copy, Eq, Show)
+pub struct CodeTrap {
+    pub offset: u32
+    pub code: branelift_ir.TrapCode
+}
+
+/// Finalized AArch64 native machine code, metadata, and frame summary for a compiled function.
+@derive(Eq, Show)
+pub struct CompiledCode {
+    pub bytes: Vec<u8>
+    pub relocs: Vec<CodeReloc>
+    pub traps: Vec<CodeTrap>
+    pub frame_size: u32
+    pub num_spillslots: u32
+    pub clobbered_callee_saves: Vec<branelift_regalloc.PReg>
+}
+
+/// Recoverable error returned by `compile_function` and its lowering/ABI/emission helpers.
+@derive(Eq, Show)
+pub enum CodegenError {
+    UnsupportedOpcode(branelift_ir.Opcode),
+    UnsupportedType(branelift_ir.Type),
+    UnsupportedCallConv(branelift_ir.CallConv),
+    InvalidFunction(str),
+    RegAllocFailed(branelift_regalloc.RegAllocError),
+    AsmFailed(branelift_aarch64_asm.AsmError),
+}
+
+/// Encodes a `branelift_ir.TrapCode` losslessly into a `u16` suitable for `CodeBuffer.add_trap`.
+pub fn trap_code_to_u16(tc: branelift_ir.TrapCode) -> u16 {
+    match tc {
+        .StackOverflow => 0u16
+        .HeapOutOfBounds => 1u16
+        .IntegerOverflow => 2u16
+        .IntegerDivisionByZero => 3u16
+        .BadConversionToInteger => 4u16
+        .UnreachableCodeReached => 5u16
+        .User(n) => 256u16 + n.to_u16()
+    }
+}
+
+/// Decodes a `u16` produced by `trap_code_to_u16` back into its `branelift_ir.TrapCode`.
+pub fn trap_code_from_u16(raw: u16) -> branelift_ir.TrapCode {
+    match raw {
+        0u16 => .StackOverflow
+        1u16 => .HeapOutOfBounds
+        2u16 => .IntegerOverflow
+        3u16 => .IntegerDivisionByZero
+        4u16 => .BadConversionToInteger
+        5u16 => .UnreachableCodeReached
+        _ => {
+            if raw >= 256u16 {
+                .User((raw - 256u16).to_u8())
+            } else {
+                .UnreachableCodeReached
+            }
+        }
+    }
+}
+
+/// Maps a scalar Cranelift IR `Type` to its AArch64 `RegClass`.
+pub fn type_reg_class(ty: branelift_ir.Type) -> branelift_regalloc.RegClass fails { CodegenError } {
+    if ty == branelift_ir.I8
+        || ty == branelift_ir.I16
+        || ty == branelift_ir.I32
+        || ty == branelift_ir.I64
+    {
+        return .Int
+    }
+    if ty == branelift_ir.F32 || ty == branelift_ir.F64 {
+        return .Float
+    }
+    fail CodegenError.UnsupportedType(ty)
+}
+
+/// Maps a scalar Cranelift IR `Type` to its AArch64 `OperandSize` (`Size32` or `Size64`).
+pub fn type_operand_size(
+    ty: branelift_ir.Type,
+) -> branelift_aarch64_asm.OperandSize fails { CodegenError } {
+    if ty == branelift_ir.I8 || ty == branelift_ir.I16 || ty == branelift_ir.I32 || ty == branelift_ir.F32 {
+        return .Size32
+    }
+    if ty == branelift_ir.I64 || ty == branelift_ir.F64 {
+        return .Size64
+    }
+    fail CodegenError.UnsupportedType(ty)
+}
+
+/// Returns the integer bit width (`8`, `16`, `32`, or `64`) for an integer `Type`.
+pub fn int_type_bits(ty: branelift_ir.Type) -> u8 fails { CodegenError } {
+    if ty == branelift_ir.I8 {
+        return 8u8
+    }
+    if ty == branelift_ir.I16 {
+        return 16u8
+    }
+    if ty == branelift_ir.I32 {
+        return 32u8
+    }
+    if ty == branelift_ir.I64 {
+        return 64u8
+    }
+    fail CodegenError.UnsupportedType(ty)
+}
+
+/// Maps a Cranelift `IntCC` to its exact AArch64 condition code `Cond`.
+pub fn int_cc_to_cond(cc: branelift_ir.IntCC) -> branelift_aarch64_asm.Cond {
+    match cc {
+        .Equal => .EQ
+        .NotEqual => .NE
+        .SignedLessThan => .LT
+        .SignedGreaterThanOrEqual => .GE
+        .SignedGreaterThan => .GT
+        .SignedLessThanOrEqual => .LE
+        .UnsignedLessThan => .LO
+        .UnsignedGreaterThanOrEqual => .HS
+        .UnsignedGreaterThan => .HI
+        .UnsignedLessThanOrEqual => .LS
+    }
+}
+
+/// Rounds `value` up to the nearest multiple of 16.
+pub fn align_up_16(value: u32) -> u32 {
+    (value + 15u32) & 0xFFFF_FFF0u32
+}
+
+/// Rounds `value` up to a power-of-two alignment `align` (must be >= 1).
+pub fn align_up(value: u32, align: u32) -> u32 {
+    if align <= 1u32 {
+        return value
+    }
+    let mask = align - 1u32
+    (value + mask) & (mask ^ 0xFFFF_FFFFu32)
+}

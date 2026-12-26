@@ -1,0 +1,250 @@
+/// AAPCS64 and Apple AArch64 calling convention descriptors, physical register sets, and ABI layout.
+namespace branelift_codegen_aarch64
+
+/// Reserved intra-procedure-call scratch GPR 0 (`X16` / `IP0`), never allocated by regalloc.
+pub const SCRATCH_GP_0: branelift_aarch64_asm.Gpr = branelift_aarch64_asm.X16
+/// Reserved intra-procedure-call scratch GPR 1 (`X17` / `IP1`), never allocated by regalloc.
+pub const SCRATCH_GP_1: branelift_aarch64_asm.Gpr = branelift_aarch64_asm.X17
+/// Reserved platform register (`X18`), never allocated by regalloc (required on Apple/Windows ARM64).
+pub const PLATFORM_REG: branelift_aarch64_asm.Gpr = branelift_aarch64_asm.X18
+/// Reserved FP/SIMD scratch register (`V31`), never allocated by regalloc.
+pub const SCRATCH_FP: branelift_aarch64_asm.VReg = branelift_aarch64_asm.V31
+
+/// Constructs a `branelift_regalloc.PReg` for general-purpose register `enc` (`0..30`).
+pub fn preg_gpr(enc: u8) -> branelift_regalloc.PReg requires enc < 32u8 {
+    branelift_regalloc.PReg.new(enc, .Int)
+}
+
+/// Constructs a `branelift_regalloc.PReg` for floating-point/vector register `enc` (`0..31`).
+pub fn preg_fpr(enc: u8) -> branelift_regalloc.PReg requires enc < 32u8 {
+    branelift_regalloc.PReg.new(enc, .Float)
+}
+
+/// Converts an `Int`-class `PReg` into an AArch64 `Gpr`.
+pub fn preg_to_gpr(p: branelift_regalloc.PReg) -> branelift_aarch64_asm.Gpr {
+    let enc = p.hw_enc()
+    assert enc < 32u8
+    branelift_aarch64_asm.Gpr.from_enc(enc)
+}
+
+/// Converts a `Float`/`Vector`-class `PReg` into an AArch64 `VReg`.
+pub fn preg_to_fpr(p: branelift_regalloc.PReg) -> branelift_aarch64_asm.VReg {
+    let enc = p.hw_enc()
+    assert enc < 32u8
+    branelift_aarch64_asm.VReg.from_enc(enc)
+}
+
+/// Placement of a single function argument or return value under `AArch64Abi`.
+@derive(Copy, Eq, Show)
+pub enum AbiArgLoc {
+    /// Passed or returned in a fixed physical register.
+    Reg(branelift_regalloc.PReg),
+    /// Passed in the caller's outgoing stack argument area at byte `offset` from caller's `SP`.
+    Stack { pub offset: u32 },
+}
+
+/// Assigned ABI locations for all parameters and return values of a function signature.
+@derive(Eq, Show)
+pub struct AbiSig {
+    pub params: Vec<AbiArgLoc>
+    pub returns: Vec<AbiArgLoc>
+    pub stack_arg_bytes: u32
+}
+
+/// AArch64 calling convention specification (AAPCS64, AppleAarch64, SystemV, Fast).
+///
+/// Register roles:
+/// - Int args: `X0..X7`
+/// - FP args: `V0..V7`
+/// - Int returns: `X0..X1`
+/// - FP returns: `V0..V1`
+/// - Caller-saved GP: `X0..X15`
+/// - Callee-saved GP: `X19..X28`
+/// - Reserved GP: `X16`, `X17` (scratch IP0/IP1), `X18` (platform), `X29` (FP), `X30` (LR), `SP` (31)
+/// - Caller-saved FP: `V0..V7`, `V16..V30`
+/// - Callee-saved FP: `V8..V15`
+/// - Reserved FP: `V31` (scratch)
+@derive(Eq, Show)
+pub struct AArch64Abi {
+    pub call_conv: branelift_ir.CallConv
+    pub int_arg_regs: Vec<branelift_regalloc.PReg>
+    pub fp_arg_regs: Vec<branelift_regalloc.PReg>
+    pub int_ret_regs: Vec<branelift_regalloc.PReg>
+    pub fp_ret_regs: Vec<branelift_regalloc.PReg>
+    pub caller_saved_gp: Vec<branelift_regalloc.PReg>
+    pub callee_saved_gp: Vec<branelift_regalloc.PReg>
+    pub caller_saved_fp: Vec<branelift_regalloc.PReg>
+    pub callee_saved_fp: Vec<branelift_regalloc.PReg>
+}
+
+/// Constructs an `AArch64Abi` for `cc` (AAPCS64 / `SystemV` / `AppleAarch64` / `Fast` / `Cold` / `Tail` / `WindowsFastcall` / `PreserveAll`).
+pub fn AArch64Abi.for_call_conv(cc: branelift_ir.CallConv) -> AArch64Abi fails { CodegenError } {
+    if cc is .Probestack {
+        fail CodegenError.UnsupportedCallConv(cc)
+    }
+
+    let int_arg_regs: Vec<branelift_regalloc.PReg> = Vec.with_capacity<branelift_regalloc.PReg>(8u64)
+    for r in 0u8..8u8 {
+        int_arg_regs.push(preg_gpr(r))
+    }
+
+    let fp_arg_regs: Vec<branelift_regalloc.PReg> = Vec.with_capacity<branelift_regalloc.PReg>(8u64)
+    for r in 0u8..8u8 {
+        fp_arg_regs.push(preg_fpr(r))
+    }
+
+    let int_ret_regs: Vec<branelift_regalloc.PReg> = [preg_gpr(0u8), preg_gpr(1u8)]
+    let fp_ret_regs: Vec<branelift_regalloc.PReg> = [preg_fpr(0u8), preg_fpr(1u8)]
+
+    let caller_saved_gp: Vec<branelift_regalloc.PReg> = Vec.with_capacity<branelift_regalloc.PReg>(16u64)
+    let callee_saved_gp: Vec<branelift_regalloc.PReg> = Vec.with_capacity<branelift_regalloc.PReg>(10u64)
+    let caller_saved_fp: Vec<branelift_regalloc.PReg> = Vec.with_capacity<branelift_regalloc.PReg>(23u64)
+    let callee_saved_fp: Vec<branelift_regalloc.PReg> = Vec.with_capacity<branelift_regalloc.PReg>(8u64)
+
+    if cc is .PreserveAll {
+        for r in 0u8..16u8 {
+            callee_saved_gp.push(preg_gpr(r))
+        }
+        for r in 19u8..29u8 {
+            callee_saved_gp.push(preg_gpr(r))
+        }
+        for r in 0u8..31u8 {
+            callee_saved_fp.push(preg_fpr(r))
+        }
+    } else {
+        // Standard AAPCS64 & Apple AArch64 register partition.
+        for r in 0u8..16u8 {
+            caller_saved_gp.push(preg_gpr(r))
+        }
+        for r in 19u8..29u8 {
+            callee_saved_gp.push(preg_gpr(r))
+        }
+        for r in 0u8..8u8 {
+            caller_saved_fp.push(preg_fpr(r))
+        }
+        for r in 16u8..31u8 {
+            caller_saved_fp.push(preg_fpr(r))
+        }
+        for r in 8u8..16u8 {
+            callee_saved_fp.push(preg_fpr(r))
+        }
+    }
+
+    AArch64Abi {
+        call_conv: cc,
+        int_arg_regs: move int_arg_regs,
+        fp_arg_regs: move fp_arg_regs,
+        int_ret_regs: move int_ret_regs,
+        fp_ret_regs: move fp_ret_regs,
+        caller_saved_gp: move caller_saved_gp,
+        callee_saved_gp: move callee_saved_gp,
+        caller_saved_fp: move caller_saved_fp,
+        callee_saved_fp: move callee_saved_fp,
+    }
+}
+
+/// Builds the `branelift_regalloc.MachineEnv` for `abi`.
+///
+/// `X16`, `X17`, `X18`, `X29`, `X30`, `SP`, and `V31` are excluded from allocatable sets
+/// so the emitter always has dedicated GP (`X16`/`X17`) and FP (`V31`) scratch registers.
+pub fn AArch64Abi.machine_env(abi: AArch64Abi) -> branelift_regalloc.MachineEnv {
+    let env = branelift_regalloc.MachineEnv.new()
+    let int_ci = branelift_regalloc.RegClass.Int.index()
+    let fp_ci = branelift_regalloc.RegClass.Float.index()
+    let vec_ci = branelift_regalloc.RegClass.Vector.index()
+
+    for r in abi.caller_saved_gp {
+        env.preferred_regs_by_class[int_ci].push(r)
+    }
+    for r in abi.callee_saved_gp {
+        env.non_preferred_regs_by_class[int_ci].push(r)
+    }
+    for r in abi.caller_saved_fp {
+        env.preferred_regs_by_class[fp_ci].push(r)
+        env.preferred_regs_by_class[vec_ci].push(branelift_regalloc.PReg.new(r.hw_enc(), .Vector))
+    }
+    for r in abi.callee_saved_fp {
+        env.non_preferred_regs_by_class[fp_ci].push(r)
+        env.non_preferred_regs_by_class[vec_ci].push(branelift_regalloc.PReg.new(r.hw_enc(), .Vector))
+    }
+    env
+}
+
+/// Returns all caller-saved registers clobbered across a function call under `abi`.
+pub fn AArch64Abi.call_clobbers(abi: AArch64Abi) -> Vec<branelift_regalloc.PReg> {
+    let total = abi.caller_saved_gp.len() + abi.caller_saved_fp.len()
+    let out: Vec<branelift_regalloc.PReg> = Vec.with_capacity<branelift_regalloc.PReg>(total)
+    for r in abi.caller_saved_gp {
+        out.push(r)
+    }
+    for r in abi.caller_saved_fp {
+        out.push(r)
+    }
+    out
+}
+
+/// Assigns register or stack locations to every parameter and return value in `sig`.
+pub fn AArch64Abi.compute_sig(
+    abi: AArch64Abi,
+    sig: branelift_ir.Signature,
+) -> AbiSig fails { CodegenError } {
+    let param_locs: Vec<AbiArgLoc> = Vec.with_capacity<AbiArgLoc>(sig.params.len())
+    let next_gp: u64 = 0u64
+    let next_fp: u64 = 0u64
+    let next_stack: u32 = 0u32
+
+    for p in sig.params {
+        let rc = type_reg_class(p.value_type)?
+        match rc {
+            .Int => {
+                if next_gp < abi.int_arg_regs.len() {
+                    param_locs.push(.Reg(abi.int_arg_regs[next_gp]))
+                    next_gp += 1u64
+                } else {
+                    param_locs.push(.Stack { offset: next_stack })
+                    next_stack += 8u32
+                }
+            }
+            .Float | .Vector => {
+                if next_fp < abi.fp_arg_regs.len() {
+                    param_locs.push(.Reg(abi.fp_arg_regs[next_fp]))
+                    next_fp += 1u64
+                } else {
+                    param_locs.push(.Stack { offset: next_stack })
+                    next_stack += 8u32
+                }
+            }
+        }
+    }
+
+    let ret_locs: Vec<AbiArgLoc> = Vec.with_capacity<AbiArgLoc>(sig.returns.len())
+    let ret_gp: u64 = 0u64
+    let ret_fp: u64 = 0u64
+    for r in sig.returns {
+        let rc = type_reg_class(r.value_type)?
+        match rc {
+            .Int => {
+                if ret_gp < abi.int_ret_regs.len() {
+                    ret_locs.push(.Reg(abi.int_ret_regs[ret_gp]))
+                    ret_gp += 1u64
+                } else {
+                    fail CodegenError.InvalidFunction("more than 2 integer return values unsupported")
+                }
+            }
+            .Float | .Vector => {
+                if ret_fp < abi.fp_ret_regs.len() {
+                    ret_locs.push(.Reg(abi.fp_ret_regs[ret_fp]))
+                    ret_fp += 1u64
+                } else {
+                    fail CodegenError.InvalidFunction("more than 2 float return values unsupported")
+                }
+            }
+        }
+    }
+
+    AbiSig {
+        params: move param_locs,
+        returns: move ret_locs,
+        stack_arg_bytes: align_up_16(next_stack),
+    }
+}

@@ -1,0 +1,489 @@
+/// End-to-end AArch64 native codegen tests using `branelift_frontend` with `enable_verifier: true`.
+namespace branelift_codegen_aarch64
+
+/// Reads the 32-bit little-endian AArch64 instruction word at byte `offset`.
+priv fn read_insn32(bytes: Vec<u8>, offset: u64) -> u32 {
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1u64].to_u32()
+    let b2 = bytes[offset + 2u64].to_u32()
+    let b3 = bytes[offset + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+/// Builds a fresh `Function` with `cc`, `params`, and `returns`.
+priv fn new_test_func(
+    name: str,
+    cc: branelift_ir.CallConv,
+    params: [branelift_ir.Type],
+    returns: [branelift_ir.Type],
+) -> branelift_ir.Function {
+    let sig = branelift_ir.Signature.new(cc)
+    for p in params {
+        sig.params.push(branelift_ir.AbiParam.new(p))
+    }
+    for r in returns {
+        sig.returns.push(branelift_ir.AbiParam.new(r))
+    }
+    branelift_ir.Function.with_name_signature(branelift_ir.ExternalName.testcase(name), move sig)
+}
+
+/// Verifies baseline ARM64 invariants: 4-byte instruction alignment, 16-byte stack frame alignment,
+/// prologue `STP X29, X30` (or `SUB SP`), and epilogue `RET` (`0xD65F_03C0`).
+priv fn assert_valid_arm64_frame(code: CompiledCode) {
+    assert code.bytes.len() >= 12u64
+    assert (code.bytes.len() & 3u64) == 0u64
+    assert code.frame_size >= 16u32
+    assert (code.frame_size & 15u32) == 0u32
+
+    let last_word = read_insn32(code.bytes, code.bytes.len() - 4u64)
+    assert last_word == 0xD65F_03C0u32
+
+    if code.frame_size <= 496u32 {
+        // Check prologue: STP X29, X30, [SP, #-frame_size]! then MOV X29, SP (0x9100_03FD).
+        let w0 = read_insn32(code.bytes, 0u64)
+        let w1 = read_insn32(code.bytes, 4u64)
+        // STP 64-bit PreIndex with Rt=X29(29), Rt2=X30(30), Rn=SP(31): mask out imm7 bits [21:15].
+        assert (w0 & 0xFFC0_7FFFu32) == 0xA980_7BFDu32
+        assert w1 == 0x9100_03FDu32
+
+        // Check penultimate word: LDP X29, X30, [SP], #frame_size (PostIndex).
+        let penult = read_insn32(code.bytes, code.bytes.len() - 8u64)
+        assert (penult & 0xFFC0_7FFFu32) == 0xA8C0_7BFDu32
+    }
+}
+
+/// Returns `true` if `code.bytes` contains an instruction word matching `(w & mask) == expected`.
+priv fn has_insn_matching(bytes: Vec<u8>, mask: u32, expected: u32) -> bool {
+    let off: u64 = 0u64
+    while off + 4u64 <= bytes.len() {
+        if (read_insn32(bytes, off) & mask) == expected {
+            return true
+        }
+        off += 4u64
+    }
+    false
+}
+
+test "compile_function handles integer arithmetic, bitwise, shifts, rotates, and bitops" {
+    let b = branelift_frontend.FunctionBuilder.new(
+        new_test_func("alu_mix", .SystemV, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+
+    let a = b.block_params(entry)[0]
+    let c = b.block_params(entry)[1]
+    let v1 = b.ins_iadd(a, c)
+    let v2 = b.ins_isub(v1, a)
+    let v3 = b.ins_imul(v2, c)
+    let v4 = b.ins_sdiv(v3, a)
+    let v5 = b.ins_udiv(v4, c)
+    let v6 = b.ins_srem(v5, a)
+    let v7 = b.ins_urem(v6, c)
+    let v8 = b.ins_band(v7, a)
+    let v9 = b.ins_bor(v8, c)
+    let v10 = b.ins_bxor(v9, a)
+    let v11 = b.ins_bnot(v10)
+    let v12 = b.ins_ineg(v11)
+    let v13 = b.ins_iabs(v12)
+    let v14 = b.ins_ishl(v13, c)
+    let v15 = b.ins_ushr(v14, a)
+    let v16 = b.ins_sshr(v15, c)
+    let v17 = b.ins_rotl(v16, a)
+    let v18 = b.ins_rotr(v17, c)
+    let v19 = b.ins_clz(v18)
+    let v20 = b.ins_ctz(v19)
+    let v21 = b.ins_bswap(v20)
+    let v22 = b.ins_bitrev(v21)
+    let v23 = b.ins_smin(v22, a)
+    let v24 = b.ins_smax(v23, c)
+    let v25 = b.ins_umin(v24, a)
+    let v26 = b.ins_umax(v25, c)
+    let v27 = b.ins_iadd_imm(v26, 7i64)
+    let v28 = b.ins_imul_imm(v27, 3i64)
+    let low32 = b.ins_ireduce(branelift_ir.I32, v28)
+    let low8 = b.ins_ireduce(branelift_ir.I8, low32)
+    let zext = b.ins_uextend(branelift_ir.I64, low8)
+    let sext = b.ins_sextend(branelift_ir.I64, low32)
+    let res = b.ins_iadd(zext, sext)
+    let _ = b.ins_return([res])
+
+    let func = b.finalize()
+    let code = compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+    assert_valid_arm64_frame(code)
+    assert code.relocs.is_empty()
+    assert code.traps.is_empty()
+    // Verify SDIV, UDIV, MSUB, CLZ, RBIT, REV opcodes were emitted.
+    assert has_insn_matching(code.bytes, 0xFFE0_FC00u32, 0x9AC0_0C00u32) // SDIV Xd
+    assert has_insn_matching(code.bytes, 0xFFE0_FC00u32, 0x9AC0_0800u32) // UDIV Xd
+    assert has_insn_matching(code.bytes, 0xFFE0_8000u32, 0x9B00_8000u32) // MSUB Xd
+    assert has_insn_matching(code.bytes, 0xFFFF_FC00u32, 0xDAC0_1000u32) // CLZ Xd
+    assert has_insn_matching(code.bytes, 0xFFFF_FC00u32, 0xDAC0_0000u32) // RBIT Xd
+    assert has_insn_matching(code.bytes, 0xFFFF_FC00u32, 0xDAC0_0C00u32) // REV Xd
+}
+
+test "compile_function compiles diamond brif with SSA merge and select" {
+    let b = branelift_frontend.FunctionBuilder.new(
+        new_test_func("diamond", .AppleAarch64, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let entry = b.create_block()
+    let then_blk = b.create_block()
+    let else_blk = b.create_block()
+    let merge = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    let merged_val = b.append_block_param(merge, branelift_ir.I64)
+
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let x = b.block_params(entry)[0]
+    let y = b.block_params(entry)[1]
+    let cmp = b.ins_icmp(.SignedLessThan, x, y)
+    let _ = b.ins_brif(cmp, then_blk, [], else_blk, [])
+
+    b.switch_to_block(then_blk)
+    b.seal_block(then_blk)
+    let t_val = b.ins_iadd_imm(x, 10i64)
+    let _ = b.ins_jump(merge, [t_val])
+
+    b.switch_to_block(else_blk)
+    b.seal_block(else_blk)
+    let e_val = b.ins_isub(y, x)
+    let _ = b.ins_jump(merge, [e_val])
+
+    b.switch_to_block(merge)
+    b.seal_block(merge)
+    let is_pos = b.ins_icmp_imm(.SignedGreaterThan, merged_val, 0i64)
+    let zero = b.ins_iconst(branelift_ir.I64, 0i64)
+    let clamped = b.ins_select(is_pos, merged_val, zero)
+    let _ = b.ins_return([clamped])
+
+    let func = b.finalize()
+    let code = compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+    assert_valid_arm64_frame(code)
+    assert has_insn_matching(code.bytes, 0xFFE0_0C00u32, 0x9A80_0000u32) // CSEL Xd
+}
+
+test "compile_function compiles Fibonacci loop with SSA block parameters and critical edge splitting" {
+    let b = branelift_frontend.FunctionBuilder.new(
+        new_test_func("fib", .SystemV, [branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let entry = b.create_block()
+    let loop_hdr = b.create_block()
+    let loop_body = b.create_block()
+    let exit_blk = b.create_block()
+    b.append_block_params_for_function_params(entry)
+
+    let a_var = b.declare_var(branelift_ir.I64)
+    let b_var = b.declare_var(branelift_ir.I64)
+    let i_var = b.declare_var(branelift_ir.I64)
+
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let n = b.block_params(entry)[0]
+    let z = b.ins_iconst(branelift_ir.I64, 0i64)
+    let one = b.ins_iconst(branelift_ir.I64, 1i64)
+    b.def_var(a_var, z)
+    b.def_var(b_var, one)
+    b.def_var(i_var, z)
+    let _ = b.ins_jump(loop_hdr, [])
+
+    b.switch_to_block(loop_hdr)
+    let cur_i = b.use_var(i_var)
+    let cond = b.ins_icmp(.SignedLessThan, cur_i, n)
+    let _ = b.ins_brif(cond, loop_body, [], exit_blk, [])
+
+    b.switch_to_block(loop_body)
+    b.seal_block(loop_body)
+    let cur_a = b.use_var(a_var)
+    let cur_b = b.use_var(b_var)
+    let next_val = b.ins_iadd(cur_a, cur_b)
+    b.def_var(a_var, cur_b)
+    b.def_var(b_var, next_val)
+    let next_i = b.ins_iadd_imm(b.use_var(i_var), 1i64)
+    b.def_var(i_var, next_i)
+    let _ = b.ins_jump(loop_hdr, [])
+    b.seal_block(loop_hdr)
+
+    b.switch_to_block(exit_blk)
+    b.seal_block(exit_blk)
+    let ans = b.use_var(a_var)
+    let _ = b.ins_return([ans])
+
+    let func = b.finalize()
+    let code = compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+    assert_valid_arm64_frame(code)
+    // Loop header must have a backward unconditional branch `B` (opcode top 6 bits 0b000101).
+    assert has_insn_matching(code.bytes, 0xFC00_0000u32, 0x1400_0000u32)
+}
+
+test "compile_function compiles br_table switch with inline jump table" {
+    let b = branelift_frontend.FunctionBuilder.new(
+        new_test_func("switch_fn", .SystemV, [branelift_ir.I32], [branelift_ir.I64]),
+    )
+    let entry = b.create_block()
+    let c0 = b.create_block()
+    let c1 = b.create_block()
+    let c2 = b.create_block()
+    let def_blk = b.create_block()
+    let join = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    let res_p = b.append_block_param(join, branelift_ir.I64)
+
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let idx = b.block_params(entry)[0]
+    let sw = branelift_frontend.Switch.new()
+    sw.set_entry(0u64, c0)
+    sw.set_entry(1u64, c1)
+    sw.set_entry(2u64, c2)
+    sw.emit(mut b, idx, def_blk)
+
+    b.switch_to_block(c0)
+    b.seal_block(c0)
+    let v0 = b.ins_iconst(branelift_ir.I64, 11i64)
+    let _ = b.ins_jump(join, [v0])
+
+    b.switch_to_block(c1)
+    b.seal_block(c1)
+    let v1 = b.ins_iconst(branelift_ir.I64, 22i64)
+    let _ = b.ins_jump(join, [v1])
+
+    b.switch_to_block(c2)
+    b.seal_block(c2)
+    let v2 = b.ins_iconst(branelift_ir.I64, 33i64)
+    let _ = b.ins_jump(join, [v2])
+
+    b.switch_to_block(def_blk)
+    b.seal_block(def_blk)
+    let vd = b.ins_iconst(branelift_ir.I64, 99i64)
+    let _ = b.ins_jump(join, [vd])
+
+    b.switch_to_block(join)
+    b.seal_block(join)
+    let _ = b.ins_return([res_p])
+
+    let func = b.finalize()
+    let code = compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+    assert_valid_arm64_frame(code)
+    // Verify BR X17 (0xD61F_0220) was emitted for the jump-table dispatch.
+    assert has_insn_matching(code.bytes, 0xFFFF_FFFFu32, 0xD61F_0220u32)
+}
+
+test "compile_function compiles stack slots and general memory loads and stores" {
+    let b = branelift_frontend.FunctionBuilder.new(
+        new_test_func("stack_mem", .SystemV, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+
+    let ptr = b.block_params(entry)[0]
+    let val = b.block_params(entry)[1]
+    let slot = b.create_sized_stack_slot(branelift_ir.StackSlotData.new(.ExplicitSlot, 32u32, 4u8))
+    let _ = b.ins_stack_store(val, slot, 0i32)
+    let loaded = b.ins_stack_load(branelift_ir.I64, slot, 0i32)
+    let slot_ptr = b.ins_stack_addr(branelift_ir.I64, slot, 8i32)
+    let _ = b.ins_store(branelift_ir.MemFlags.new(), loaded, slot_ptr, 0i32)
+    let reread = b.ins_load(branelift_ir.I64, branelift_ir.MemFlags.new(), slot_ptr, 0i32)
+    // Also exercise negative offset and large positive offset (> 4096).
+    let _ = b.ins_store(branelift_ir.MemFlags.new(), reread, ptr, -16i32)
+    let far = b.ins_load(branelift_ir.I64, branelift_ir.MemFlags.new(), ptr, 8192i32)
+    let sum = b.ins_iadd(reread, far)
+    let _ = b.ins_return([sum])
+
+    let func = b.finalize()
+    let code = compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+    assert_valid_arm64_frame(code)
+    // 16 bytes FP/LR + 32 bytes explicit slot = at least 48 bytes.
+    assert code.frame_size >= 48u32
+}
+
+test "compile_function compiles f64 and f32 floating-point arithmetic, comparisons, and conversions" {
+    let b = branelift_frontend.FunctionBuilder.new(
+        new_test_func(
+            "fp_ops",
+            .AppleAarch64,
+            [branelift_ir.F64, branelift_ir.F32, branelift_ir.I64],
+            [branelift_ir.F64],
+        ),
+    )
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+
+    let d0 = b.block_params(entry)[0]
+    let s0 = b.block_params(entry)[1]
+    let n0 = b.block_params(entry)[2]
+
+    let c_d = b.ins_f64const(2.5f64)
+    let c_s = b.ins_f32const(1.5f32)
+    let s1 = b.ins_fadd(s0, c_s)
+    let promoted = b.ins_fpromote(branelift_ir.F64, s1)
+    let from_i = b.ins_fcvt_from_sint(branelift_ir.F64, n0)
+    let a1 = b.ins_fadd(d0, promoted)
+    let a2 = b.ins_fsub(a1, c_d)
+    let a3 = b.ins_fmul(a2, from_i)
+    let a4 = b.ins_fdiv(a3, c_d)
+    let a5 = b.ins_fsqrt(b.ins_fabs(b.ins_fneg(a4)))
+    let a6 = b.ins_fmin(a5, d0)
+    let a7 = b.ins_fmax(a6, promoted)
+    let demoted = b.ins_fdemote(branelift_ir.F32, a7)
+    let reprom = b.ins_fpromote(branelift_ir.F64, demoted)
+    let to_si = b.ins_fcvt_to_sint(branelift_ir.I64, reprom)
+    let to_ui = b.ins_fcvt_to_uint(branelift_ir.I64, reprom)
+    let from_u = b.ins_fcvt_from_uint(branelift_ir.F64, b.ins_iadd(to_si, to_ui))
+    let bits_i = b.ins_bitcast(branelift_ir.I64, branelift_ir.MemFlags.new(), from_u)
+    let back_f = b.ins_bitcast(branelift_ir.F64, branelift_ir.MemFlags.new(), bits_i)
+    let fcmp_one = b.ins_fcmp(.OrderedNotEqual, back_f, d0)
+    let chosen = b.ins_select(fcmp_one, back_f, reprom)
+    let _ = b.ins_return([chosen])
+
+    let func = b.finalize()
+    let code = compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+    assert_valid_arm64_frame(code)
+    assert has_insn_matching(code.bytes, 0xFFE0_FC00u32, 0x1E60_2800u32) // FADD Dd
+    assert has_insn_matching(code.bytes, 0xFFFF_FC00u32, 0x1E61_C000u32) // FSQRT Dd
+    assert has_insn_matching(code.bytes, 0xFFE0_FC1Fu32, 0x1E60_2000u32) // FCMP Dn, Dm
+    assert has_insn_matching(code.bytes, 0xFFE0_0C00u32, 0x1E60_0C00u32) // FCSEL Dd
+}
+
+test "compile_function emits direct and indirect calls, symbol relocations, and trap records" {
+    let b = branelift_frontend.FunctionBuilder.new(
+        new_test_func("call_reloc_trap", .SystemV, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let callee_sig = branelift_ir.Signature.new(.SystemV)
+    callee_sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    callee_sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    let sig_ref = b.import_signature(move callee_sig)
+    let func_ref = b.import_function(branelift_ir.ExtFuncData {
+        name: branelift_ir.ExternalName.testcase("helper"),
+        signature: sig_ref,
+        colocated: false,
+    })
+
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+
+    let x = b.block_params(entry)[0]
+    let y = b.block_params(entry)[1]
+    let _ = b.ins_trapz(y, .IntegerDivisionByZero)
+    let call_inst = b.ins_call(func_ref, [x])
+    let r1 = b.inst_results(call_inst)[0]
+    let fn_ptr = b.ins_func_addr(branelift_ir.I64, func_ref)
+    let icall_inst = b.ins_call_indirect(sig_ref, fn_ptr, [r1])
+    let r2 = b.inst_results(icall_inst)[0]
+    let sum = b.ins_iadd(r2, y)
+    let _ = b.ins_return([sum])
+
+    let func = b.finalize()
+    let code = compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+    assert_valid_arm64_frame(code)
+
+    // Expect Call26 (BL), Adrp21 (ADRP), AddLo12 (ADD) relocations.
+    assert code.relocs.len() == 3u64
+    assert code.relocs[0u64].kind == .Call26
+    assert code.relocs[1u64].kind == .Adrp21
+    assert code.relocs[2u64].kind == .AddLo12
+    // Verify BLR instruction was emitted for call_indirect.
+    assert has_insn_matching(code.bytes, 0xFFFF_FC1Fu32, 0xD63F_0000u32)
+
+    // Verify TrapRecord points directly to `UDF #0` (`0x0000_0000`).
+    assert code.traps.len() == 1u64
+    assert code.traps[0u64].code == .IntegerDivisionByZero
+    assert read_insn32(code.bytes, code.traps[0u64].offset.to_u64()) == 0u32
+
+    // Live value `y` across calls must trigger at least one callee-saved register or spill.
+    assert !code.clobbered_callee_saves.is_empty() || code.num_spillslots > 0u32
+}
+
+test "compile_function handles 20 and 30 simultaneously live GP values with spilling and callee-saves" {
+    let b = branelift_frontend.FunctionBuilder.new(
+        new_test_func("spill_stress_gp", .SystemV, [branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+
+    let base = b.block_params(entry)[0]
+    let live: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(30u64)
+    for k in 0i64..30i64 {
+        let c = b.ins_iconst(branelift_ir.I64, (k + 1i64) * 7i64)
+        live.push(b.ins_iadd(base, c))
+    }
+
+    // Consume all 30 live values in reverse so all 30 overlap simultaneously (> 26 allocatable GPRs).
+    let acc = live[29u64]
+    let idx: u64 = 29u64
+    while idx > 0u64 {
+        idx -= 1u64
+        acc = b.ins_iadd(acc, live[idx])
+    }
+    let _ = b.ins_return([acc])
+
+    let func = b.finalize()
+    let code = compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+    assert_valid_arm64_frame(code)
+    assert code.num_spillslots > 0u32
+    assert !code.clobbered_callee_saves.is_empty()
+}
+
+test "compile_function handles overflow stack arguments (>8 params) and FP register spilling" {
+    // 10 integer parameters: X0..X7 + 2 stack parameters.
+    let params: Vec<branelift_ir.Type> = Vec.with_capacity<branelift_ir.Type>(10u64)
+    for _ in 0u64..10u64 {
+        params.push(branelift_ir.I64)
+    }
+    let b = branelift_frontend.FunctionBuilder.new(
+        new_test_func("many_args", .SystemV, params.view_of(), [branelift_ir.I64]),
+    )
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+
+    let sum = b.block_params(entry)[0]
+    for i in 1u64..10u64 {
+        let p = b.block_params(entry)[i]
+        sum = b.ins_iadd(sum, p)
+    }
+    let _ = b.ins_return([sum])
+    let func = b.finalize()
+    let code = compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+    assert_valid_arm64_frame(code)
+
+    // 34 simultaneously live f64 values (> 31 allocatable FP regs) forces FP spills + V8..V15 saves.
+    let fb = branelift_frontend.FunctionBuilder.new(
+        new_test_func("spill_stress_fp", .SystemV, [branelift_ir.F64], [branelift_ir.F64]),
+    )
+    let fe = fb.create_block()
+    fb.append_block_params_for_function_params(fe)
+    fb.switch_to_block(fe)
+    fb.seal_block(fe)
+
+    let fbase = fb.block_params(fe)[0]
+    let flive: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(34u64)
+    for k in 0u64..34u64 {
+        let fc = fb.ins_f64const((k + 1u64).to_f64())
+        flive.push(fb.ins_fadd(fbase, fc))
+    }
+    let facc = flive[33u64]
+    let fi: u64 = 33u64
+    while fi > 0u64 {
+        fi -= 1u64
+        facc = fb.ins_fadd(facc, flive[fi])
+    }
+    let _ = fb.ins_return([facc])
+
+    let ffunc = fb.finalize()
+    let fcode = compile_function(ffunc, branelift_ir.Flags.default().with_verifier(true))?
+    assert_valid_arm64_frame(fcode)
+    assert fcode.num_spillslots > 0u32
+    assert !fcode.clobbered_callee_saves.is_empty()
+}

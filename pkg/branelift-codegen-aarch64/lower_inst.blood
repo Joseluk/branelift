@@ -1,0 +1,508 @@
+/// Per-instruction lowering from `branelift_ir.InstructionData` into `AArch64Inst` sequences
+/// (dispatch, nullary, unary, and binary arithmetic/bitwise/shift/FP operations).
+namespace branelift_codegen_aarch64
+
+/// Lowers a single Cranelift IR instruction `inst` into `ctx.vcode.blocks[vb]`.
+pub fn lower_ir_inst(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+) fails { CodegenError } {
+    let data = func.dfg.insts.at(inst)
+    let op = data.opcode()
+
+    match data {
+        .Nullary { .. } => lower_nullary(mut ctx, func, vb, inst, op)?
+        .Unary { arg, .. } => lower_unary(mut ctx, func, vb, inst, op, arg)?
+        .UnaryImm { imm, .. } => {
+            if !(op is .Iconst) {
+                fail CodegenError.UnsupportedOpcode(op)
+            }
+            let dst = first_result_vreg(mut ctx, func, inst)?
+            ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst, imm: imm.as_u64() })
+        }
+        .UnaryIeee32 { imm, .. } => {
+            let dst = first_result_vreg(mut ctx, func, inst)?
+            ctx.vcode.blocks[vb].insts.push(.MovFpImm {
+                dst,
+                bits: imm.bits().to_u64(),
+                size: .Size32,
+            })
+        }
+        .UnaryIeee64 { imm, .. } => {
+            let dst = first_result_vreg(mut ctx, func, inst)?
+            ctx.vcode.blocks[vb].insts.push(.MovFpImm {
+                dst,
+                bits: imm.bits(),
+                size: .Size64,
+            })
+        }
+        .FuncAddr { func_ref, .. } => {
+            let dst = first_result_vreg(mut ctx, func, inst)?
+            ctx.vcode.blocks[vb].insts.push(.LoadSymbolAddr {
+                dst,
+                symbol: func_ref.as_u32(),
+                addend: 0i64,
+            })
+        }
+        .UnaryGlobalValue { global_value, .. } => {
+            let dst = first_result_vreg(mut ctx, func, inst)?
+            let gv = func.global_values.at(global_value)
+            match gv {
+                .Symbol { offset, .. } => {
+                    ctx.vcode.blocks[vb].insts.push(.LoadSymbolAddr {
+                        dst,
+                        symbol: global_value.as_u32(),
+                        addend: offset.as_i64(),
+                    })
+                }
+                _ => fail CodegenError.UnsupportedOpcode(op)
+            }
+        }
+        .Binary { args, .. } => lower_binary(mut ctx, func, vb, inst, op, args[0], args[1])?
+        .BinaryImm64 { arg, imm, .. } => {
+            lower_binary_imm64(mut ctx, func, vb, inst, op, arg, imm.as_u64())?
+        }
+        .Ternary { args, .. } => {
+            lower_ternary(mut ctx, func, vb, inst, op, args[0], args[1], args[2])?
+        }
+        .IntCompare { cond, args, .. } => {
+            lower_icmp(mut ctx, func, vb, inst, cond, args[0], args[1])?
+        }
+        .IntCompareImm { cond, arg, imm, .. } => {
+            lower_icmp_imm(mut ctx, func, vb, inst, cond, arg, imm.as_u64())?
+        }
+        .FloatCompare { cond, args, .. } => {
+            lower_fcmp(mut ctx, func, vb, inst, cond, args[0], args[1])?
+        }
+        .Load { arg, offset, .. } => {
+            lower_load(mut ctx, func, vb, inst, op, arg, offset.as_i32())?
+        }
+        .LoadNoOffset { arg, .. } => {
+            if op is .Bitcast {
+                lower_unary(mut ctx, func, vb, inst, op, arg)?
+            } else {
+                lower_load(mut ctx, func, vb, inst, op, arg, 0i32)?
+            }
+        }
+        .Store { args, offset, .. } => {
+            lower_store(mut ctx, func, vb, op, args[0], args[1], offset.as_i32())?
+        }
+        .StoreNoOffset { args, .. } => {
+            lower_store(mut ctx, func, vb, op, args[0], args[1], 0i32)?
+        }
+        .StackLoad { stack_slot, offset, .. } => {
+            lower_stack_load_or_addr(mut ctx, func, vb, inst, op, stack_slot, offset.as_i32())?
+        }
+        .StackStore { arg, stack_slot, offset, .. } => {
+            let src = ctx.vreg_for_value(func, arg)?
+            let width = mem_width_for_type(func.dfg.value_type(arg))?
+            ctx.vcode.blocks[vb].insts.push(.StackStore {
+                width,
+                src,
+                slot: stack_slot.as_u32(),
+                offset: offset.as_i32(),
+            })
+        }
+        .Call { func_ref, args, .. } => {
+            lower_call_direct(mut ctx, func, vb, inst, func_ref, args)?
+        }
+        .CallIndirect { sig_ref, args, .. } => {
+            lower_call_indirect(mut ctx, func, vb, inst, sig_ref, args)?
+        }
+        .Jump { destination, .. } => {
+            let target = ctx.vblock_for(func.dfg.block_call_target(destination))?
+            let bargs = lower_block_call_args(mut ctx, func, destination)?
+            ctx.vcode.blocks[vb].succs.push(target)
+            ctx.vcode.blocks[vb].branch_args.push(move bargs)
+            ctx.vcode.blocks[vb].insts.push(.Jump { target })
+        }
+        .Brif { arg, blocks, .. } => {
+            let cond = ctx.vreg_for_value(func, arg)?
+            let bits = int_type_bits(func.dfg.value_type(arg))?
+            let then_b = ctx.vblock_for(func.dfg.block_call_target(blocks[0]))?
+            let else_b = ctx.vblock_for(func.dfg.block_call_target(blocks[1]))?
+            let then_args = lower_block_call_args(mut ctx, func, blocks[0])?
+            let else_args = lower_block_call_args(mut ctx, func, blocks[1])?
+            ctx.vcode.blocks[vb].succs.push(then_b)
+            ctx.vcode.blocks[vb].succs.push(else_b)
+            ctx.vcode.blocks[vb].branch_args.push(move then_args)
+            ctx.vcode.blocks[vb].branch_args.push(move else_args)
+            ctx.vcode.blocks[vb].insts.push(.CondBr {
+                cond,
+                bits,
+                then_target: then_b,
+                else_target: else_b,
+            })
+        }
+        .BranchTable { arg, table, .. } => {
+            lower_br_table(mut ctx, func, vb, arg, table)?
+        }
+        .Trap { code, .. } => {
+            ctx.vcode.blocks[vb].insts.push(.Trap { code })
+        }
+        .CondTrap { arg, code, .. } => {
+            let cond = ctx.vreg_for_value(func, arg)?
+            let bits = int_type_bits(func.dfg.value_type(arg))?
+            let trap_on_zero = op is .Trapz
+            ctx.vcode.blocks[vb].insts.push(.TrapIf { cond, bits, trap_on_zero, code })
+        }
+        .MultiAry { args, .. } => {
+            if !(op is .Return) {
+                fail CodegenError.UnsupportedOpcode(op)
+            }
+            lower_return(mut ctx, func, vb, args)?
+        }
+        _ => fail CodegenError.UnsupportedOpcode(op)
+    }
+}
+
+/// Returns the `VReg` for the first SSA result of `inst`.
+priv fn first_result_vreg(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    inst: branelift_ir.Inst,
+) -> branelift_regalloc.VReg fails { CodegenError } {
+    let res = func.dfg.inst_results(inst)
+    if res.len == 0u64 {
+        fail CodegenError.InvalidFunction("expected instruction to produce a result")
+    }
+    ctx.vreg_for_value(func, res[0])?
+}
+
+/// Lowers `Nop`, `Null`, `Fence`, and `Debugtrap`.
+priv fn lower_nullary(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+    op: branelift_ir.Opcode,
+) fails { CodegenError } {
+    match op {
+        .Nop => ctx.vcode.blocks[vb].insts.push(.Nop)
+        .Fence => ctx.vcode.blocks[vb].insts.push(.Fence)
+        .Debugtrap => ctx.vcode.blocks[vb].insts.push(.Trap { code: .User(0u8) })
+        .Null => {
+            let dst = first_result_vreg(mut ctx, func, inst)?
+            ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst, imm: 0u64 })
+        }
+        _ => fail CodegenError.UnsupportedOpcode(op)
+    }
+}
+
+/// Lowers unary integer, bit-manipulation, extension, and floating-point ops.
+priv fn lower_unary(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+    op: branelift_ir.Opcode,
+    arg: branelift_ir.Value,
+) fails { CodegenError } {
+    let dst = first_result_vreg(mut ctx, func, inst)?
+    let src = ctx.vreg_for_value(func, arg)?
+    let src_ty = func.dfg.value_type(arg)
+    let dst_ty = func.dfg.value_type(func.dfg.first_result(inst))
+    let src_sz = type_operand_size(src_ty)?
+    let dst_sz = type_operand_size(dst_ty)?
+
+    match op {
+        .Ineg => ctx.vcode.blocks[vb].insts.push(.Neg { size: dst_sz, dst, src })
+        .Bnot => ctx.vcode.blocks[vb].insts.push(.Not { size: dst_sz, dst, src })
+        .Clz => ctx.vcode.blocks[vb].insts.push(.Clz { size: dst_sz, dst, src })
+        .Bitrev => ctx.vcode.blocks[vb].insts.push(.Rbit { size: dst_sz, dst, src })
+        .Bswap => {
+            let bits = int_type_bits(dst_ty)?
+            ctx.vcode.blocks[vb].insts.push(.Rev { size: dst_sz, bits, dst, src })
+        }
+        .Ctz => {
+            let tmp = ctx.vcode.alloc_vreg(.Int)
+            ctx.vcode.blocks[vb].insts.push(.Rbit { size: dst_sz, dst: tmp, src })
+            ctx.vcode.blocks[vb].insts.push(.Clz { size: dst_sz, dst, src: tmp })
+        }
+        .Iabs => {
+            let bits = int_type_bits(dst_ty)?
+            let zero = ctx.vcode.alloc_vreg(.Int)
+            let neg_v = ctx.vcode.alloc_vreg(.Int)
+            ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst: zero, imm: 0u64 })
+            ctx.vcode.blocks[vb].insts.push(.CmpRR {
+                size: dst_sz,
+                bits,
+                signed: true,
+                lhs: src,
+                rhs: zero,
+            })
+            ctx.vcode.blocks[vb].insts.push(.Neg { size: dst_sz, dst: neg_v, src })
+            ctx.vcode.blocks[vb].insts.push(.Csel {
+                size: dst_sz,
+                cond: .GE,
+                dst,
+                if_true: src,
+                if_false: neg_v,
+            })
+        }
+        .Uextend => {
+            ctx.vcode.blocks[vb].insts.push(.ExtR {
+                op: .Uextend,
+                from_bits: int_type_bits(src_ty)?,
+                to_bits: int_type_bits(dst_ty)?,
+                dst,
+                src,
+            })
+        }
+        .Sextend => {
+            ctx.vcode.blocks[vb].insts.push(.ExtR {
+                op: .Sextend,
+                from_bits: int_type_bits(src_ty)?,
+                to_bits: int_type_bits(dst_ty)?,
+                dst,
+                src,
+            })
+        }
+        .Ireduce => {
+            ctx.vcode.blocks[vb].insts.push(.ExtR {
+                op: .Ireduce,
+                from_bits: int_type_bits(src_ty)?,
+                to_bits: int_type_bits(dst_ty)?,
+                dst,
+                src,
+            })
+        }
+        .Sqrt => ctx.vcode.blocks[vb].insts.push(.FpSqrt { size: dst_sz, dst, src })
+        .Fneg => ctx.vcode.blocks[vb].insts.push(.FpNeg { size: dst_sz, dst, src })
+        .Fabs => ctx.vcode.blocks[vb].insts.push(.FpAbs { size: dst_sz, dst, src })
+        .Ceil => ctx.vcode.blocks[vb].insts.push(.FpRound { op: .Ceil, size: dst_sz, dst, src })
+        .Floor => ctx.vcode.blocks[vb].insts.push(.FpRound { op: .Floor, size: dst_sz, dst, src })
+        .Trunc => ctx.vcode.blocks[vb].insts.push(.FpRound { op: .Trunc, size: dst_sz, dst, src })
+        .Nearest => ctx.vcode.blocks[vb].insts.push(.FpRound { op: .Nearest, size: dst_sz, dst, src })
+        .Fpromote => {
+            ctx.vcode.blocks[vb].insts.push(.FpCvt {
+                op: .Fpromote,
+                src_size: src_sz,
+                dst_size: dst_sz,
+                dst,
+                src,
+            })
+        }
+        .Fdemote => {
+            ctx.vcode.blocks[vb].insts.push(.FpCvt {
+                op: .Fdemote,
+                src_size: src_sz,
+                dst_size: dst_sz,
+                dst,
+                src,
+            })
+        }
+        .FcvtFromSint => {
+            let eff_src = maybe_extend_narrow_int(mut ctx, vb, src, src_ty, true)?
+            ctx.vcode.blocks[vb].insts.push(.FpCvt {
+                op: .FcvtFromSint,
+                src_size: src_sz,
+                dst_size: dst_sz,
+                dst,
+                src: eff_src,
+            })
+        }
+        .FcvtFromUint => {
+            let eff_src = maybe_extend_narrow_int(mut ctx, vb, src, src_ty, false)?
+            ctx.vcode.blocks[vb].insts.push(.FpCvt {
+                op: .FcvtFromUint,
+                src_size: src_sz,
+                dst_size: dst_sz,
+                dst,
+                src: eff_src,
+            })
+        }
+        .FcvtToSint | .FcvtToSintSat => {
+            ctx.vcode.blocks[vb].insts.push(.FpCvt {
+                op: .FcvtToSint,
+                src_size: src_sz,
+                dst_size: dst_sz,
+                dst,
+                src,
+            })
+        }
+        .FcvtToUint | .FcvtToUintSat => {
+            ctx.vcode.blocks[vb].insts.push(.FpCvt {
+                op: .FcvtToUint,
+                src_size: src_sz,
+                dst_size: dst_sz,
+                dst,
+                src,
+            })
+        }
+        .Bitcast => {
+            ctx.vcode.blocks[vb].insts.push(.FpCvt {
+                op: .Bitcast,
+                src_size: src_sz,
+                dst_size: dst_sz,
+                dst,
+                src,
+            })
+        }
+        _ => fail CodegenError.UnsupportedOpcode(op)
+    }
+}
+
+/// Extends an `I8`/`I16` value to 32-bit for instructions that inspect upper bits in a `W` register.
+priv fn maybe_extend_narrow_int(
+    mut ctx: LowerContext,
+    vb: u64,
+    src: branelift_regalloc.VReg,
+    ty: branelift_ir.Type,
+    signed: bool,
+) -> branelift_regalloc.VReg fails { CodegenError } {
+    let bits = int_type_bits(ty)?
+    if bits >= 32u8 {
+        return src
+    }
+    let tmp = ctx.vcode.alloc_vreg(.Int)
+    let ext_op: ExtOp = if signed { .Sextend } else { .Uextend }
+    ctx.vcode.blocks[vb].insts.push(.ExtR {
+        op: ext_op,
+        from_bits: bits,
+        to_bits: 32u8,
+        dst: tmp,
+        src,
+    })
+    tmp
+}
+
+/// Lowers binary integer and floating-point operations.
+priv fn lower_binary(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+    op: branelift_ir.Opcode,
+    lhs_val: branelift_ir.Value,
+    rhs_val: branelift_ir.Value,
+) fails { CodegenError } {
+    let dst = first_result_vreg(mut ctx, func, inst)?
+    let lhs = ctx.vreg_for_value(func, lhs_val)?
+    let rhs = ctx.vreg_for_value(func, rhs_val)?
+    let ty = func.dfg.value_type(lhs_val)
+    let sz = type_operand_size(ty)?
+
+    lower_binary_vregs(mut ctx, vb, op, ty, sz, dst, lhs, rhs)?
+}
+
+/// Lowers a binary immediate instruction by materializing `imm` into a temporary register.
+priv fn lower_binary_imm64(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    vb: u64,
+    inst: branelift_ir.Inst,
+    op: branelift_ir.Opcode,
+    arg_val: branelift_ir.Value,
+    imm: u64,
+) fails { CodegenError } {
+    let dst = first_result_vreg(mut ctx, func, inst)?
+    let arg = ctx.vreg_for_value(func, arg_val)?
+    let ty = func.dfg.value_type(arg_val)
+    let sz = type_operand_size(ty)?
+    let imm_v = ctx.vcode.alloc_vreg(.Int)
+    ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst: imm_v, imm })
+
+    match op {
+        .IaddImm => lower_binary_vregs(mut ctx, vb, .Iadd, ty, sz, dst, arg, imm_v)?
+        .IrsubImm => lower_binary_vregs(mut ctx, vb, .Isub, ty, sz, dst, imm_v, arg)?
+        .ImulImm => lower_binary_vregs(mut ctx, vb, .Imul, ty, sz, dst, arg, imm_v)?
+        .UdivImm => lower_binary_vregs(mut ctx, vb, .Udiv, ty, sz, dst, arg, imm_v)?
+        .SdivImm => lower_binary_vregs(mut ctx, vb, .Sdiv, ty, sz, dst, arg, imm_v)?
+        .UremImm => lower_binary_vregs(mut ctx, vb, .Urem, ty, sz, dst, arg, imm_v)?
+        .SremImm => lower_binary_vregs(mut ctx, vb, .Srem, ty, sz, dst, arg, imm_v)?
+        .BandImm => lower_binary_vregs(mut ctx, vb, .Band, ty, sz, dst, arg, imm_v)?
+        .BorImm => lower_binary_vregs(mut ctx, vb, .Bor, ty, sz, dst, arg, imm_v)?
+        .BxorImm => lower_binary_vregs(mut ctx, vb, .Bxor, ty, sz, dst, arg, imm_v)?
+        .IshlImm => lower_binary_vregs(mut ctx, vb, .Ishl, ty, sz, dst, arg, imm_v)?
+        .UshrImm => lower_binary_vregs(mut ctx, vb, .Ushr, ty, sz, dst, arg, imm_v)?
+        .SshrImm => lower_binary_vregs(mut ctx, vb, .Sshr, ty, sz, dst, arg, imm_v)?
+        .RotlImm => lower_binary_vregs(mut ctx, vb, .Rotl, ty, sz, dst, arg, imm_v)?
+        .RotrImm => lower_binary_vregs(mut ctx, vb, .Rotr, ty, sz, dst, arg, imm_v)?
+        _ => fail CodegenError.UnsupportedOpcode(op)
+    }
+}
+
+/// Core binary lowering helper operating on already-mapped `VReg`s.
+priv fn lower_binary_vregs(
+    mut ctx: LowerContext,
+    vb: u64,
+    op: branelift_ir.Opcode,
+    ty: branelift_ir.Type,
+    sz: branelift_aarch64_asm.OperandSize,
+    dst: branelift_regalloc.VReg,
+    lhs: branelift_regalloc.VReg,
+    rhs: branelift_regalloc.VReg,
+) fails { CodegenError } {
+    match op {
+        .Iadd => ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Add, size: sz, dst, lhs, rhs })
+        .Isub => ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Sub, size: sz, dst, lhs, rhs })
+        .Imul => ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Mul, size: sz, dst, lhs, rhs })
+        .Band => ctx.vcode.blocks[vb].insts.push(.AluRR { op: .And, size: sz, dst, lhs, rhs })
+        .Bor => ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Or, size: sz, dst, lhs, rhs })
+        .Bxor => ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Xor, size: sz, dst, lhs, rhs })
+        .BandNot => {
+            let tmp = ctx.vcode.alloc_vreg(.Int)
+            ctx.vcode.blocks[vb].insts.push(.Not { size: sz, dst: tmp, src: rhs })
+            ctx.vcode.blocks[vb].insts.push(.AluRR { op: .And, size: sz, dst, lhs, rhs: tmp })
+        }
+        .BorNot => {
+            let tmp = ctx.vcode.alloc_vreg(.Int)
+            ctx.vcode.blocks[vb].insts.push(.Not { size: sz, dst: tmp, src: rhs })
+            ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Or, size: sz, dst, lhs, rhs: tmp })
+        }
+        .BxorNot => {
+            let tmp = ctx.vcode.alloc_vreg(.Int)
+            ctx.vcode.blocks[vb].insts.push(.Not { size: sz, dst: tmp, src: rhs })
+            ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Xor, size: sz, dst, lhs, rhs: tmp })
+        }
+        .Sdiv | .Srem => {
+            let el = maybe_extend_narrow_int(mut ctx, vb, lhs, ty, true)?
+            let er = maybe_extend_narrow_int(mut ctx, vb, rhs, ty, true)?
+            let aop: AluOp = if op is .Sdiv { .Sdiv } else { .Srem }
+            ctx.vcode.blocks[vb].insts.push(.AluRR { op: aop, size: sz, dst, lhs: el, rhs: er })
+        }
+        .Udiv | .Urem => {
+            let el = maybe_extend_narrow_int(mut ctx, vb, lhs, ty, false)?
+            let er = maybe_extend_narrow_int(mut ctx, vb, rhs, ty, false)?
+            let aop: AluOp = if op is .Udiv { .Udiv } else { .Urem }
+            ctx.vcode.blocks[vb].insts.push(.AluRR { op: aop, size: sz, dst, lhs: el, rhs: er })
+        }
+        .Ishl => ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Lsl, size: sz, dst, lhs, rhs })
+        .Ushr => {
+            let el = maybe_extend_narrow_int(mut ctx, vb, lhs, ty, false)?
+            ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Lsr, size: sz, dst, lhs: el, rhs })
+        }
+        .Sshr => {
+            let el = maybe_extend_narrow_int(mut ctx, vb, lhs, ty, true)?
+            ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Asr, size: sz, dst, lhs: el, rhs })
+        }
+        .Rotr => ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Ror, size: sz, dst, lhs, rhs })
+        .Rotl => {
+            let neg_amt = ctx.vcode.alloc_vreg(.Int)
+            ctx.vcode.blocks[vb].insts.push(.Neg { size: sz, dst: neg_amt, src: rhs })
+            ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Ror, size: sz, dst, lhs, rhs: neg_amt })
+        }
+        .Smin | .Smax | .Umin | .Umax => {
+            let bits = int_type_bits(ty)?
+            let signed = op is .Smin | .Smax
+            let cond: branelift_aarch64_asm.Cond = match op {
+                .Smin => .LT
+                .Smax => .GT
+                .Umin => .LO
+                _ => .HI
+            }
+            ctx.vcode.blocks[vb].insts.push(.CmpRR { size: sz, bits, signed, lhs, rhs })
+            ctx.vcode.blocks[vb].insts.push(.Csel { size: sz, cond, dst, if_true: lhs, if_false: rhs })
+        }
+        .Fadd => ctx.vcode.blocks[vb].insts.push(.FpBin { op: .Fadd, size: sz, dst, lhs, rhs })
+        .Fsub => ctx.vcode.blocks[vb].insts.push(.FpBin { op: .Fsub, size: sz, dst, lhs, rhs })
+        .Fmul => ctx.vcode.blocks[vb].insts.push(.FpBin { op: .Fmul, size: sz, dst, lhs, rhs })
+        .Fdiv => ctx.vcode.blocks[vb].insts.push(.FpBin { op: .Fdiv, size: sz, dst, lhs, rhs })
+        .Fmin => ctx.vcode.blocks[vb].insts.push(.FpBin { op: .Fmin, size: sz, dst, lhs, rhs })
+        .Fmax => ctx.vcode.blocks[vb].insts.push(.FpBin { op: .Fmax, size: sz, dst, lhs, rhs })
+        _ => fail CodegenError.UnsupportedOpcode(op)
+    }
+}

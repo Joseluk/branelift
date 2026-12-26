@@ -1,0 +1,345 @@
+/// AArch64 memory addressing, floating-point arithmetic/conversion, branch, jump-table,
+/// and conditional-trap emission helpers.
+namespace branelift_codegen_aarch64
+
+/// Computes the positive `SP`-relative byte offset of `stack_slots[slot] + offset`.
+priv fn stack_slot_eff_offset(
+    frame: FrameLayout,
+    slot: u32,
+    offset: i32,
+) -> u32 fails { CodegenError } {
+    let si = slot.to_u64()
+    if si >= frame.stack_slot_offsets.len() {
+        fail CodegenError.InvalidFunction("stack slot index out of bounds")
+    }
+    let eff = frame.stack_slot_offsets[si].to_i64() + offset.to_i64()
+    if eff < 0i64 {
+        fail CodegenError.InvalidFunction("negative effective stack slot offset")
+    }
+    eff.to_u32()
+}
+
+/// Returns `true` when unsigned `off` can be encoded directly as a scaled `uimm12` for `width`.
+priv fn uimm12_fits(width: MemWidth, off: u32) -> bool {
+    match width {
+        .B8 => off < 4096u32
+        .H16 => (off & 1u32) == 0u32 && (off >> 1u32) < 4096u32
+        .W32 | .F32 => (off & 3u32) == 0u32 && (off >> 2u32) < 4096u32
+        .X64 | .F64 => (off & 7u32) == 0u32 && (off >> 3u32) < 4096u32
+    }
+}
+
+/// Emits a typed load from `[base, #uoff]` assuming `uimm12_fits(width, uoff)` holds.
+priv fn emit_uimm_load(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    width: MemWidth,
+    signed: bool,
+    dst_alloc: branelift_regalloc.Allocation,
+    base: branelift_aarch64_asm.Gpr,
+    uoff: u32,
+) {
+    let .Some(p) = dst_alloc.as_reg() else { return }
+    match width {
+        .B8 => {
+            if signed {
+                branelift_aarch64_asm.ldrsb_uimm(mut buf, .Size64, preg_to_gpr(p), base, uoff)
+            } else {
+                branelift_aarch64_asm.ldrb_uimm(mut buf, preg_to_gpr(p), base, uoff)
+            }
+        }
+        .H16 => {
+            if signed {
+                branelift_aarch64_asm.ldrsh_uimm(mut buf, .Size64, preg_to_gpr(p), base, uoff)
+            } else {
+                branelift_aarch64_asm.ldrh_uimm(mut buf, preg_to_gpr(p), base, uoff)
+            }
+        }
+        .W32 => {
+            if signed {
+                branelift_aarch64_asm.ldrsw_uimm(mut buf, preg_to_gpr(p), base, uoff)
+            } else {
+                branelift_aarch64_asm.ldr_uimm(mut buf, .Size32, preg_to_gpr(p), base, uoff)
+            }
+        }
+        .X64 => branelift_aarch64_asm.ldr_uimm(mut buf, .Size64, preg_to_gpr(p), base, uoff)
+        .F32 => branelift_aarch64_asm.ldr_fp_uimm(mut buf, .Size32, preg_to_fpr(p), base, uoff)
+        .F64 => branelift_aarch64_asm.ldr_fp_uimm(mut buf, .Size64, preg_to_fpr(p), base, uoff)
+    }
+}
+
+/// Emits a typed store to `[base, #uoff]` assuming `uimm12_fits(width, uoff)` holds.
+priv fn emit_uimm_store(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    width: MemWidth,
+    src_alloc: branelift_regalloc.Allocation,
+    base: branelift_aarch64_asm.Gpr,
+    uoff: u32,
+) {
+    let .Some(p) = src_alloc.as_reg() else { return }
+    match width {
+        .B8 => branelift_aarch64_asm.strb_uimm(mut buf, preg_to_gpr(p), base, uoff)
+        .H16 => branelift_aarch64_asm.strh_uimm(mut buf, preg_to_gpr(p), base, uoff)
+        .W32 => branelift_aarch64_asm.str_uimm(mut buf, .Size32, preg_to_gpr(p), base, uoff)
+        .X64 => branelift_aarch64_asm.str_uimm(mut buf, .Size64, preg_to_gpr(p), base, uoff)
+        .F32 => branelift_aarch64_asm.str_fp_uimm(mut buf, .Size32, preg_to_fpr(p), base, uoff)
+        .F64 => branelift_aarch64_asm.str_fp_uimm(mut buf, .Size64, preg_to_fpr(p), base, uoff)
+    }
+}
+
+/// Emits a typed load from `[SP, #uoff]`, materializing `SCRATCH_GP_0` if needed.
+priv fn emit_sp_mem_load(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    width: MemWidth,
+    signed: bool,
+    dst_alloc: branelift_regalloc.Allocation,
+    uoff: u32,
+) {
+    if uimm12_fits(width, uoff) {
+        emit_uimm_load(mut buf, width, signed, dst_alloc, branelift_aarch64_asm.SP, uoff)
+    } else {
+        emit_sp_plus_offset(mut buf, SCRATCH_GP_0, uoff)
+        emit_uimm_load(mut buf, width, signed, dst_alloc, SCRATCH_GP_0, 0u32)
+    }
+}
+
+/// Emits a typed store to `[SP, #uoff]`, materializing `SCRATCH_GP_0` if needed.
+priv fn emit_sp_mem_store(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    width: MemWidth,
+    src_alloc: branelift_regalloc.Allocation,
+    uoff: u32,
+) {
+    if uimm12_fits(width, uoff) {
+        emit_uimm_store(mut buf, width, src_alloc, branelift_aarch64_asm.SP, uoff)
+    } else {
+        emit_sp_plus_offset(mut buf, SCRATCH_GP_0, uoff)
+        emit_uimm_store(mut buf, width, src_alloc, SCRATCH_GP_0, 0u32)
+    }
+}
+
+/// Computes `SCRATCH_GP_0 = base + offset` for any signed 32-bit `offset`.
+priv fn materialize_addr(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    base: branelift_aarch64_asm.Gpr,
+    offset: i32,
+) {
+    if offset >= 0i32 && offset < 4096i32 {
+        branelift_aarch64_asm.add_imm(mut buf, .Size64, SCRATCH_GP_0, base, offset.to_u16(), false)
+    } else if offset < 0i32 && offset > -4096i32 {
+        let pos = (0i32 - offset).to_u16()
+        branelift_aarch64_asm.sub_imm(mut buf, .Size64, SCRATCH_GP_0, base, pos, false)
+    } else {
+        branelift_aarch64_asm.mov_imm64(mut buf, SCRATCH_GP_1, offset.to_i64().to_u64())
+        branelift_aarch64_asm.add_reg(mut buf, .Size64, SCRATCH_GP_0, base, SCRATCH_GP_1)
+    }
+}
+
+/// Emits a general memory load `[base + offset]`.
+priv fn emit_mem_load(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    width: MemWidth,
+    signed: bool,
+    dst_alloc: branelift_regalloc.Allocation,
+    base: branelift_aarch64_asm.Gpr,
+    offset: i32,
+) {
+    if offset >= 0i32 && uimm12_fits(width, offset.to_u32()) {
+        emit_uimm_load(mut buf, width, signed, dst_alloc, base, offset.to_u32())
+    } else {
+        materialize_addr(mut buf, base, offset)
+        emit_uimm_load(mut buf, width, signed, dst_alloc, SCRATCH_GP_0, 0u32)
+    }
+}
+
+/// Emits a general memory store `[base + offset]`.
+priv fn emit_mem_store(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    width: MemWidth,
+    src_alloc: branelift_regalloc.Allocation,
+    base: branelift_aarch64_asm.Gpr,
+    offset: i32,
+) {
+    if offset >= 0i32 && uimm12_fits(width, offset.to_u32()) {
+        emit_uimm_store(mut buf, width, src_alloc, base, offset.to_u32())
+    } else {
+        materialize_addr(mut buf, base, offset)
+        emit_uimm_store(mut buf, width, src_alloc, SCRATCH_GP_0, 0u32)
+    }
+}
+
+/// Emits scalar floating-point binary operations.
+priv fn emit_fp_bin(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    op: FpBinOp,
+    size: branelift_aarch64_asm.OperandSize,
+    vd: branelift_aarch64_asm.VReg,
+    vn: branelift_aarch64_asm.VReg,
+    vm: branelift_aarch64_asm.VReg,
+) {
+    match op {
+        .Fadd => branelift_aarch64_asm.fadd(mut buf, size, vd, vn, vm)
+        .Fsub => branelift_aarch64_asm.fsub(mut buf, size, vd, vn, vm)
+        .Fmul => branelift_aarch64_asm.fmul(mut buf, size, vd, vn, vm)
+        .Fdiv => branelift_aarch64_asm.fdiv(mut buf, size, vd, vn, vm)
+        .Fmin => branelift_aarch64_asm.fmin(mut buf, size, vd, vn, vm)
+        .Fmax => branelift_aarch64_asm.fmax(mut buf, size, vd, vn, vm)
+    }
+}
+
+/// Emits floating-point / integer conversions and bitwise casts.
+priv fn emit_fp_cvt(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    op: FpCvtOp,
+    src_size: branelift_aarch64_asm.OperandSize,
+    dst_size: branelift_aarch64_asm.OperandSize,
+    dst_alloc: branelift_regalloc.Allocation,
+    src_alloc: branelift_regalloc.Allocation,
+) {
+    let .Some(dp) = dst_alloc.as_reg() else { return }
+    let .Some(sp) = src_alloc.as_reg() else { return }
+    match op {
+        .Fpromote => branelift_aarch64_asm.fcvt_s_to_d(mut buf, preg_to_fpr(dp), preg_to_fpr(sp))
+        .Fdemote => branelift_aarch64_asm.fcvt_d_to_s(mut buf, preg_to_fpr(dp), preg_to_fpr(sp))
+        .FcvtFromSint => {
+            branelift_aarch64_asm.scvtf(mut buf, dst_size, src_size, preg_to_fpr(dp), preg_to_gpr(sp))
+        }
+        .FcvtFromUint => {
+            branelift_aarch64_asm.ucvtf(mut buf, dst_size, src_size, preg_to_fpr(dp), preg_to_gpr(sp))
+        }
+        .FcvtToSint => {
+            branelift_aarch64_asm.fcvtzs(mut buf, dst_size, src_size, preg_to_gpr(dp), preg_to_fpr(sp))
+        }
+        .FcvtToUint => {
+            branelift_aarch64_asm.fcvtzu(mut buf, dst_size, src_size, preg_to_gpr(dp), preg_to_fpr(sp))
+        }
+        .Bitcast => {
+            if (sp.class() is .Int) && !(dp.class() is .Int) {
+                branelift_aarch64_asm.fmov_from_gpr(mut buf, dst_size, preg_to_fpr(dp), preg_to_gpr(sp))
+            } else if !(sp.class() is .Int) && (dp.class() is .Int) {
+                branelift_aarch64_asm.fmov_to_gpr(mut buf, dst_size, preg_to_gpr(dp), preg_to_fpr(sp))
+            } else if sp.class() is .Int {
+                branelift_aarch64_asm.mov_reg(mut buf, dst_size, preg_to_gpr(dp), preg_to_gpr(sp))
+            } else {
+                branelift_aarch64_asm.fmov_reg(mut buf, dst_size, preg_to_fpr(dp), preg_to_fpr(sp))
+            }
+        }
+    }
+}
+
+/// Emits conditional branch `CondBr` with narrow-masking and fallthrough elision.
+priv fn emit_cond_br(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    cond_reg: branelift_aarch64_asm.Gpr,
+    bits: u8,
+    then_target: u32,
+    else_target: u32,
+    block_labels: Vec<branelift_aarch64_asm.Label>,
+    next_block: Option<u32>,
+) {
+    let (test_reg, test_sz): (branelift_aarch64_asm.Gpr, branelift_aarch64_asm.OperandSize) =
+        if bits == 8u8 {
+            branelift_aarch64_asm.uxtb(mut buf, SCRATCH_GP_1, cond_reg)
+            (SCRATCH_GP_1, .Size32)
+        } else if bits == 16u8 {
+            branelift_aarch64_asm.uxth(mut buf, SCRATCH_GP_1, cond_reg)
+            (SCRATCH_GP_1, .Size32)
+        } else if bits == 32u8 {
+            (cond_reg, .Size32)
+        } else {
+            (cond_reg, .Size64)
+        }
+
+    let then_lbl = block_labels[then_target.to_u64()]
+    let else_lbl = block_labels[else_target.to_u64()]
+
+    if next_block is .Some(nb) && nb == then_target {
+        branelift_aarch64_asm.cbz_label(mut buf, test_sz, test_reg, else_lbl)
+    } else if next_block is .Some(nb) && nb == else_target {
+        branelift_aarch64_asm.cbnz_label(mut buf, test_sz, test_reg, then_lbl)
+    } else {
+        branelift_aarch64_asm.cbnz_label(mut buf, test_sz, test_reg, then_lbl)
+        branelift_aarch64_asm.b_label(mut buf, else_lbl)
+    }
+}
+
+/// Emits a bounds-checked branch-table dispatch using an inline 4-byte `B target_i` jump table.
+priv fn emit_br_table(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    idx_reg: branelift_aarch64_asm.Gpr,
+    size: branelift_aarch64_asm.OperandSize,
+    default_target: u32,
+    targets: Vec<u32>,
+    block_labels: Vec<branelift_aarch64_asm.Label>,
+) {
+    let def_lbl = block_labels[default_target.to_u64()]
+    let count = targets.len()
+    if count == 0u64 {
+        branelift_aarch64_asm.b_label(mut buf, def_lbl)
+        return
+    }
+
+    if count < 4096u64 {
+        branelift_aarch64_asm.cmp_imm(mut buf, size, idx_reg, count.to_u16(), false)
+    } else {
+        branelift_aarch64_asm.mov_imm64(mut buf, SCRATCH_GP_1, count)
+        branelift_aarch64_asm.cmp_reg(mut buf, size, idx_reg, SCRATCH_GP_1)
+    }
+    branelift_aarch64_asm.b_cond_label(mut buf, .HS, def_lbl)
+
+    // Zero-extend 32-bit index to 64-bit in SCRATCH_GP_0 (or copy 64-bit index).
+    if size.is_32() {
+        branelift_aarch64_asm.mov_reg(mut buf, .Size32, SCRATCH_GP_0, idx_reg)
+    } else {
+        branelift_aarch64_asm.mov_reg(mut buf, .Size64, SCRATCH_GP_0, idx_reg)
+    }
+
+    let tbl_lbl = buf.new_label()
+    branelift_aarch64_asm.adr_label(mut buf, SCRATCH_GP_1, tbl_lbl)
+    branelift_aarch64_asm.add_reg_shifted(
+        mut buf,
+        .Size64,
+        SCRATCH_GP_1,
+        SCRATCH_GP_1,
+        SCRATCH_GP_0,
+        .LSL,
+        2u8,
+    )
+    branelift_aarch64_asm.br(mut buf, SCRATCH_GP_1)
+
+    buf.bind_label(tbl_lbl)
+    for t in targets {
+        branelift_aarch64_asm.b_label(mut buf, block_labels[t.to_u64()])
+    }
+}
+
+/// Emits a conditional trap (`CBZ`/`CBNZ` skipping a `UDF` trap site).
+priv fn emit_trap_if(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    cond_reg: branelift_aarch64_asm.Gpr,
+    bits: u8,
+    trap_on_zero: bool,
+    code: branelift_ir.TrapCode,
+) {
+    let (test_reg, test_sz): (branelift_aarch64_asm.Gpr, branelift_aarch64_asm.OperandSize) =
+        if bits == 8u8 {
+            branelift_aarch64_asm.uxtb(mut buf, SCRATCH_GP_1, cond_reg)
+            (SCRATCH_GP_1, .Size32)
+        } else if bits == 16u8 {
+            branelift_aarch64_asm.uxth(mut buf, SCRATCH_GP_1, cond_reg)
+            (SCRATCH_GP_1, .Size32)
+        } else if bits == 32u8 {
+            (cond_reg, .Size32)
+        } else {
+            (cond_reg, .Size64)
+        }
+
+    let skip = buf.new_label()
+    if trap_on_zero {
+        branelift_aarch64_asm.cbnz_label(mut buf, test_sz, test_reg, skip)
+    } else {
+        branelift_aarch64_asm.cbz_label(mut buf, test_sz, test_reg, skip)
+    }
+    buf.add_trap(trap_code_to_u16(code))
+    branelift_aarch64_asm.udf(mut buf, 0u16)
+    buf.bind_label(skip)
+}

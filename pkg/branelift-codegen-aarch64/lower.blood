@@ -1,0 +1,264 @@
+/// Lowering driver converting a `branelift_ir.Function` into `AArch64VCode` with reachable-block
+/// ordering, ABI prologue parameter binding, and SSA value-to-VReg translation.
+namespace branelift_codegen_aarch64
+
+/// Mutable state threaded through IR-to-VCode lowering.
+pub struct LowerContext {
+    pub vcode: AArch64VCode
+    pub func_sig: AbiSig
+    pub ir_block_to_vblock: Vec<Option<u32>>
+    pub value_to_vreg: Vec<Option<branelift_regalloc.VReg>>
+}
+
+/// Resolves IR aliases and returns (or lazily allocates) the `VReg` assigned to `val`.
+pub fn LowerContext.vreg_for_value(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    val: branelift_ir.Value,
+) -> branelift_regalloc.VReg fails { CodegenError } {
+    let canon = func.dfg.resolve_aliases(val)
+    let idx = canon.as_u32().to_u64()
+    if idx >= ctx.value_to_vreg.len() {
+        fail CodegenError.InvalidFunction("SSA value index out of bounds")
+    }
+    if ctx.value_to_vreg[idx] is .Some(existing) {
+        return existing
+    }
+    let ty = func.dfg.value_type(canon)
+    let rc = type_reg_class(ty)?
+    let vr = ctx.vcode.alloc_vreg(rc)
+    ctx.value_to_vreg.items.set(idx, .Some(vr))
+    vr
+}
+
+/// Looks up the VCode block index corresponding to an IR `Block`.
+pub fn LowerContext.vblock_for(
+    ctx: LowerContext,
+    blk: branelift_ir.Block,
+) -> u32 fails { CodegenError } {
+    let idx = blk.as_u32().to_u64()
+    if idx < ctx.ir_block_to_vblock.len() {
+        if ctx.ir_block_to_vblock[idx] is .Some(vb) {
+            return vb
+        }
+    }
+    fail CodegenError.InvalidFunction("branch targets unreachable or invalid block")
+}
+
+/// Lowers `func` under `abi` into `AArch64VCode` (before critical-edge splitting and regalloc).
+pub fn lower_function(
+    func: branelift_ir.Function,
+    move abi: AArch64Abi,
+) -> AArch64VCode fails { CodegenError } {
+    let .Some(entry_ir) = func.layout.entry_block() else {
+        fail CodegenError.InvalidFunction("function has no entry block")
+    }
+
+    let func_sig = abi.compute_sig(func.signature)?
+    let num_ir_blocks = func.dfg.num_blocks()
+    let num_ir_values = func.dfg.num_values()
+
+    // Discover reachable IR blocks from entry and detect if any branch targets entry_ir.
+    let reachable: Vec<bool> = Vec.filled<bool>(num_ir_blocks, false)
+    let entry_has_preds = find_reachable_blocks(func, entry_ir, mut reachable)
+
+    // Order reachable IR blocks following layout order, ensuring entry_ir comes first.
+    let ordered_ir: Vec<branelift_ir.Block> = Vec.new<branelift_ir.Block>()
+    ordered_ir.push(entry_ir)
+    let layout_blocks = func.layout.blocks_vec()
+    for blk in layout_blocks {
+        let bi = blk.as_u32().to_u64()
+        if blk != entry_ir && bi < num_ir_blocks && reachable[bi] {
+            ordered_ir.push(blk)
+        }
+    }
+
+    let ir_block_to_vblock: Vec<Option<u32>> = Vec.filled<Option<u32>>(num_ir_blocks, .None)
+    let vblock_offset: u32 = if entry_has_preds { 1u32 } else { 0u32 }
+    let total_vblocks = ordered_ir.len() + vblock_offset.to_u64()
+
+    for i in 0u64..ordered_ir.len() {
+        let ir_b = ordered_ir[i]
+        ir_block_to_vblock.items.set(ir_b.as_u32().to_u64(), .Some(i.to_u32() + vblock_offset))
+    }
+
+    let stack_slots: Vec<StackSlotInfo> = Vec.with_capacity<StackSlotInfo>(func.stack_slots.len())
+    for i in 0u64..func.stack_slots.len() {
+        let ssd = func.stack_slots.at(branelift_ir.StackSlot.from_u32(i.to_u32()))
+        let shift = if ssd.align_shift > 20u8 { 20u8 } else { ssd.align_shift }
+        let align = 1u32 << shift.to_u32()
+        stack_slots.push(StackSlotInfo { size: ssd.size, align })
+    }
+
+    let blocks: Vec<AArch64Block> = Vec.with_capacity<AArch64Block>(total_vblocks)
+    for _ in 0u64..total_vblocks {
+        blocks.push(AArch64Block {
+            insts: Vec.new<AArch64Inst>(),
+            block_params: Vec.new<branelift_regalloc.VReg>(),
+            succs: Vec.new<u32>(),
+            branch_args: Vec.new<Vec<branelift_regalloc.VReg>>(),
+        })
+    }
+
+    let ctx = LowerContext {
+        vcode: AArch64VCode {
+            abi: move abi,
+            blocks: move blocks,
+            vreg_classes: Vec.new<branelift_regalloc.RegClass>(),
+            stack_slots: move stack_slots,
+            max_outgoing_arg_bytes: 0u32,
+        },
+        func_sig: move func_sig,
+        ir_block_to_vblock: move ir_block_to_vblock,
+        value_to_vreg: Vec.filled<Option<branelift_regalloc.VReg>>(num_ir_values, .None),
+    }
+
+    // Bind function entry parameters and non-entry block parameters.
+    bind_entry_and_block_params(mut ctx, func, entry_ir, ordered_ir, entry_has_preds)?
+
+    // Lower instructions for each reachable IR block.
+    for i in 0u64..ordered_ir.len() {
+        let ir_b = ordered_ir[i]
+        let vb = i + vblock_offset.to_u64()
+        let insts = func.layout.block_insts_vec(ir_b)
+        for inst in insts {
+            lower_ir_inst(mut ctx, func, vb, inst)?
+        }
+        if ctx.vcode.blocks[vb].insts.is_empty() {
+            ctx.vcode.blocks[vb].insts.push(.Trap { code: .UnreachableCodeReached })
+        }
+    }
+
+    ctx.vcode
+}
+
+/// Marks all blocks reachable from `entry_ir` in `reachable` and returns `true` if any reachable
+/// branch targets `entry_ir`.
+priv fn find_reachable_blocks(
+    func: branelift_ir.Function,
+    entry_ir: branelift_ir.Block,
+    mut reachable: Vec<bool>,
+) -> bool {
+    let entry_has_preds = false
+    let work: Vec<branelift_ir.Block> = [entry_ir]
+    reachable.items.set(entry_ir.as_u32().to_u64(), true)
+
+    while !work.is_empty() {
+        let last = work.len() - 1u64
+        let blk = work[last]
+        work.truncate(last)
+
+        let insts = func.layout.block_insts_vec(blk)
+        for inst in insts {
+            let data = func.dfg.insts.at(inst)
+            match data {
+                .Jump { destination, .. } => {
+                    let target = func.dfg.block_call_target(destination)
+                    if target == entry_ir { entry_has_preds = true }
+                    mark_reachable(target, mut reachable, mut work)
+                }
+                .Brif { blocks, .. } => {
+                    let t0 = func.dfg.block_call_target(blocks[0])
+                    let t1 = func.dfg.block_call_target(blocks[1])
+                    if t0 == entry_ir || t1 == entry_ir { entry_has_preds = true }
+                    mark_reachable(t0, mut reachable, mut work)
+                    mark_reachable(t1, mut reachable, mut work)
+                }
+                .BranchTable { table, .. } => {
+                    let jtd = func.jump_tables.at(table)
+                    let def_t = func.dfg.block_call_target(jtd.default_block)
+                    if def_t == entry_ir { entry_has_preds = true }
+                    mark_reachable(def_t, mut reachable, mut work)
+                    for bc in jtd.targets {
+                        let t = func.dfg.block_call_target(bc)
+                        if t == entry_ir { entry_has_preds = true }
+                        mark_reachable(t, mut reachable, mut work)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    entry_has_preds
+}
+
+/// Marks `target` reachable and pushes it onto `work` if not yet visited.
+priv fn mark_reachable(
+    target: branelift_ir.Block,
+    mut reachable: Vec<bool>,
+    mut work: Vec<branelift_ir.Block>,
+) {
+    let ti = target.as_u32().to_u64()
+    if ti < reachable.len() && !reachable[ti] {
+        reachable.items.set(ti, true)
+        work.push(target)
+    }
+}
+
+/// Emits entry `Args` / `LoadIncomingArg` definitions and populates `block_params` for all
+/// non-entry blocks (inserting a synthetic prologue block at index 0 when `entry_has_preds`).
+priv fn bind_entry_and_block_params(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    entry_ir: branelift_ir.Block,
+    ordered_ir: Vec<branelift_ir.Block>,
+    entry_has_preds: bool,
+) fails { CodegenError } {
+    let entry_params = func.dfg.block_params(entry_ir)
+    if entry_params.len != ctx.func_sig.params.len() {
+        fail CodegenError.InvalidFunction("entry block parameter count does not match signature")
+    }
+
+    let reg_defs: Vec<(branelift_regalloc.VReg, branelift_regalloc.PReg)> =
+        Vec.new<(branelift_regalloc.VReg, branelift_regalloc.PReg)>()
+    let stack_loads: Vec<AArch64Inst> = Vec.new<AArch64Inst>()
+    let synth_branch_args: Vec<branelift_regalloc.VReg> = Vec.new<branelift_regalloc.VReg>()
+
+    for i in 0u64..entry_params.len {
+        let ir_val = entry_params[i]
+        let ty = func.dfg.value_type(ir_val)
+        let rc = type_reg_class(ty)?
+        let sz = type_operand_size(ty)?
+        let is_fp = rc is .Float
+
+        let param_vreg = if entry_has_preds {
+            let fresh = ctx.vcode.alloc_vreg(rc)
+            synth_branch_args.push(fresh)
+            fresh
+        } else {
+            ctx.vreg_for_value(func, ir_val)?
+        }
+
+        match ctx.func_sig.params[i] {
+            .Reg(p) => reg_defs.push((param_vreg, p))
+            .Stack { offset } => {
+                stack_loads.push(.LoadIncomingArg { dst: param_vreg, offset, size: sz, is_fp })
+            }
+        }
+    }
+
+    if !reg_defs.is_empty() {
+        ctx.vcode.blocks[0u64].insts.push(.Args { defs: move reg_defs })
+    }
+    for sl in move stack_loads {
+        ctx.vcode.blocks[0u64].insts.push(move sl)
+    }
+
+    if entry_has_preds {
+        ctx.vcode.blocks[0u64].insts.push(.Jump { target: 1u32 })
+        ctx.vcode.blocks[0u64].succs.push(1u32)
+        ctx.vcode.blocks[0u64].branch_args.push(move synth_branch_args)
+    }
+
+    let start_i: u64 = if entry_has_preds { 0u64 } else { 1u64 }
+    let vblock_offset: u64 = if entry_has_preds { 1u64 } else { 0u64 }
+    for i in start_i..ordered_ir.len() {
+        let ir_b = ordered_ir[i]
+        let vb = i + vblock_offset
+        let bparams = func.dfg.block_params(ir_b)
+        for k in 0u64..bparams.len {
+            let vr = ctx.vreg_for_value(func, bparams[k])?
+            ctx.vcode.blocks[vb].block_params.push(vr)
+        }
+    }
+}

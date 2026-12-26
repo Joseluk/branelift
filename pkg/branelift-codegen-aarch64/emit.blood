@@ -1,0 +1,560 @@
+/// Top-level AArch64 compilation pipeline (`compile_function`), 16-byte-aligned stack frame
+/// layout, prologue/epilogue generation, and register-allocator edit-move emission.
+namespace branelift_codegen_aarch64
+
+/// Computed 16-byte-aligned AArch64 stack frame layout for a single compiled function.
+pub struct FrameLayout {
+    pub outgoing_arg_bytes: u32
+    pub fp_lr_offset: u32
+    pub spill_offset: u32
+    pub stack_slot_offsets: Vec<u32>
+    pub gp_save_offset: u32
+    pub fp_save_offset: u32
+    pub gp_saves: Vec<branelift_aarch64_asm.Gpr>
+    pub fp_saves: Vec<branelift_aarch64_asm.VReg>
+    pub frame_size: u32
+}
+
+/// Computes the 16-byte-aligned stack frame layout from lowered `vcode` and `ra_out`.
+///
+/// Layout from `SP` (low) to caller's `SP` (high):
+/// 1. Outgoing stack call arguments `[0 .. outgoing_arg_bytes)`
+/// 2. Saved frame pointer `X29` & link register `X30` `[fp_lr_offset .. fp_lr_offset + 16)`
+/// 3. Register-allocator spill slots `[spill_offset .. +spill_bytes)`
+/// 4. Explicit IR stack slots (individually aligned, region 16-byte aligned)
+/// 5. Saved callee-saved GP registers (`X19..X28`)
+/// 6. Saved callee-saved FP registers (`D8..D15`)
+pub fn FrameLayout.compute(
+    vcode: AArch64VCode,
+    ra_out: branelift_regalloc.RegAllocOutput,
+) -> FrameLayout {
+    let outgoing_arg_bytes = align_up_16(vcode.max_outgoing_arg_bytes)
+    let fp_lr_offset = outgoing_arg_bytes
+    let spill_offset = fp_lr_offset + 16u32
+    let spill_bytes = align_up_16(ra_out.num_spillslots * 8u32)
+    let cur = spill_offset + spill_bytes
+
+    let stack_slot_offsets: Vec<u32> = Vec.with_capacity<u32>(vcode.stack_slots.len())
+    for slot in vcode.stack_slots {
+        cur = align_up(cur, slot.align)
+        stack_slot_offsets.push(cur)
+        cur += slot.size
+    }
+    cur = align_up_16(cur)
+
+    let gp_saves: Vec<branelift_aarch64_asm.Gpr> = Vec.new<branelift_aarch64_asm.Gpr>()
+    let fp_saves: Vec<branelift_aarch64_asm.VReg> = Vec.new<branelift_aarch64_asm.VReg>()
+    for p in ra_out.clobbered_callee_saves {
+        match p.class() {
+            .Int => gp_saves.push(preg_to_gpr(p))
+            .Float | .Vector => fp_saves.push(preg_to_fpr(p))
+        }
+    }
+    gp_saves.sort()
+    fp_saves.sort()
+
+    let gp_save_offset = cur
+    cur += align_up_16(gp_saves.len().to_u32() * 8u32)
+
+    let fp_save_offset = cur
+    cur += align_up_16(fp_saves.len().to_u32() * 8u32)
+
+    FrameLayout {
+        outgoing_arg_bytes,
+        fp_lr_offset,
+        spill_offset,
+        stack_slot_offsets: move stack_slot_offsets,
+        gp_save_offset,
+        fp_save_offset,
+        gp_saves: move gp_saves,
+        fp_saves: move fp_saves,
+        frame_size: cur,
+    }
+}
+
+/// Returns the byte offset from `SP` for register-allocator spill slot `slot`.
+pub fn FrameLayout.spill_slot_offset(frame: FrameLayout, slot: branelift_regalloc.SpillSlot) -> u32 {
+    frame.spill_offset + slot.raw * 8u32
+}
+
+/// Compiles a Cranelift IR `Function` to AArch64 machine code under `flags`.
+pub fn compile_function(
+    func: branelift_ir.Function,
+    flags: branelift_ir.Flags,
+) -> CompiledCode fails { CodegenError } {
+    let abi = AArch64Abi.for_call_conv(func.signature.call_conv)?
+    let vcode = lower_function(func, move abi)?
+    vcode.split_critical_edges()
+
+    let ra_func = vcode.to_regalloc_function()
+    let env = vcode.abi.machine_env()
+    let opts = branelift_regalloc.Options {
+        algorithm: .Ion,
+        verbose_log: false,
+        validate: flags.enable_verifier,
+    }
+    let ra_out = try {
+        branelift_regalloc.run(ra_func, env, opts)?
+    } catch {
+        err => fail CodegenError.RegAllocFailed(err)
+    }
+
+    emit_vcode(vcode, ra_out)?
+}
+
+/// Emits AArch64 machine code for `vcode` using allocations and move edits from `ra_out`.
+pub fn emit_vcode(
+    vcode: AArch64VCode,
+    ra_out: branelift_regalloc.RegAllocOutput,
+) -> CompiledCode fails { CodegenError } {
+    let frame = FrameLayout.compute(vcode, ra_out)
+    let buf = branelift_aarch64_asm.CodeBuffer.new()
+
+    let num_blocks = vcode.blocks.len()
+    let block_labels: Vec<branelift_aarch64_asm.Label> =
+        Vec.with_capacity<branelift_aarch64_asm.Label>(num_blocks)
+    for _ in 0u64..num_blocks {
+        block_labels.push(buf.new_label())
+    }
+
+    emit_prologue(mut buf, frame)
+
+    let edit_cursor: u64 = 0u64
+    let edit_count = ra_out.edits.len()
+    let inst_idx: u32 = 0u32
+
+    for b in 0u64..num_blocks {
+        buf.bind_label(block_labels[b])
+        let next_block: Option<u32> = if b + 1u64 < num_blocks {
+            .Some((b + 1u64).to_u32())
+        } else {
+            .None
+        }
+
+        for inst in vcode.blocks[b].insts {
+            let pp_before = branelift_regalloc.ProgPoint.before(inst_idx).to_index()
+            while edit_cursor < edit_count && ra_out.edits[edit_cursor].0.to_index() <= pp_before {
+                emit_edit(mut buf, frame, ra_out.edits[edit_cursor].1)
+                edit_cursor += 1u64
+            }
+
+            let allocs = ra_out.inst_allocs(inst_idx)
+            emit_inst(mut buf, inst, allocs, frame, block_labels, next_block)?
+
+            let pp_after = branelift_regalloc.ProgPoint.after(inst_idx).to_index()
+            while edit_cursor < edit_count && ra_out.edits[edit_cursor].0.to_index() <= pp_after {
+                emit_edit(mut buf, frame, ra_out.edits[edit_cursor].1)
+                edit_cursor += 1u64
+            }
+
+            inst_idx += 1u32
+        }
+    }
+
+    let bytes = try {
+        buf.finish()?
+    } catch {
+        err => fail CodegenError.AsmFailed(err)
+    }
+
+    let raw_relocs = buf.relocs_view()
+    let relocs: Vec<CodeReloc> = Vec.with_capacity<CodeReloc>(raw_relocs.len)
+    for i in 0u64..raw_relocs.len {
+        let r = raw_relocs[i]
+        relocs.push(CodeReloc {
+            offset: r.offset,
+            kind: CodeRelocKind.from_asm(r.kind),
+            symbol: r.symbol,
+            addend: r.addend,
+        })
+    }
+
+    let raw_traps = buf.traps_view()
+    let traps: Vec<CodeTrap> = Vec.with_capacity<CodeTrap>(raw_traps.len)
+    for i in 0u64..raw_traps.len {
+        let t = raw_traps[i]
+        traps.push(CodeTrap {
+            offset: t.offset,
+            code: trap_code_from_u16(t.code),
+        })
+    }
+
+    CompiledCode {
+        bytes: move bytes,
+        relocs: move relocs,
+        traps: move traps,
+        frame_size: frame.frame_size,
+        num_spillslots: ra_out.num_spillslots,
+        clobbered_callee_saves: ra_out.clobbered_callee_saves.clone(),
+    }
+}
+
+/// Emits the AAPCS64 function prologue saving `X29`/`X30` and all clobbered callee-saved regs.
+pub fn emit_prologue(mut buf: branelift_aarch64_asm.CodeBuffer, frame: FrameLayout) {
+    if frame.fp_lr_offset == 0u32 && frame.frame_size <= 496u32 {
+        let neg_off: i16 = 0i16 - frame.frame_size.to_i16()
+        branelift_aarch64_asm.stp(
+            mut buf,
+            .Size64,
+            .PreIndex,
+            branelift_aarch64_asm.FP,
+            branelift_aarch64_asm.LR,
+            branelift_aarch64_asm.SP,
+            neg_off,
+        )
+        branelift_aarch64_asm.mov_sp(mut buf, .Size64, branelift_aarch64_asm.FP, branelift_aarch64_asm.SP)
+    } else {
+        emit_sub_sp_imm(mut buf, frame.frame_size)
+        emit_stp_sp(mut buf, branelift_aarch64_asm.FP, branelift_aarch64_asm.LR, frame.fp_lr_offset)
+        emit_sp_plus_offset(mut buf, branelift_aarch64_asm.FP, frame.fp_lr_offset)
+    }
+
+    // Save callee-saved GP registers in pairs with STP where possible.
+    let gp_i: u64 = 0u64
+    let gp_off = frame.gp_save_offset
+    while gp_i < frame.gp_saves.len() {
+        if gp_i + 1u64 < frame.gp_saves.len() && gp_off <= 504u32 {
+            branelift_aarch64_asm.stp(
+                mut buf,
+                .Size64,
+                .SignedOffset,
+                frame.gp_saves[gp_i],
+                frame.gp_saves[gp_i + 1u64],
+                branelift_aarch64_asm.SP,
+                gp_off.to_i16(),
+            )
+            gp_i += 2u64
+            gp_off += 16u32
+        } else {
+            emit_store_sp_gpr(mut buf, .Size64, frame.gp_saves[gp_i], gp_off)
+            gp_i += 1u64
+            gp_off += 8u32
+        }
+    }
+
+    // Save callee-saved FP registers (bottom 64 bits per AAPCS64).
+    let fp_off = frame.fp_save_offset
+    for vr in frame.fp_saves {
+        emit_store_sp_fp(mut buf, .Size64, vr, fp_off)
+        fp_off += 8u32
+    }
+}
+
+/// Emits the AAPCS64 function epilogue restoring callee-saved regs, `X29`/`X30`, `SP`, and `RET`.
+pub fn emit_epilogue(mut buf: branelift_aarch64_asm.CodeBuffer, frame: FrameLayout) {
+    let fp_off = frame.fp_save_offset
+    for vr in frame.fp_saves {
+        emit_load_sp_fp(mut buf, .Size64, vr, fp_off)
+        fp_off += 8u32
+    }
+
+    let gp_i: u64 = 0u64
+    let gp_off = frame.gp_save_offset
+    while gp_i < frame.gp_saves.len() {
+        if gp_i + 1u64 < frame.gp_saves.len() && gp_off <= 504u32 {
+            branelift_aarch64_asm.ldp(
+                mut buf,
+                .Size64,
+                .SignedOffset,
+                frame.gp_saves[gp_i],
+                frame.gp_saves[gp_i + 1u64],
+                branelift_aarch64_asm.SP,
+                gp_off.to_i16(),
+            )
+            gp_i += 2u64
+            gp_off += 16u32
+        } else {
+            emit_load_sp_gpr(mut buf, .Size64, frame.gp_saves[gp_i], gp_off)
+            gp_i += 1u64
+            gp_off += 8u32
+        }
+    }
+
+    if frame.fp_lr_offset == 0u32 && frame.frame_size <= 496u32 {
+        branelift_aarch64_asm.ldp(
+            mut buf,
+            .Size64,
+            .PostIndex,
+            branelift_aarch64_asm.FP,
+            branelift_aarch64_asm.LR,
+            branelift_aarch64_asm.SP,
+            frame.frame_size.to_i16(),
+        )
+    } else {
+        emit_ldp_sp(mut buf, branelift_aarch64_asm.FP, branelift_aarch64_asm.LR, frame.fp_lr_offset)
+        emit_add_sp_imm(mut buf, frame.frame_size)
+    }
+
+    branelift_aarch64_asm.ret(mut buf)
+}
+
+/// Emits a register-allocator `Edit.Move` (`Reg<->Reg`, `Reg<->Stack`, or `Stack<->Stack`).
+/// None of the emitted instructions modify NZCV condition flags.
+pub fn emit_edit(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    frame: FrameLayout,
+    edit: branelift_regalloc.Edit,
+) {
+    match edit {
+        .Move { from, to } => {
+            if from == to {
+                return
+            }
+            match from {
+                .Reg(src_p) => match to {
+                    .Reg(dst_p) => {
+                        if src_p.class() is .Int {
+                            branelift_aarch64_asm.mov_reg(
+                                mut buf,
+                                .Size64,
+                                preg_to_gpr(dst_p),
+                                preg_to_gpr(src_p),
+                            )
+                        } else {
+                            branelift_aarch64_asm.fmov_reg(
+                                mut buf,
+                                .Size64,
+                                preg_to_fpr(dst_p),
+                                preg_to_fpr(src_p),
+                            )
+                        }
+                    }
+                    .Stack(dst_slot) => {
+                        let off = frame.spill_slot_offset(dst_slot)
+                        if src_p.class() is .Int {
+                            emit_store_sp_gpr(mut buf, .Size64, preg_to_gpr(src_p), off)
+                        } else {
+                            emit_store_sp_fp(mut buf, .Size64, preg_to_fpr(src_p), off)
+                        }
+                    }
+                    .None => {}
+                }
+                .Stack(src_slot) => {
+                    let src_off = frame.spill_slot_offset(src_slot)
+                    match to {
+                        .Reg(dst_p) => {
+                            if dst_p.class() is .Int {
+                                emit_load_sp_gpr(mut buf, .Size64, preg_to_gpr(dst_p), src_off)
+                            } else {
+                                emit_load_sp_fp(mut buf, .Size64, preg_to_fpr(dst_p), src_off)
+                            }
+                        }
+                        .Stack(dst_slot) => {
+                            let dst_off = frame.spill_slot_offset(dst_slot)
+                            emit_load_sp_gpr(mut buf, .Size64, SCRATCH_GP_1, src_off)
+                            emit_store_sp_gpr(mut buf, .Size64, SCRATCH_GP_1, dst_off)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+/// Emits `SUB SP, SP, #amount` for any `u32` byte count using `SUB (immediate)`.
+pub fn emit_sub_sp_imm(mut buf: branelift_aarch64_asm.CodeBuffer, amount: u32) {
+    let rem = amount
+    while rem >= 4096u32 {
+        let pages = rem >> 12u32
+        let step = if pages > 4095u32 { 4095u32 } else { pages }
+        branelift_aarch64_asm.sub_imm(
+            mut buf,
+            .Size64,
+            branelift_aarch64_asm.SP,
+            branelift_aarch64_asm.SP,
+            step.to_u16(),
+            true,
+        )
+        rem -= step << 12u32
+    }
+    if rem > 0u32 {
+        branelift_aarch64_asm.sub_imm(
+            mut buf,
+            .Size64,
+            branelift_aarch64_asm.SP,
+            branelift_aarch64_asm.SP,
+            rem.to_u16(),
+            false,
+        )
+    }
+}
+
+/// Emits `ADD SP, SP, #amount` for any `u32` byte count using `ADD (immediate)`.
+pub fn emit_add_sp_imm(mut buf: branelift_aarch64_asm.CodeBuffer, amount: u32) {
+    let rem = amount
+    while rem >= 4096u32 {
+        let pages = rem >> 12u32
+        let step = if pages > 4095u32 { 4095u32 } else { pages }
+        branelift_aarch64_asm.add_imm(
+            mut buf,
+            .Size64,
+            branelift_aarch64_asm.SP,
+            branelift_aarch64_asm.SP,
+            step.to_u16(),
+            true,
+        )
+        rem -= step << 12u32
+    }
+    if rem > 0u32 {
+        branelift_aarch64_asm.add_imm(
+            mut buf,
+            .Size64,
+            branelift_aarch64_asm.SP,
+            branelift_aarch64_asm.SP,
+            rem.to_u16(),
+            false,
+        )
+    }
+}
+
+/// Computes `rd = SP + offset` without clobbering any scratch register or NZCV flags.
+pub fn emit_sp_plus_offset(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    rd: branelift_aarch64_asm.Gpr,
+    offset: u32,
+) {
+    if offset == 0u32 {
+        branelift_aarch64_asm.mov_sp(mut buf, .Size64, rd, branelift_aarch64_asm.SP)
+        return
+    }
+    let rem = offset
+    let base = branelift_aarch64_asm.SP
+    while rem >= 4096u32 {
+        let pages = rem >> 12u32
+        let step = if pages > 4095u32 { 4095u32 } else { pages }
+        branelift_aarch64_asm.add_imm(mut buf, .Size64, rd, base, step.to_u16(), true)
+        base = rd
+        rem -= step << 12u32
+    }
+    if rem > 0u32 {
+        branelift_aarch64_asm.add_imm(mut buf, .Size64, rd, base, rem.to_u16(), false)
+    }
+}
+
+/// Emits `STP rt, rt2, [SP, #offset]`, falling back to `SCRATCH_GP_0` base when `offset > 504`.
+priv fn emit_stp_sp(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    rt: branelift_aarch64_asm.Gpr,
+    rt2: branelift_aarch64_asm.Gpr,
+    offset: u32,
+) {
+    if offset <= 504u32 && (offset & 7u32) == 0u32 {
+        branelift_aarch64_asm.stp(
+            mut buf,
+            .Size64,
+            .SignedOffset,
+            rt,
+            rt2,
+            branelift_aarch64_asm.SP,
+            offset.to_i16(),
+        )
+    } else {
+        emit_sp_plus_offset(mut buf, SCRATCH_GP_0, offset)
+        branelift_aarch64_asm.stp(mut buf, .Size64, .SignedOffset, rt, rt2, SCRATCH_GP_0, 0i16)
+    }
+}
+
+/// Emits `LDP rt, rt2, [SP, #offset]`, falling back to `SCRATCH_GP_0` base when `offset > 504`.
+priv fn emit_ldp_sp(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    rt: branelift_aarch64_asm.Gpr,
+    rt2: branelift_aarch64_asm.Gpr,
+    offset: u32,
+) {
+    if offset <= 504u32 && (offset & 7u32) == 0u32 {
+        branelift_aarch64_asm.ldp(
+            mut buf,
+            .Size64,
+            .SignedOffset,
+            rt,
+            rt2,
+            branelift_aarch64_asm.SP,
+            offset.to_i16(),
+        )
+    } else {
+        emit_sp_plus_offset(mut buf, SCRATCH_GP_0, offset)
+        branelift_aarch64_asm.ldp(mut buf, .Size64, .SignedOffset, rt, rt2, SCRATCH_GP_0, 0i16)
+    }
+}
+
+/// Stores GPR `rt` to `[SP, #offset]`, using `SCRATCH_GP_0` if `offset` exceeds `uimm12`.
+pub fn emit_store_sp_gpr(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    size: branelift_aarch64_asm.OperandSize,
+    rt: branelift_aarch64_asm.Gpr,
+    offset: u32,
+) {
+    let fits = if size.is_64() {
+        (offset & 7u32) == 0u32 && (offset >> 3u32) < 4096u32
+    } else {
+        (offset & 3u32) == 0u32 && (offset >> 2u32) < 4096u32
+    }
+    if fits {
+        branelift_aarch64_asm.str_uimm(mut buf, size, rt, branelift_aarch64_asm.SP, offset)
+    } else {
+        emit_sp_plus_offset(mut buf, SCRATCH_GP_0, offset)
+        branelift_aarch64_asm.str_uimm(mut buf, size, rt, SCRATCH_GP_0, 0u32)
+    }
+}
+
+/// Loads GPR `rt` from `[SP, #offset]`, using `SCRATCH_GP_0` if `offset` exceeds `uimm12`.
+pub fn emit_load_sp_gpr(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    size: branelift_aarch64_asm.OperandSize,
+    rt: branelift_aarch64_asm.Gpr,
+    offset: u32,
+) {
+    let fits = if size.is_64() {
+        (offset & 7u32) == 0u32 && (offset >> 3u32) < 4096u32
+    } else {
+        (offset & 3u32) == 0u32 && (offset >> 2u32) < 4096u32
+    }
+    if fits {
+        branelift_aarch64_asm.ldr_uimm(mut buf, size, rt, branelift_aarch64_asm.SP, offset)
+    } else {
+        emit_sp_plus_offset(mut buf, SCRATCH_GP_0, offset)
+        branelift_aarch64_asm.ldr_uimm(mut buf, size, rt, SCRATCH_GP_0, 0u32)
+    }
+}
+
+/// Stores FP reg `vt` to `[SP, #offset]`, using `SCRATCH_GP_0` if `offset` exceeds `uimm12`.
+pub fn emit_store_sp_fp(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    size: branelift_aarch64_asm.OperandSize,
+    vt: branelift_aarch64_asm.VReg,
+    offset: u32,
+) {
+    let fits = if size.is_64() {
+        (offset & 7u32) == 0u32 && (offset >> 3u32) < 4096u32
+    } else {
+        (offset & 3u32) == 0u32 && (offset >> 2u32) < 4096u32
+    }
+    if fits {
+        branelift_aarch64_asm.str_fp_uimm(mut buf, size, vt, branelift_aarch64_asm.SP, offset)
+    } else {
+        emit_sp_plus_offset(mut buf, SCRATCH_GP_0, offset)
+        branelift_aarch64_asm.str_fp_uimm(mut buf, size, vt, SCRATCH_GP_0, 0u32)
+    }
+}
+
+/// Loads FP reg `vt` from `[SP, #offset]`, using `SCRATCH_GP_0` if `offset` exceeds `uimm12`.
+pub fn emit_load_sp_fp(
+    mut buf: branelift_aarch64_asm.CodeBuffer,
+    size: branelift_aarch64_asm.OperandSize,
+    vt: branelift_aarch64_asm.VReg,
+    offset: u32,
+) {
+    let fits = if size.is_64() {
+        (offset & 7u32) == 0u32 && (offset >> 3u32) < 4096u32
+    } else {
+        (offset & 3u32) == 0u32 && (offset >> 2u32) < 4096u32
+    }
+    if fits {
+        branelift_aarch64_asm.ldr_fp_uimm(mut buf, size, vt, branelift_aarch64_asm.SP, offset)
+    } else {
+        emit_sp_plus_offset(mut buf, SCRATCH_GP_0, offset)
+        branelift_aarch64_asm.ldr_fp_uimm(mut buf, size, vt, SCRATCH_GP_0, 0u32)
+    }
+}
