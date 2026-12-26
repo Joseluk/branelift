@@ -105,7 +105,20 @@ blood build branelift_cli.main --release -o branelift
 | [`branelift-object`](pkg/branelift-object/) | AOT `ObjectModule` emitting linkable `.o`/`.obj` files |
 | [`branelift-jit-mem`](pkg/branelift-jit-mem/) | Isolated W^X executable memory and `@indirect` native invoker |
 | [`branelift-jit`](pkg/branelift-jit/) | Multi-function `JitModule` with live relocation patching and `linear` `FinalizedJit` |
+| [`branelift-capi`](pkg/branelift-capi/) | C11 ABI library (`@export` + `branelift.h`) for Desktop, iOS, Android, and WebAssembly |
 | [`branelift-cli`](pkg/branelift-cli/) | Command-line driver (`verify`, `cat`, `opt`, `interpret`, `test`, `compile`, `run`, `emit-obj`, `isle`, `parity-corpus`) |
+
+## Releases (Desktop, Mobile & WebAssembly)
+
+Prebuilt release archives are published on [GitHub Releases](https://github.com/Joseluk/branelift/releases) with
+`SHA256SUMS.txt` for:
+
+- **Linux:** `x86_64` and `aarch64` (`bin/branelift`, `lib/libbranelift.{so,a}`, `include/branelift.h`)
+- **Windows:** `x86_64` (`bin/branelift.exe`, `lib/branelift.{dll,lib}`, `include/branelift.h`)
+- **macOS:** Apple Silicon (`arm64`) and Intel (`x86_64`) (`bin/branelift`, `lib/libbranelift.{dylib,a}`, `include/branelift.h`)
+- **iOS / iPadOS / Mac Catalyst:** `Branelift.xcframework` (`ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64` + `module.modulemap`)
+- **Android (API 28+):** `arm64-v8a` (`jniLibs/arm64-v8a/libbranelift.so`, `bin/branelift`, `include/branelift.h`)
+- **WebAssembly:** `wasm32-unknown-unknown` (`lib/branelift.wasm`, `include/branelift.h`)
 
 ## License
 

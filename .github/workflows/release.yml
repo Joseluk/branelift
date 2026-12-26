@@ -1,0 +1,365 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0; empty uses current ref name)"
+        type: string
+        required: false
+        default: ""
+      publish:
+        description: "Publish GitHub Release (always true on tag push)"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: 0.0.23
+  BLOOD_SHA256_LINUX_X64: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+  BLOOD_SHA256_MACOS_ARM64: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+  BLOOD_SHA256_WINDOWS_X64: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+
+jobs:
+  meta:
+    name: Resolve release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      should_publish: ${{ steps.tag.outputs.should_publish }}
+    steps:
+      - id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            PUBLISH="true"
+          else
+            TAG="${{ inputs.tag }}"
+            if [ -z "$TAG" ]; then
+              TAG="v0.1.0"
+            fi
+            PUBLISH="${{ inputs.publish }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Linux x86_64, Linux arm64, Android arm64, WebAssembly
+    needs: [meta]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+      BLOOD_SHA256: ${{ env.BLOOD_SHA256_LINUX_X64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood 0.0.23
+        run: sh tools/install-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Install cross-compilation toolchains (arm64, wasm-ld, qemu)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends \
+            clang lld binutils binutils-aarch64-linux-gnu \
+            gcc-aarch64-linux-gnu libc6-arm64-cross libc6-dev-arm64-cross \
+            linux-libc-dev-arm64-cross qemu-user zip
+      - name: Build & smoke-test Linux x86_64 (CLI + shared/static C library)
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage/branelift-${TAG}-linux-x86_64"
+          mkdir -p "$stage/bin" "$stage/lib" "$stage/include" dist
+          blood build branelift_cli.main --release -o "$stage/bin/branelift"
+          blood build branelift_capi --release --emit cdylib --emit-header "$stage/include/branelift.h" -o "$stage/lib/libbranelift.so"
+          blood build branelift_capi --release --emit staticlib -o "$stage/lib/libbranelift.a"
+          cp LICENSE THIRD-PARTY-NOTICES.md README.md "$stage/"
+
+          # Native smoke tests: CLI + live execution + C library linkage
+          "$stage/bin/branelift" --version
+          "$stage/bin/branelift" verify tools/cranelift-oracle/fixtures/04_control_flow.clif
+          out=$("$stage/bin/branelift" run tools/cranelift-oracle/fixtures/04_control_flow.clif --fn fib --args 10)
+          echo "linux-x64 live fib(10): $out"
+          echo "$out" | grep -q "55"
+
+          cat > "$RUNNER_TEMP/smoke.c" <<'EOF'
+          #include <assert.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include "branelift.h"
+          int main(void) {
+              uint8_t buf[256];
+              int32_t n = branelift_version(buf, sizeof(buf));
+              assert(n > 0);
+              printf("branelift_capi version: %.*s\n", n, (const char *)buf);
+              const char *clif = "function %add(i64, i64) -> i64 {\nblock0(v0: i64, v1: i64):\n  v2 = iadd v0, v1\n  return v2\n}\n";
+              int32_t v = branelift_verify_clif((const uint8_t *)clif, strlen(clif), buf, sizeof(buf));
+              assert(v == 0);
+              uint8_t code[4096];
+              int32_t cn = branelift_compile_clif((const uint8_t *)clif, strlen(clif), 0, 1, code, sizeof(code));
+              assert(cn > 0);
+              return 0;
+          }
+          EOF
+          clang "$RUNNER_TEMP/smoke.c" -I"$stage/include" "$stage/lib/libbranelift.a" -lpthread -ldl -lm -o "$RUNNER_TEMP/smoke_static"
+          "$RUNNER_TEMP/smoke_static"
+          tar -C "$RUNNER_TEMP/stage" -czf "dist/branelift-${TAG}-linux-x86_64.tar.gz" "branelift-${TAG}-linux-x86_64"
+
+      - name: Build & QEMU smoke-test Linux arm64 (CLI + shared/static C library)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sysroot=/usr/aarch64-linux-gnu
+          gcc_dir=""
+          for d in /usr/lib/gcc-cross/aarch64-linux-gnu/* "$sysroot"/usr/lib/gcc/aarch64-linux-gnu/*; do
+            if [ -d "$d" ] && [ -e "$d/crtbegin.o" ]; then gcc_dir="$d"; fi
+          done
+          test -n "$gcc_dir"
+          clang_bin=$(command -v clang)
+          cc_arm="$RUNNER_TEMP/cc-aarch64"
+          cat > "$cc_arm" <<EOF
+          #!/bin/sh
+          for a in "\$@"; do
+            case \$a in
+              -E|--version|-dumpmachine) exec "$clang_bin" "\$@" ;;
+              -c|-S) exec "$clang_bin" -B"$gcc_dir" -L"$gcc_dir" -L"$sysroot/lib" -fuse-ld=lld "\$@" ;;
+            esac
+          done
+          exec "$clang_bin" -B"$gcc_dir" -L"$gcc_dir" -L"$sysroot/lib" -fuse-ld=lld "\$@"
+          EOF
+          chmod +x "$cc_arm"
+
+          stage="$RUNNER_TEMP/stage/branelift-${TAG}-linux-aarch64"
+          mkdir -p "$stage/bin" "$stage/lib" "$stage/include"
+          BLOOD_CC="$cc_arm" BLOOD_OBJ_CACHE=0 blood build branelift_cli.main --target linux-arm64 --release -o "$stage/bin/branelift"
+          BLOOD_CC="$cc_arm" BLOOD_OBJ_CACHE=0 blood build branelift_capi --target linux-arm64 --release --emit cdylib --emit-header "$stage/include/branelift.h" -o "$stage/lib/libbranelift.so"
+          BLOOD_CC="$cc_arm" BLOOD_OBJ_CACHE=0 blood build branelift_capi --target linux-arm64 --release --emit staticlib -o "$stage/lib/libbranelift.a"
+          cp LICENSE THIRD-PARTY-NOTICES.md README.md "$stage/"
+
+          qemu-aarch64 -L "$sysroot" "$stage/bin/branelift" --version
+          qemu-aarch64 -L "$sysroot" "$stage/bin/branelift" verify tools/cranelift-oracle/fixtures/04_control_flow.clif
+          tar -C "$RUNNER_TEMP/stage" -czf "dist/branelift-${TAG}-linux-aarch64.tar.gz" "branelift-${TAG}-linux-aarch64"
+
+      - name: Build Android arm64-v8a (API 28+ libbranelift.so + CLI + header)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/ndk" ]; then
+            ndk=$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)
+          fi
+          echo "Using Android NDK: $ndk"
+          test -d "$ndk"
+          stage="$RUNNER_TEMP/stage/branelift-${TAG}-android-arm64-v8a"
+          mkdir -p "$stage/jniLibs/arm64-v8a" "$stage/bin" "$stage/include"
+          ANDROID_NDK_HOME="$ndk" BLOOD_OBJ_CACHE=0 blood build branelift_capi --target android-arm64 --release --emit cdylib --emit-header "$stage/include/branelift.h" -o "$stage/jniLibs/arm64-v8a/libbranelift.so"
+          ANDROID_NDK_HOME="$ndk" BLOOD_OBJ_CACHE=0 blood build branelift_cli.main --target android-arm64 --release --emit exe -o "$stage/bin/branelift"
+          file "$stage/jniLibs/arm64-v8a/libbranelift.so" "$stage/bin/branelift"
+          cp LICENSE THIRD-PARTY-NOTICES.md README.md "$stage/"
+          (cd "$RUNNER_TEMP/stage" && zip -r "$GITHUB_WORKSPACE/dist/branelift-${TAG}-android-arm64-v8a.zip" "branelift-${TAG}-android-arm64-v8a")
+
+      - name: Build WebAssembly wasm32 (branelift.wasm + header)
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage/branelift-${TAG}-wasm32"
+          mkdir -p "$stage/lib" "$stage/include"
+          BLOOD_OBJ_CACHE=0 blood build branelift_capi --target wasm32-unknown --release --emit cdylib --emit-header "$stage/include/branelift.h" -o "$stage/lib/branelift.wasm"
+          file "$stage/lib/branelift.wasm"
+          cp LICENSE THIRD-PARTY-NOTICES.md README.md "$stage/"
+          (cd "$RUNNER_TEMP/stage" && zip -r "$GITHUB_WORKSPACE/dist/branelift-${TAG}-wasm32.zip" "branelift-${TAG}-wasm32")
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-linux-android-wasm
+          path: dist/*
+          if-no-files-found: error
+
+  apple:
+    name: macOS arm64, macOS x86_64, iOS XCFramework (arm64 + simulator + Catalyst)
+    needs: [meta]
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+      BLOOD_SHA256: ${{ env.BLOOD_SHA256_MACOS_ARM64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood 0.0.23
+        run: sh tools/install-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Build & smoke-test macOS arm64 (CLI + dylib + staticlib + header)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          stage="$RUNNER_TEMP/stage/branelift-${TAG}-macos-arm64"
+          mkdir -p "$stage/bin" "$stage/lib" "$stage/include"
+          blood build branelift_cli.main --target macos-arm64 --release -o "$stage/bin/branelift"
+          blood build branelift_capi --target macos-arm64 --release --emit cdylib --emit-header "$stage/include/branelift.h" -o "$stage/lib/libbranelift.dylib"
+          blood build branelift_capi --target macos-arm64 --release --emit staticlib -o "$stage/lib/libbranelift.a"
+          cp LICENSE THIRD-PARTY-NOTICES.md README.md "$stage/"
+
+          "$stage/bin/branelift" --version
+          "$stage/bin/branelift" verify tools/cranelift-oracle/fixtures/04_control_flow.clif
+          "$stage/bin/branelift" interpret tools/cranelift-oracle/fixtures/04_control_flow.clif
+          tar -C "$RUNNER_TEMP/stage" -czf "dist/branelift-${TAG}-macos-arm64.tar.gz" "branelift-${TAG}-macos-arm64"
+
+      - name: Build macOS x86_64 (CLI + dylib + header)
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage/branelift-${TAG}-macos-x86_64"
+          mkdir -p "$stage/bin" "$stage/lib" "$stage/include"
+          BLOOD_OBJ_CACHE=0 blood build branelift_cli.main --target macos-x64 --release -o "$stage/bin/branelift"
+          BLOOD_OBJ_CACHE=0 blood build branelift_capi --target macos-x64 --release --emit cdylib --emit-header "$stage/include/branelift.h" -o "$stage/lib/libbranelift.dylib"
+          cp LICENSE THIRD-PARTY-NOTICES.md README.md "$stage/"
+          file "$stage/bin/branelift" "$stage/lib/libbranelift.dylib"
+          tar -C "$RUNNER_TEMP/stage" -czf "dist/branelift-${TAG}-macos-x86_64.tar.gz" "branelift-${TAG}-macos-x86_64"
+
+      - name: Build iOS XCFramework (ios-arm64 + ios-sim-arm64 + maccatalyst-arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage/branelift-${TAG}-ios-xcframework"
+          slices="$RUNNER_TEMP/ios-slices"
+          mkdir -p "$stage" "$slices/ios-arm64/include" "$slices/ios-sim-arm64/include" "$slices/maccatalyst-arm64/include"
+
+          BLOOD_OBJ_CACHE=0 blood build branelift_capi --target ios-arm64 --release --emit staticlib \
+            --emit-header "$slices/ios-arm64/include/branelift.h" -o "$slices/ios-arm64/libbranelift.a"
+          BLOOD_OBJ_CACHE=0 blood build branelift_capi --target ios-sim-arm64 --release --emit staticlib \
+            --emit-header "$slices/ios-sim-arm64/include/branelift.h" -o "$slices/ios-sim-arm64/libbranelift.a"
+          BLOOD_OBJ_CACHE=0 blood build branelift_capi --target maccatalyst-arm64 --release --emit staticlib \
+            --emit-header "$slices/maccatalyst-arm64/include/branelift.h" -o "$slices/maccatalyst-arm64/libbranelift.a"
+
+          for dir in "$slices/ios-arm64/include" "$slices/ios-sim-arm64/include" "$slices/maccatalyst-arm64/include"; do
+            cat > "$dir/module.modulemap" <<'EOF'
+          module Branelift {
+              header "branelift.h"
+              export *
+          }
+          EOF
+          done
+
+          xcodebuild -create-xcframework \
+            -library "$slices/ios-arm64/libbranelift.a" -headers "$slices/ios-arm64/include" \
+            -library "$slices/ios-sim-arm64/libbranelift.a" -headers "$slices/ios-sim-arm64/include" \
+            -library "$slices/maccatalyst-arm64/libbranelift.a" -headers "$slices/maccatalyst-arm64/include" \
+            -output "$stage/Branelift.xcframework"
+
+          cp LICENSE THIRD-PARTY-NOTICES.md README.md "$stage/"
+          (cd "$RUNNER_TEMP/stage" && zip -r "$GITHUB_WORKSPACE/dist/branelift-${TAG}-ios-xcframework.zip" "branelift-${TAG}-ios-xcframework")
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-apple
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows x86_64 (CLI + DLL + header)
+    needs: [meta]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+      BLOOD_SHA256: ${{ env.BLOOD_SHA256_WINDOWS_X64 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood 0.0.23
+        run: sh tools/install-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Build & smoke-test Windows x86_64
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          stage="$RUNNER_TEMP/stage/branelift-${TAG}-windows-x86_64"
+          mkdir -p "$stage/bin" "$stage/lib" "$stage/include"
+          blood build branelift_cli.main --release -o "$stage/bin/branelift.exe"
+          blood build branelift_capi --release --emit cdylib --emit-header "$stage/include/branelift.h" -o "$stage/lib/branelift.dll"
+          cp LICENSE THIRD-PARTY-NOTICES.md README.md "$stage/"
+
+          "$stage/bin/branelift.exe" --version
+          "$stage/bin/branelift.exe" verify tools/cranelift-oracle/fixtures/04_control_flow.clif
+          out=$("$stage/bin/branelift.exe" run tools/cranelift-oracle/fixtures/04_control_flow.clif --fn fib --args 10)
+          echo "windows-x64 live fib(10): $out"
+          echo "$out" | grep -q "55"
+
+          powershell -NoProfile -Command "Compress-Archive -Path '$(cygpath -w "$stage")' -DestinationPath '$(cygpath -w "$PWD/dist/branelift-${TAG}-windows-x86_64.zip")'"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-windows
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [meta, linux, apple, windows]
+    if: needs.meta.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-assets
+          pattern: dist-*
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          sha256sum branelift-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          # Branelift ${TAG}
+
+          Native code generator ported from Cranelift to Blood 0.0.23, supporting **x86-64** and **AArch64** code generation, **JIT** execution, **AOT** object emission (**ELF64**, **PE/COFF**, **Mach-O 64**), and **100% parity** against Cranelift 0.139.1.
+
+          ## Downloads
+
+          | Platform | Archive | Contents |
+          | --- | --- | --- |
+          | **Linux x86-64** | \`branelift-${TAG}-linux-x86_64.tar.gz\` | \`bin/branelift\`, \`lib/libbranelift.{so,a}\`, \`include/branelift.h\` |
+          | **Linux ARM64** | \`branelift-${TAG}-linux-aarch64.tar.gz\` | \`bin/branelift\`, \`lib/libbranelift.{so,a}\`, \`include/branelift.h\` |
+          | **Windows x86-64** | \`branelift-${TAG}-windows-x86_64.zip\` | \`bin/branelift.exe\`, \`lib/branelift.{dll,lib}\`, \`include/branelift.h\` |
+          | **macOS Apple Silicon** | \`branelift-${TAG}-macos-arm64.tar.gz\` | \`bin/branelift\`, \`lib/libbranelift.{dylib,a}\`, \`include/branelift.h\` |
+          | **macOS Intel** | \`branelift-${TAG}-macos-x86_64.tar.gz\` | \`bin/branelift\`, \`lib/libbranelift.dylib\`, \`include/branelift.h\` |
+          | **iOS / iPadOS / Catalyst** | \`branelift-${TAG}-ios-xcframework.zip\` | \`Branelift.xcframework\` (\`ios-arm64\`, \`ios-sim-arm64\`, \`maccatalyst-arm64\`) + \`module.modulemap\` |
+          | **Android ARM64 (API 28+)** | \`branelift-${TAG}-android-arm64-v8a.zip\` | \`jniLibs/arm64-v8a/libbranelift.so\`, \`bin/branelift\`, \`include/branelift.h\` |
+          | **WebAssembly** | \`branelift-${TAG}-wasm32.zip\` | \`lib/branelift.wasm\`, \`include/branelift.h\` |
+
+          Checksums for every archive are in \`SHA256SUMS.txt\`.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Branelift ${TAG}" \
+              --notes-file release-notes.md
+          fi

@@ -205,8 +205,15 @@ priv fn parse_os_token(tok: str) -> Option<branelift_ir.OperatingSystem> {
     } else if matches_os_prefix(tok, "darwin")
         || matches_os_prefix(tok, "macosx")
         || matches_os_prefix(tok, "macos")
+        || matches_os_prefix(tok, "ios")
+        || matches_os_prefix(tok, "tvos")
+        || matches_os_prefix(tok, "visionos")
+        || matches_os_prefix(tok, "xros")
+        || matches_os_prefix(tok, "watchos")
     {
         .Some(branelift_ir.OperatingSystem.MacOS)
+    } else if matches_os_prefix(tok, "android") {
+        .Some(branelift_ir.OperatingSystem.Linux)
     } else if tok == "wasi" || tok == "wasip1" || tok == "wasip2" {
         .Some(branelift_ir.OperatingSystem.Wasi)
     } else if tok == "unknown" || tok == "none" {
@@ -227,7 +234,10 @@ priv fn is_known_env(tok: str) -> bool {
         || tok == "gnueabihf"
         || tok == "gnullvm"
         || tok == "sim"
+        || tok == "simulator"
         || tok == "macabi"
+        || matches_os_prefix(tok, "android")
+        || matches_os_prefix(tok, "androideabi")
         || tok == "none"
         || tok == "unknown"
 }
