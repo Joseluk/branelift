@@ -1,0 +1,385 @@
+/// Token-stream `ParserState` cursor and shared CLIF syntax helpers (signatures, flags, constants).
+namespace branelift_reader
+
+/// A borrowed comment span `(location, start, end)` gathered by `ParserState`.
+@derive(Copy, Eq)
+pub struct CommentSpan {
+    pub location: Location
+    pub start: u64
+    pub end: u64
+}
+
+/// Core token-stream state shared across declaration, instruction, and function parsers.
+pub struct ParserState {
+    pub lex: Lexer
+    pub lookahead: Option<LocatedToken>
+    pub loc: Location
+    pub default_call_conv: branelift_ir.CallConv
+    pub gathered_comments: Vec<CommentSpan>
+}
+
+/// Creates a new `ParserState` initialized at the beginning of a CLIF source.
+pub fn ParserState.new() -> ParserState {
+    ParserState {
+        lex: Lexer.new(),
+        lookahead: .None,
+        loc: Location.new(1u32, 1u32),
+        default_call_conv: branelift_ir.CallConv.Fast,
+        gathered_comments: Vec.new<CommentSpan>(),
+    }
+}
+
+/// Returns the current non-comment lookahead token, recording any skipped comments in
+/// `gathered_comments`.
+pub fn ParserState.peek(mut ps: ParserState, src: str) -> Option<LocatedToken> fails { ParseError } {
+    while ps.lookahead.is_none() {
+        let next_tok: Option<LocatedToken> = ps.lex.next_token(src)?
+        match next_tok {
+            .None => return .None,
+            .Some(tok) => {
+                if tok.kind == TokenKind.Comment {
+                    ps.gathered_comments.push(CommentSpan {
+                        location: tok.location,
+                        start: tok.start,
+                        end: tok.end,
+                    })
+                } else {
+                    ps.loc = tok.location
+                    ps.lookahead = .Some(tok)
+                }
+            }
+        }
+    }
+    ps.lookahead
+}
+
+/// Consumes the current lookahead token.
+@inline
+pub fn ParserState.consume(mut ps: ParserState) {
+    ps.lookahead = .None
+}
+
+/// Consumes and returns `true` if the current lookahead token has `kind`.
+pub fn ParserState.optional(mut ps: ParserState, src: str, kind: TokenKind) -> bool fails { ParseError } {
+    if ps.peek(src)? is .Some(tok) {
+        if tok.kind == kind {
+            ps.consume()
+            return true
+        }
+    }
+    false
+}
+
+/// Consumes and returns `true` if the current lookahead token is `Identifier` matching `word`.
+pub fn ParserState.optional_ident(mut ps: ParserState, src: str, word: str) -> bool fails { ParseError } {
+    if ps.peek(src)? is .Some(tok) {
+        if tok.kind == TokenKind.Identifier && tok.slice_str(src) == word {
+            ps.consume()
+            return true
+        }
+    }
+    false
+}
+
+/// Requires the current lookahead token to have `kind`, consuming it or failing with `msg`.
+pub fn ParserState.expect(
+    mut ps: ParserState,
+    src: str,
+    kind: TokenKind,
+    msg: str,
+) -> LocatedToken fails { ParseError } {
+    if ps.peek(src)? is .Some(tok) {
+        if tok.kind == kind {
+            ps.consume()
+            return tok
+        }
+        fail ParseError.new(tok.location, msg.clone())
+    }
+    fail ParseError.new(ps.loc, msg.clone())
+}
+
+/// Requires an `Identifier` token and returns its `LocatedToken` (with exact source location).
+pub fn ParserState.expect_ident_tok(
+    mut ps: ParserState,
+    src: str,
+    msg: str,
+) -> LocatedToken fails { ParseError } {
+    ps.expect(src, TokenKind.Identifier, msg)?
+}
+
+/// Requires an `Identifier` token and returns its borrowed slice.
+pub fn ParserState.expect_ident(
+    mut ps: ParserState,
+    src: str,
+    msg: str,
+) -> view str from { src } fails { ParseError } {
+    let tok: LocatedToken = ps.expect(src, TokenKind.Identifier, msg)?
+    tok.slice_str(src)
+}
+
+/// Requires a `Type` token and returns the `branelift_ir.Type`.
+pub fn ParserState.expect_type(
+    mut ps: ParserState,
+    src: str,
+    msg: str,
+) -> branelift_ir.Type fails { ParseError } {
+    if ps.peek(src)? is .Some(tok) {
+        if tok.kind is .Type(ty) {
+            ps.consume()
+            return ty
+        }
+        fail ParseError.new(tok.location, msg.clone())
+    }
+    fail ParseError.new(ps.loc, msg.clone())
+}
+
+/// Requires an `Integer` token and parses it as `branelift_ir.Imm64`.
+pub fn ParserState.expect_imm64(
+    mut ps: ParserState,
+    src: str,
+    msg: str,
+) -> branelift_ir.Imm64 fails { ParseError } {
+    let tok: LocatedToken = ps.expect(src, TokenKind.Integer, msg)?
+    parse_imm64(tok.slice_str(src), tok.location)?
+}
+
+/// Requires an `Integer` token and parses it as `u8`.
+pub fn ParserState.expect_u8(
+    mut ps: ParserState,
+    src: str,
+    msg: str,
+) -> u8 fails { ParseError } {
+    let tok: LocatedToken = ps.expect(src, TokenKind.Integer, msg)?
+    parse_u8_imm(tok.slice_str(src), tok.location)?
+}
+
+/// Parses an optional signed offset (`+N` or `-N`, or `+ N` / `- N`) as `Offset32`.
+pub fn ParserState.optional_offset32(mut ps: ParserState, src: str) -> branelift_ir.Offset32 fails { ParseError } {
+    if ps.peek(src)? is .Some(tok) {
+        if tok.kind == TokenKind.Integer {
+            let s: view str = tok.slice_str(src)
+            if s.starts_with("+") || s.starts_with("-") {
+                ps.consume()
+                return parse_offset32(s, tok.location)?
+            }
+        } else if tok.kind == TokenKind.Plus {
+            ps.consume()
+            let n_tok: LocatedToken = ps.expect(src, TokenKind.Integer, "expected integer after '+' offset")?
+            return parse_offset32(n_tok.slice_str(src), n_tok.location)?
+        } else if tok.kind == TokenKind.Minus {
+            ps.consume()
+            let n_tok: LocatedToken = ps.expect(src, TokenKind.Integer, "expected integer after '-' offset")?
+            let v: branelift_ir.Imm64 = parse_imm64(n_tok.slice_str(src), n_tok.location)?
+            let signed_val: i64 = -v.as_i64()
+            if signed_val < -2_147_483_648i64 || signed_val > 2_147_483_647i64 {
+                fail ParseError.new(n_tok.location, "negative offset exceeds i32 range")
+            }
+            return branelift_ir.Offset32.new(signed_val.to_i32())
+        }
+    }
+    branelift_ir.Offset32.new(0i32)
+}
+
+/// Parses an optional signed 64-bit offset (`+N` / `-N` or `+ N` / `- N`) as `Imm64`.
+pub fn ParserState.optional_offset_imm64(mut ps: ParserState, src: str) -> branelift_ir.Imm64 fails { ParseError } {
+    if ps.peek(src)? is .Some(tok) {
+        if tok.kind == TokenKind.Integer {
+            let s: view str = tok.slice_str(src)
+            if s.starts_with("+") || s.starts_with("-") {
+                ps.consume()
+                return parse_imm64(s, tok.location)?
+            }
+        } else if tok.kind == TokenKind.Plus {
+            ps.consume()
+            let n_tok: LocatedToken = ps.expect(src, TokenKind.Integer, "expected integer after '+' offset")?
+            return parse_imm64(n_tok.slice_str(src), n_tok.location)?
+        } else if tok.kind == TokenKind.Minus {
+            ps.consume()
+            let n_tok: LocatedToken = ps.expect(src, TokenKind.Integer, "expected integer after '-' offset")?
+            let v: branelift_ir.Imm64 = parse_imm64(n_tok.slice_str(src), n_tok.location)?
+            return branelift_ir.Imm64.new(-v.as_i64())
+        }
+    }
+    branelift_ir.Imm64.new(0i64)
+}
+
+/// Parses optional memory access flags (`notrap`, `aligned`, `readonly`, `checked`, `can_move`,
+/// `little`, `big`, `heap`, `table`, `vmctx`).
+pub fn ParserState.parse_memflags(mut ps: ParserState, src: str) -> branelift_ir.MemFlags fails { ParseError } {
+    let flags: branelift_ir.MemFlags = branelift_ir.MemFlags.new()
+    while ps.peek(src)? is .Some(tok) {
+        if tok.kind != TokenKind.Identifier {
+            break
+        }
+        let word: view str = tok.slice_str(src)
+        if word == "notrap" {
+            flags = flags.with_notrap()
+            ps.consume()
+        } else if word == "aligned" {
+            flags = flags.with_aligned()
+            ps.consume()
+        } else if word == "readonly" {
+            flags = flags.with_readonly()
+            ps.consume()
+        } else if word == "checked" {
+            flags = flags.with_checked()
+            ps.consume()
+        } else if word == "can_move" {
+            flags = flags.with_can_move()
+            ps.consume()
+        } else if word == "little" {
+            flags = flags.with_endianness(branelift_ir.Endianness.Little)
+            ps.consume()
+        } else if word == "big" {
+            flags = flags.with_endianness(branelift_ir.Endianness.Big)
+            ps.consume()
+        } else if word == "heap" {
+            flags = flags.with_alias_region(.Some(branelift_ir.AliasRegion.Heap))
+            ps.consume()
+        } else if word == "table" {
+            flags = flags.with_alias_region(.Some(branelift_ir.AliasRegion.Table))
+            ps.consume()
+        } else if word == "vmctx" {
+            flags = flags.with_alias_region(.Some(branelift_ir.AliasRegion.Vmctx))
+            ps.consume()
+        } else {
+            break
+        }
+    }
+    flags
+}
+
+/// Parses an external name: `%testcase` or `u<namespace>:<index>`.
+pub fn ParserState.parse_external_name(
+    mut ps: ParserState,
+    src: str,
+) -> branelift_ir.ExternalName fails { ParseError } {
+    let .Some(tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected external name (%name or uN:M)")
+    }
+    match tok.kind {
+        .Name => {
+            ps.consume()
+            branelift_ir.ExternalName.testcase(tok.slice_str(src).to_owned())
+        }
+        .UserRef(ns) => {
+            ps.consume()
+            ps.expect(src, TokenKind.Colon, "expected ':' in user external name uN:M")?
+            let idx_tok: LocatedToken = ps.expect(src, TokenKind.Integer, "expected index in user external name")?
+            let idx: u32 = parse_u32_imm(idx_tok.slice_str(src), idx_tok.location)?
+            branelift_ir.ExternalName.user(ns, idx)
+        }
+        _ => fail ParseError.new(tok.location, "expected external name (%name or uN:M)"),
+    }
+}
+
+/// Parses a single `AbiParam`: `<type> [uext|sext] [normal|sret|vmctx|sarg(N)]`.
+priv fn parse_abi_param(mut ps: ParserState, src: str) -> branelift_ir.AbiParam fails { ParseError } {
+    let ty: branelift_ir.Type = ps.expect_type(src, "expected parameter or return type")?
+    let param: branelift_ir.AbiParam = branelift_ir.AbiParam.new(ty)
+
+    while ps.peek(src)? is .Some(tok) {
+        if tok.kind != TokenKind.Identifier {
+            break
+        }
+        let word: view str = tok.slice_str(src)
+        if word == "uext" {
+            ps.consume()
+            param = param.uext()
+        } else if word == "sext" {
+            ps.consume()
+            param = param.sext()
+        } else if word == "normal" {
+            ps.consume()
+            param = branelift_ir.AbiParam { purpose: branelift_ir.ArgumentPurpose.Normal, ..param }
+        } else if word == "sret" {
+            ps.consume()
+            param = branelift_ir.AbiParam { purpose: branelift_ir.ArgumentPurpose.StructReturn, ..param }
+        } else if word == "vmctx" {
+            ps.consume()
+            param = branelift_ir.AbiParam { purpose: branelift_ir.ArgumentPurpose.VMContext, ..param }
+        } else if word == "sarg" {
+            ps.consume()
+            ps.expect(src, TokenKind.LPar, "expected '(' after 'sarg'")?
+            let sz_tok: LocatedToken = ps.expect(src, TokenKind.Integer, "expected byte size in sarg(N)")?
+            let sz: u32 = parse_u32_imm(sz_tok.slice_str(src), sz_tok.location)?
+            ps.expect(src, TokenKind.RPar, "expected ')' after sarg size")?
+            param = branelift_ir.AbiParam { purpose: branelift_ir.ArgumentPurpose.StructArgument(sz), ..param }
+        } else {
+            break
+        }
+    }
+    param
+}
+
+/// Parses a CLIF function signature: `(params...) [-> returns...] [call_conv]`.
+pub fn ParserState.parse_signature(
+    mut ps: ParserState,
+    src: str,
+) -> branelift_ir.Signature fails { ParseError } {
+    let sig: branelift_ir.Signature = branelift_ir.Signature.new(ps.default_call_conv)
+    ps.expect(src, TokenKind.LPar, "expected '(' starting function signature")?
+    if !ps.optional(src, TokenKind.RPar)? {
+        while true {
+            let p: branelift_ir.AbiParam = parse_abi_param(mut ps, src)?
+            sig.params.push(p)
+            if !ps.optional(src, TokenKind.Comma)? {
+                break
+            }
+        }
+        ps.expect(src, TokenKind.RPar, "expected ')' closing signature parameters")?
+    }
+
+    if ps.optional(src, TokenKind.Arrow)? {
+        while true {
+            let r: branelift_ir.AbiParam = parse_abi_param(mut ps, src)?
+            sig.returns.push(r)
+            if !ps.optional(src, TokenKind.Comma)? {
+                break
+            }
+        }
+    }
+
+    if ps.peek(src)? is .Some(tok) {
+        if tok.kind == TokenKind.Identifier || tok.kind == TokenKind.Cold {
+            if branelift_ir.CallConv.from_name(tok.slice_str(src)) is .Some(cc) {
+                ps.consume()
+                sig.call_conv = cc
+            }
+        }
+    }
+
+    sig
+}
+
+/// Parses a constant byte payload: `0x...`, `#HEX`, or `[b0 b1 ...]` (space or comma separated).
+pub fn ParserState.parse_constant_data(
+    mut ps: ParserState,
+    src: str,
+) -> branelift_ir.ConstantData fails { ParseError } {
+    let .Some(tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected constant literal")
+    }
+    match tok.kind {
+        .Integer => {
+            ps.consume()
+            parse_hex_constant_data(tok.slice_str(src), tok.location)?
+        }
+        .HexSequence => {
+            ps.consume()
+            parse_hex_sequence_data(tok.slice_str(src), tok.location)?
+        }
+        .LBracket => {
+            ps.consume()
+            let bytes: Vec<u8> = Vec.with_capacity<u8>(16u64)
+            while !ps.optional(src, TokenKind.RBracket)? {
+                let b_tok: LocatedToken = ps.expect(src, TokenKind.Integer, "expected byte literal in '[...]'")?
+                let b_val: u8 = parse_u8_imm(b_tok.slice_str(src), b_tok.location)?
+                bytes.push(b_val)
+                ps.optional(src, TokenKind.Comma)?
+            }
+            branelift_ir.ConstantData.from_vec(move bytes)
+        }
+        _ => fail ParseError.new(tok.location, "expected hexadecimal constant or '[...]' byte list"),
+    }
+}

@@ -1,0 +1,57 @@
+/// Source locations (`Location`) and structured CLIF parse errors (`ParseError`).
+namespace branelift_reader
+
+/// 1-based line and column position within a `.clif` source text.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Location {
+    pub line: u32
+    pub col: u32
+}
+
+/// Creates a `Location` at 1-based `(line, col)`.
+@inline
+pub fn Location.new(line: u32, col: u32) -> Location {
+    Location { line, col }
+}
+
+/// Writes `loc` as `<line>:<col>` directly into `out`.
+pub fn Location.write_into(loc: Location, mut out: std.bytes.Bytes) {
+    out.push_u64(loc.line.to_u64())
+    out.push_byte(':')
+    out.push_u64(loc.col.to_u64())
+}
+
+impl Show for Location {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        x.write_into(mut buf)
+        s.push(buf.into_str_lossy())
+    }
+}
+
+/// Recoverable error raised while lexing or parsing a `.clif` file or directive.
+@derive(Eq)
+pub struct ParseError {
+    pub location: Location
+    pub message: str
+}
+
+/// Creates a `ParseError` at `location` with owned `message`.
+pub fn ParseError.new(location: Location, move message: str) -> ParseError {
+    ParseError { location, message: move message }
+}
+
+/// Creates a `ParseError` at 1-based `(line, col)` with owned `message`.
+pub fn ParseError.at(line: u32, col: u32, move message: str) -> ParseError {
+    ParseError { location: Location.new(line, col), message: move message }
+}
+
+impl Show for ParseError {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(x.message.len() + 24u64)
+        x.location.write_into(mut buf)
+        buf.push_str(": ")
+        buf.push_str(x.message)
+        s.push(buf.into_str_lossy())
+    }
+}

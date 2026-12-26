@@ -1,0 +1,366 @@
+/// Top-level CLIF parser entry points (`parse_functions`, `parse_test`), filetest header, and basic block parser.
+namespace branelift_reader
+
+/// Drains `ps.gathered_comments` into owned comment strings and clears the staging buffer.
+priv fn drain_comments(mut ps: ParserState, src: str) -> Vec<(Location, str)> {
+    let out: Vec<(Location, str)> = Vec.with_capacity<(Location, str)>(ps.gathered_comments.len())
+    for i: u64 in 0..ps.gathered_comments.len() {
+        let c: CommentSpan = ps.gathered_comments[i]
+        let text: view str = src[c.start..c.end]
+        out.push((c.location, text.to_owned()))
+    }
+    ps.gathered_comments.clear()
+    out
+}
+
+/// Parses filetest header directives (`test ...`, `set ...`, `target ...`, `isa ...`, `feature ...`).
+priv fn parse_file_header(
+    mut ps: ParserState,
+    src: str,
+    mut commands: Vec<TestCommand>,
+    mut isa_specs: Vec<IsaSpec>,
+    mut flag_settings: Vec<FlagSetting>,
+    flags: branelift_ir.Flags,
+) -> branelift_ir.Flags fails { ParseError } {
+    let cur_flags: branelift_ir.Flags = flags
+    while ps.peek(src)? is .Some(tok) {
+        if tok.kind != TokenKind.Identifier {
+            break
+        }
+        let word: view str = tok.slice_str(src)
+        if word == "test" {
+            ps.consume()
+            let (start, end) = ps.lex.rest_of_line(src)
+            let line: view str = src[start..end]
+            commands.push(TestCommand.parse(line))
+        } else if word == "set" {
+            ps.consume()
+            let (start, end) = ps.lex.rest_of_line(src)
+            let line: view str = src[start..end]
+            let parsed = TestCommand.parse(line)
+            if !parsed.command.is_empty() {
+                let first_opt = TestOption.parse(parsed.command)
+                match first_opt {
+                    .Flag(k) => {
+                        cur_flags = apply_flag_setting(cur_flags, k, "true")
+                        flag_settings.push(FlagSetting { name: move k, value: "true" })
+                    }
+                    .Value { key, value } => {
+                        cur_flags = apply_flag_setting(cur_flags, key, value)
+                        flag_settings.push(FlagSetting { name: move key, value: move value })
+                    }
+                }
+            }
+            for i: u64 in 0..parsed.options.len() {
+                match parsed.options[i] {
+                    .Flag(k) => {
+                        cur_flags = apply_flag_setting(cur_flags, k, "true")
+                        flag_settings.push(FlagSetting { name: k.clone(), value: "true" })
+                    }
+                    .Value { key, value } => {
+                        cur_flags = apply_flag_setting(cur_flags, key, value)
+                        flag_settings.push(FlagSetting { name: key.clone(), value: value.clone() })
+                    }
+                }
+            }
+        } else if word == "target" || word == "isa" {
+            ps.consume()
+            let (start, end) = ps.lex.rest_of_line(src)
+            let line: view str = src[start..end]
+            let parsed = TestCommand.parse(line)
+            if parsed.command.is_empty() {
+                fail ParseError.new(tok.location, "expected target architecture after 'target'")
+            }
+            let triple: Option<branelift_ir.TargetTriple> = parse_target_triple(parsed.command)
+            isa_specs.push(IsaSpec {
+                target: move parsed.command,
+                triple,
+                options: move parsed.options,
+            })
+        } else if word == "feature" {
+            ps.consume()
+            ps.lex.rest_of_line(src)
+        } else {
+            break
+        }
+    }
+    cur_flags
+}
+
+/// Parses an optional `@xxxx` source location prefix on an instruction line.
+priv fn parse_optional_srcloc(mut ps: ParserState, src: str) -> branelift_ir.SourceLoc fails { ParseError } {
+    if ps.peek(src)? is .Some(tok) {
+        if tok.kind == TokenKind.SourceLoc {
+            ps.consume()
+            let hex_bytes: [u8] = tok.slice_bytes(src)
+            let val: u64 = 0u64
+            for i: u64 in 0..hex_bytes.len {
+                let b: u8 = hex_bytes[i]
+                let d: u64 = if b >= '0' && b <= '9' {
+                    (b - '0').to_u64()
+                } else if b >= 'a' && b <= 'f' {
+                    (b - 'a' + 10u8).to_u64()
+                } else if b >= 'A' && b <= 'F' {
+                    (b - 'A' + 10u8).to_u64()
+                } else {
+                    fail ParseError.new(tok.location, "invalid hex digit in source location")
+                }
+                val = (val << 4u64) | d
+                if val > 0xFFFF_FFFFu64 {
+                    fail ParseError.new(tok.location, "source location overflows u32")
+                }
+            }
+            return branelift_ir.SourceLoc.new(val.to_u32())
+        }
+    }
+    branelift_ir.SourceLoc.default()
+}
+
+/// Parses a block parameter list `(v0: i64, v1: i32)`.
+priv fn parse_block_params(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+    block: branelift_ir.Block,
+) fails { ParseError } {
+    ps.expect(src, TokenKind.LPar, "expected '(' before block parameters")?
+    if ps.optional(src, TokenKind.RPar)? {
+        return
+    }
+    while true {
+        let .Some(vtok) = ps.peek(src)? else {
+            fail ParseError.new(ps.loc, "expected block parameter value (vN)")
+        }
+        let .Value(vnum) = vtok.kind else {
+            fail ParseError.new(vtok.location, "expected block parameter value (vN)")
+        }
+        ps.consume()
+        if ctx.value_map.get_view(vnum).is_some() {
+            fail ParseError.new(vtok.location, "duplicate block parameter value definition")
+        }
+        ps.expect(src, TokenKind.Colon, "expected ':' after block parameter value")?
+        let ty: branelift_ir.Type = ps.expect_type(src, "expected block parameter type")?
+        let actual: branelift_ir.Value = ctx.func.dfg.append_block_param(block, ty)
+        ctx.value_map.insert(vnum, actual)
+        if !ps.optional(src, TokenKind.Comma)? {
+            break
+        }
+    }
+    let _ = ps.expect(src, TokenKind.RPar, "expected ')' after block parameters")?
+}
+
+/// Parses a value alias `vAlias -> vOrig` and inserts it into `ctx.func.dfg.values`.
+priv fn parse_value_alias(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+    results: [u32],
+    loc: Location,
+) fails { ParseError } {
+    if results.len != 1u64 {
+        fail ParseError.new(loc, "value alias must have exactly one left-hand value")
+    }
+    let alias_num: u32 = results[0]
+    let .Some(dest_tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected target value after '->'")
+    }
+    let .Value(dest_num) = dest_tok.kind else {
+        fail ParseError.new(dest_tok.location, "expected target value (vN) after '->'")
+    }
+    ps.consume()
+    let orig: branelift_ir.Value = ctx.resolve_value(dest_num, dest_tok.location)?
+    let orig_ty: branelift_ir.Type = ctx.func.dfg.value_type(orig)
+    if ctx.value_map.get_view(alias_num).is_some() {
+        fail ParseError.new(loc, "duplicate value alias definition")
+    }
+    let alias_val: branelift_ir.Value = ctx.func.dfg.values.push(
+        branelift_ir.ValueData.Alias { ty: orig_ty, original: orig },
+    )
+    ctx.value_map.insert(alias_num, alias_val)
+}
+
+/// Parses a single basic block header and all instructions/aliases inside it.
+priv fn parse_basic_block(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+) fails { ParseError } {
+    let .Some(btok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected basic block header")
+    }
+    let .Block(bnum) = btok.kind else {
+        fail ParseError.new(btok.location, "expected basic block header (blockN:)")
+    }
+    ps.consume()
+    let blk: branelift_ir.Block = ctx.define_block(bnum, btok.location)?
+
+    if ps.peek(src)? is .Some(lp) {
+        if lp.kind == TokenKind.LPar {
+            parse_block_params(mut ps, src, mut ctx, blk)?
+        }
+    }
+    if ps.optional(src, TokenKind.Cold)? {
+        ctx.func.layout.set_cold(blk)
+        ctx.func.dfg.set_block_cold(blk, true)
+    }
+    ps.expect(src, TokenKind.Colon, "expected ':' after basic block header")?
+
+    while ps.peek(src)? is .Some(tok) {
+        let can_start_inst: bool = match tok.kind {
+            .Value(_) | .Identifier | .SourceLoc => true,
+            _ => false,
+        }
+        if !can_start_inst {
+            break
+        }
+        let srcloc: branelift_ir.SourceLoc = parse_optional_srcloc(mut ps, src)?
+        let results: Vec<u32> = Vec.new<u32>()
+        let lhs_loc: Location = ps.loc
+        if ps.peek(src)? is .Some(first) {
+            if first.kind is .Value(vnum) {
+                lhs_loc = first.location
+                ps.consume()
+                results.push(vnum)
+                while ps.optional(src, TokenKind.Comma)? {
+                    let .Some(next_v) = ps.peek(src)? else {
+                        fail ParseError.new(ps.loc, "expected result value after ','")
+                    }
+                    let .Value(vn) = next_v.kind else {
+                        fail ParseError.new(next_v.location, "expected result value (vN)")
+                    }
+                    ps.consume()
+                    results.push(vn)
+                }
+            }
+        }
+
+        if ps.optional(src, TokenKind.Arrow)? {
+            parse_value_alias(mut ps, src, mut ctx, results.view_of(), lhs_loc)?
+        } else if ps.optional(src, TokenKind.Equal)? {
+            if results.is_empty() {
+                fail ParseError.new(lhs_loc, "unexpected '=' without result values")
+            }
+            parse_instruction(mut ps, src, mut ctx, blk, results.view_of(), srcloc)?
+        } else if !results.is_empty() {
+            fail ParseError.new(ps.loc, "expected '=' or '->' after value name")
+        } else {
+            parse_instruction(mut ps, src, mut ctx, blk, [], srcloc)?
+        }
+    }
+}
+
+/// Validates that every forward-referenced `blockN` was defined in the function body.
+priv fn verify_all_blocks_defined(ctx: FuncContext) fails { ParseError } {
+    let missing: Option<u32> = .None
+    ctx.block_map.for_each { bnum, _blk =>
+        if missing.is_none() && ctx.defined_blocks.get_view(bnum).is_none() {
+            missing = .Some(bnum)
+        }
+    }
+    if missing is .Some(bnum) {
+        let ref_loc: Location = if ctx.block_ref_locs.get_view(bnum) is .Some(l) {
+            l.to_owned()
+        } else {
+            Location.new(1u32, 1u32)
+        }
+        let buf = std.bytes.Bytes.with_capacity(32u64)
+        buf.push_str("undefined basic block block")
+        buf.push_u64(bnum.to_u64())
+        fail ParseError.new(ref_loc, buf.into_str_lossy())
+    }
+}
+
+/// Parses a single `function <name>(...) [-> ...] [call_conv] { ... }` definition.
+priv fn parse_single_function(
+    mut ps: ParserState,
+    src: str,
+) -> (branelift_ir.Function, Location) fails { ParseError } {
+    let kw_tok: LocatedToken = ps.expect_ident_tok(src, "expected 'function' keyword")?
+    let fn_loc: Location = kw_tok.location
+    if kw_tok.slice_str(src) != "function" {
+        fail ParseError.new(fn_loc, "expected 'function' keyword")
+    }
+    let name: branelift_ir.ExternalName = ps.parse_external_name(src)?
+    let sig: branelift_ir.Signature = ps.parse_signature(src)?
+    ps.expect(src, TokenKind.LBrace, "expected '{' starting function body")?
+
+    let func = branelift_ir.Function.with_name_signature(move name, move sig)
+    let ctx = FuncContext.new(move func)
+
+    parse_function_preamble(mut ps, src, mut ctx)?
+
+    while !ps.optional(src, TokenKind.RBrace)? {
+        if ps.peek(src)?.is_none() {
+            fail ParseError.new(ps.loc, "unexpected end of file inside function body; expected '}'")
+        }
+        parse_basic_block(mut ps, src, mut ctx)?
+    }
+
+    verify_all_blocks_defined(ctx)?
+    (move ctx.func, fn_loc)
+}
+
+/// Parses a full `.clif` test file into commands, ISA specs, flags, comments, functions,
+/// and per-function `; run:` / `; trap:` / `; print:` directives.
+pub fn parse_test(text: str) -> TestFile fails { ParseError } {
+    let ps: ParserState = ParserState.new()
+    let commands: Vec<TestCommand> = Vec.new<TestCommand>()
+    let isa_specs: Vec<IsaSpec> = Vec.new<IsaSpec>()
+    let flag_settings: Vec<FlagSetting> = Vec.new<FlagSetting>()
+    let flags: branelift_ir.Flags = branelift_ir.Flags.default()
+
+    flags = parse_file_header(mut ps, text, mut commands, mut isa_specs, mut flag_settings, flags)?
+
+    // Peek ahead to gather all preamble comments appearing before the first function.
+    ps.peek(text)?
+    let raw_preamble = drain_comments(mut ps, text)
+    let preamble_comments: Vec<str> = Vec.with_capacity<str>(raw_preamble.len())
+    for i: u64 in 0..raw_preamble.len() {
+        preamble_comments.push(raw_preamble[i].1.clone())
+    }
+
+    let functions: Vec<TestFunction> = Vec.new<TestFunction>()
+    while ps.peek(text)?.is_some() {
+        let (func, fn_loc) = parse_single_function(mut ps, text)?
+        // Peek ahead past '}' so trailing `; run:` / `; trap:` comments after the function are gathered.
+        ps.peek(text)?
+        let raw_comments = drain_comments(mut ps, text)
+        let fn_comments: Vec<str> = Vec.with_capacity<str>(raw_comments.len())
+        let run_directives: Vec<RunDirective> = Vec.new<RunDirective>()
+
+        for i: u64 in 0..raw_comments.len() {
+            let cloc: Location = raw_comments[i].0
+            let ctext: view str = raw_comments[i].1
+            if parse_run_directive(ctext, func.signature, cloc)? is .Some(rd) {
+                run_directives.push(move rd)
+            }
+            fn_comments.push(raw_comments[i].1.clone())
+        }
+
+        functions.push(TestFunction {
+            function: move func,
+            location: fn_loc,
+            comments: move fn_comments,
+            run_directives: move run_directives,
+        })
+    }
+
+    TestFile {
+        commands: move commands,
+        isa_specs: move isa_specs,
+        flag_settings: move flag_settings,
+        flags,
+        preamble_comments: move preamble_comments,
+        functions: move functions,
+    }
+}
+
+/// Parses all CLIF functions in `text`, ignoring test commands, settings, and comments.
+pub fn parse_functions(text: str) -> Vec<branelift_ir.Function> fails { ParseError } {
+    let tf: TestFile = parse_test(text)?
+    let out: Vec<branelift_ir.Function> = Vec.with_capacity<branelift_ir.Function>(tf.functions.len())
+    for entry in move tf.functions {
+        out.push(move entry.function)
+    }
+    out
+}

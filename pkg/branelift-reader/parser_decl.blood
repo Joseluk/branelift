@@ -1,0 +1,578 @@
+/// Sparse entity mapping `FuncContext` and CLIF function preamble declaration parsers.
+namespace branelift_reader
+
+/// Per-function parsing context mapping arbitrary sparse CLIF entity numbers to `branelift_ir` entities.
+pub struct FuncContext {
+    pub func: branelift_ir.Function
+    pub block_map: Map<u32, branelift_ir.Block>
+    pub defined_blocks: Map<u32, Location>
+    pub block_ref_locs: Map<u32, Location>
+    pub value_map: Map<u32, branelift_ir.Value>
+    pub ss_map: Map<u32, branelift_ir.StackSlot>
+    pub gv_map: Map<u32, branelift_ir.GlobalValue>
+    pub sig_map: Map<u32, branelift_ir.SigRef>
+    pub fn_map: Map<u32, branelift_ir.FuncRef>
+    pub const_map: Map<u32, branelift_ir.Constant>
+    pub jt_map: Map<u32, branelift_ir.JumpTable>
+    pub imm_map: Map<u32, branelift_ir.Immediate>
+}
+
+/// Creates a new `FuncContext` owning `func`.
+pub fn FuncContext.new(move func: branelift_ir.Function) -> FuncContext {
+    FuncContext {
+        func: move func,
+        block_map: Map.new<u32, branelift_ir.Block>(),
+        defined_blocks: Map.new<u32, Location>(),
+        block_ref_locs: Map.new<u32, Location>(),
+        value_map: Map.new<u32, branelift_ir.Value>(),
+        ss_map: Map.new<u32, branelift_ir.StackSlot>(),
+        gv_map: Map.new<u32, branelift_ir.GlobalValue>(),
+        sig_map: Map.new<u32, branelift_ir.SigRef>(),
+        fn_map: Map.new<u32, branelift_ir.FuncRef>(),
+        const_map: Map.new<u32, branelift_ir.Constant>(),
+        jt_map: Map.new<u32, branelift_ir.JumpTable>(),
+        imm_map: Map.new<u32, branelift_ir.Immediate>(),
+    }
+}
+
+/// Resolves or forward-allocates the `branelift_ir.Block` for CLIF block number `num`.
+pub fn FuncContext.resolve_block(
+    mut ctx: FuncContext,
+    num: u32,
+    loc: Location,
+) -> branelift_ir.Block {
+    if ctx.block_map.get_view(num) is .Some(b) {
+        return b.to_owned()
+    }
+    let blk: branelift_ir.Block = ctx.func.dfg.create_block()
+    ctx.block_map.insert(num, blk)
+    ctx.block_ref_locs.insert(num, loc)
+    blk
+}
+
+/// Defines CLIF block `num` at `loc`, appending it to `func.layout` in textual order.
+pub fn FuncContext.define_block(
+    mut ctx: FuncContext,
+    num: u32,
+    loc: Location,
+) -> branelift_ir.Block fails { ParseError } {
+    if ctx.defined_blocks.get_view(num).is_some() {
+        fail ParseError.new(loc, "duplicate basic block definition")
+    }
+    ctx.defined_blocks.insert(num, loc)
+    let blk: branelift_ir.Block = if ctx.block_map.get_view(num) is .Some(existing) {
+        existing.to_owned()
+    } else {
+        let created: branelift_ir.Block = ctx.func.dfg.create_block()
+        ctx.block_map.insert(num, created)
+        created
+    }
+    ctx.func.layout.append_block(blk)
+    blk
+}
+
+/// Resolves a referenced SSA value `v<num>`, failing with `ParseError` if undefined.
+pub fn FuncContext.resolve_value(
+    ctx: FuncContext,
+    num: u32,
+    loc: Location,
+) -> branelift_ir.Value fails { ParseError } {
+    if ctx.value_map.get_view(num) is .Some(v) {
+        return v.to_owned()
+    }
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    buf.push_str("undefined value v")
+    buf.push_u64(num.to_u64())
+    fail ParseError.new(loc, buf.into_str_lossy())
+}
+
+/// Matches a `Value` token and resolves it in `ctx`.
+priv fn expect_value(
+    mut ps: ParserState,
+    src: str,
+    ctx: FuncContext,
+    msg: str,
+) -> branelift_ir.Value fails { ParseError } {
+    let .Some(tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, msg.clone())
+    }
+    let .Value(num) = tok.kind else {
+        fail ParseError.new(tok.location, msg.clone())
+    }
+    ps.consume()
+    ctx.resolve_value(num, tok.location)?
+}
+
+/// Parses a comma-separated list of zero or more SSA values.
+priv fn parse_value_list(
+    mut ps: ParserState,
+    src: str,
+    ctx: FuncContext,
+) -> Vec<branelift_ir.Value> fails { ParseError } {
+    let out: Vec<branelift_ir.Value> = Vec.new<branelift_ir.Value>()
+    if ps.peek(src)? is .Some(tok) {
+        if tok.kind is .Value(num) {
+            ps.consume()
+            out.push(ctx.resolve_value(num, tok.location)?)
+            while ps.optional(src, TokenKind.Comma)? {
+                out.push(expect_value(mut ps, src, ctx, "expected SSA value in argument list")?)
+            }
+        }
+    }
+    out
+}
+
+/// Parses a parenthesized call argument list `(v0, v1, ...)`.
+priv fn parse_paren_value_list(
+    mut ps: ParserState,
+    src: str,
+    ctx: FuncContext,
+) -> Vec<branelift_ir.Value> fails { ParseError } {
+    ps.expect(src, TokenKind.LPar, "expected '(' starting argument list")?
+    let args: Vec<branelift_ir.Value> = parse_value_list(mut ps, src, ctx)?
+    ps.expect(src, TokenKind.RPar, "expected ')' closing argument list")?
+    args
+}
+
+/// Parses a `BlockCall`: `blockN` or `blockN(v0, v1, ...)`.
+priv fn parse_block_call(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+) -> branelift_ir.BlockCall fails { ParseError } {
+    let .Some(tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected destination block")
+    }
+    let .Block(bnum) = tok.kind else {
+        fail ParseError.new(tok.location, "expected destination block (blockN)")
+    }
+    ps.consume()
+    let blk: branelift_ir.Block = ctx.resolve_block(bnum, tok.location)
+    if ps.optional(src, TokenKind.LPar)? {
+        let args: Vec<branelift_ir.Value> = parse_value_list(mut ps, src, ctx)?
+        ps.expect(src, TokenKind.RPar, "expected ')' closing block arguments")?
+        ctx.func.dfg.block_call(blk, args.view_of())
+    } else {
+        ctx.func.dfg.block_call(blk, [])
+    }
+}
+
+/// Matches and resolves a `StackSlot` (`ssN`).
+priv fn expect_stack_slot(
+    mut ps: ParserState,
+    src: str,
+    ctx: FuncContext,
+) -> branelift_ir.StackSlot fails { ParseError } {
+    let .Some(tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected stack slot (ssN)")
+    }
+    let .StackSlot(num) = tok.kind else {
+        fail ParseError.new(tok.location, "expected stack slot (ssN)")
+    }
+    ps.consume()
+    let .Some(ss) = ctx.ss_map.get_view(num) else {
+        fail ParseError.new(tok.location, "undefined stack slot")
+    }
+    ss.to_owned()
+}
+
+/// Matches and resolves a `GlobalValue` (`gvN`).
+priv fn expect_global_value(
+    mut ps: ParserState,
+    src: str,
+    ctx: FuncContext,
+) -> branelift_ir.GlobalValue fails { ParseError } {
+    let .Some(tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected global value (gvN)")
+    }
+    let .GlobalValue(num) = tok.kind else {
+        fail ParseError.new(tok.location, "expected global value (gvN)")
+    }
+    ps.consume()
+    let .Some(gv) = ctx.gv_map.get_view(num) else {
+        fail ParseError.new(tok.location, "undefined global value")
+    }
+    gv.to_owned()
+}
+
+/// Matches and resolves a `FuncRef` (`fnN`).
+priv fn expect_func_ref(
+    mut ps: ParserState,
+    src: str,
+    ctx: FuncContext,
+) -> branelift_ir.FuncRef fails { ParseError } {
+    let .Some(tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected function reference (fnN)")
+    }
+    let .FuncRef(num) = tok.kind else {
+        fail ParseError.new(tok.location, "expected function reference (fnN)")
+    }
+    ps.consume()
+    let .Some(fr) = ctx.fn_map.get_view(num) else {
+        fail ParseError.new(tok.location, "undefined function reference")
+    }
+    fr.to_owned()
+}
+
+/// Matches and resolves a `SigRef` (`sigN`).
+priv fn expect_sig_ref(
+    mut ps: ParserState,
+    src: str,
+    ctx: FuncContext,
+) -> branelift_ir.SigRef fails { ParseError } {
+    let .Some(tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected signature reference (sigN)")
+    }
+    let .SigRef(num) = tok.kind else {
+        fail ParseError.new(tok.location, "expected signature reference (sigN)")
+    }
+    ps.consume()
+    let .Some(sr) = ctx.sig_map.get_view(num) else {
+        fail ParseError.new(tok.location, "undefined signature reference")
+    }
+    sr.to_owned()
+}
+
+/// Computes `log2(n)` for a positive power-of-two `u32`, or `.None`.
+priv fn power_of_two_shift(n: u32) -> Option<u8> {
+    if n == 0u32 || (n & (n - 1u32)) != 0u32 {
+        return .None
+    }
+    let shift: u8 = 0u8
+    let cur: u32 = n
+    while cur > 1u32 {
+        cur = cur >> 1u32
+        shift = shift + 1u8
+    }
+    .Some(shift)
+}
+
+/// Parses a `ssN = explicit_slot <size>[, align = <align>]` declaration.
+priv fn parse_stack_slot_decl(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+    ss_num: u32,
+    loc: Location,
+) fails { ParseError } {
+    if ctx.ss_map.get_view(ss_num).is_some() {
+        fail ParseError.new(loc, "duplicate stack slot declaration")
+    }
+    ps.expect(src, TokenKind.Equal, "expected '=' in stack slot declaration")?
+    let kind_tok: LocatedToken = ps.expect_ident_tok(src, "expected stack slot kind (e.g. 'explicit_slot')")?
+    let kind_str: view str = kind_tok.slice_str(src)
+    if kind_str != "explicit_slot" && kind_str != "spill_slot"
+        && kind_str != "incoming_arg" && kind_str != "outgoing_arg" {
+        fail ParseError.new(kind_tok.location, "unknown stack slot kind")
+    }
+    let size_imm: branelift_ir.Imm64 = ps.expect_imm64(src, "expected stack slot byte size")?
+    let size_i64: i64 = size_imm.as_i64()
+    if size_i64 < 0i64 || size_i64 > 0xFFFF_FFFFi64 {
+        fail ParseError.new(ps.loc, "stack slot size out of u32 range")
+    }
+
+    let align_shift: u8 = 0u8
+    while ps.optional(src, TokenKind.Comma)? {
+        let flag_tok: LocatedToken = ps.expect_ident_tok(src, "expected stack slot option ('align' or 'key')")?
+        let flag: view str = flag_tok.slice_str(src)
+        ps.expect(src, TokenKind.Equal, "expected '=' after stack slot option")?
+        if flag == "align" {
+            let a_imm: branelift_ir.Imm64 = ps.expect_imm64(src, "expected alignment value")?
+            let a_i64: i64 = a_imm.as_i64()
+            if a_i64 <= 0i64 || a_i64 > 0xFFFF_FFFFi64 {
+                fail ParseError.new(ps.loc, "stack slot alignment out of range")
+            }
+            let .Some(sh) = power_of_two_shift(a_i64.to_u32()) else {
+                fail ParseError.new(ps.loc, "stack slot alignment must be a power of two")
+            }
+            align_shift = sh
+        } else if flag == "key" {
+            ps.expect_imm64(src, "expected stack slot key value")?
+        } else {
+            fail ParseError.new(flag_tok.location, "unknown stack slot option")
+        }
+    }
+
+    let slot_data = branelift_ir.StackSlotData.new(
+        branelift_ir.StackSlotKind.ExplicitSlot,
+        size_i64.to_u32(),
+        align_shift,
+    )
+    let ss: branelift_ir.StackSlot = ctx.func.create_stack_slot(slot_data)
+    ctx.ss_map.insert(ss_num, ss)
+}
+
+/// Parses a `gvN = vmctx | symbol ... | load.<ty> ... | iadd_imm.<ty> ...` declaration.
+priv fn parse_global_value_decl(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+    gv_num: u32,
+    loc: Location,
+) fails { ParseError } {
+    if ctx.gv_map.get_view(gv_num).is_some() {
+        fail ParseError.new(loc, "duplicate global value declaration")
+    }
+    ps.expect(src, TokenKind.Equal, "expected '=' in global value declaration")?
+    let kind_tok: LocatedToken = ps.expect_ident_tok(src, "expected global value kind")?
+    let kind_str: view str = kind_tok.slice_str(src)
+    let gv_data: branelift_ir.GlobalValueData = if kind_str == "vmctx" {
+        branelift_ir.GlobalValueData.VMContext
+    } else if kind_str == "symbol" {
+        let colocated: bool = ps.optional_ident(src, "colocated")?
+        let tls: bool = ps.optional_ident(src, "tls")?
+        let name: branelift_ir.ExternalName = ps.parse_external_name(src)?
+        let offset: branelift_ir.Imm64 = ps.optional_offset_imm64(src)?
+        branelift_ir.GlobalValueData.Symbol { name: move name, offset, colocated, tls }
+    } else if kind_str == "load" {
+        ps.expect(src, TokenKind.Dot, "expected '.' after 'load' in global value")?
+        let global_type: branelift_ir.Type = ps.expect_type(src, "expected type in global value load")?
+        let flags: branelift_ir.MemFlags = ps.parse_memflags(src)?
+        let .Some(base_tok) = ps.peek(src)? else {
+            fail ParseError.new(ps.loc, "expected base global value in load")
+        }
+        let .GlobalValue(base_num) = base_tok.kind else {
+            fail ParseError.new(base_tok.location, "expected gvN base in global value load")
+        }
+        ps.consume()
+        let .Some(base_v) = ctx.gv_map.get_view(base_num) else {
+            fail ParseError.new(base_tok.location, "undefined base global value")
+        }
+        let offset: branelift_ir.Offset32 = ps.optional_offset32(src)?
+        branelift_ir.GlobalValueData.Load {
+            base: base_v.to_owned(),
+            offset,
+            global_type,
+            flags,
+        }
+    } else if kind_str == "iadd_imm" {
+        ps.expect(src, TokenKind.Dot, "expected '.' after 'iadd_imm' in global value")?
+        let global_type: branelift_ir.Type = ps.expect_type(src, "expected type in global value iadd_imm")?
+        let .Some(base_tok) = ps.peek(src)? else {
+            fail ParseError.new(ps.loc, "expected base global value in iadd_imm")
+        }
+        let .GlobalValue(base_num) = base_tok.kind else {
+            fail ParseError.new(base_tok.location, "expected gvN base in global value iadd_imm")
+        }
+        ps.consume()
+        let .Some(base_v) = ctx.gv_map.get_view(base_num) else {
+            fail ParseError.new(base_tok.location, "undefined base global value")
+        }
+        ps.expect(src, TokenKind.Comma, "expected ',' in global value iadd_imm")?
+        let offset: branelift_ir.Imm64 = ps.expect_imm64(src, "expected offset in global value iadd_imm")?
+        branelift_ir.GlobalValueData.IAddImm {
+            base: base_v.to_owned(),
+            offset,
+            global_type,
+        }
+    } else {
+        fail ParseError.new(kind_tok.location, "unknown global value kind")
+    }
+
+    let gv: branelift_ir.GlobalValue = ctx.func.create_global_value(move gv_data)
+    ctx.gv_map.insert(gv_num, gv)
+}
+
+/// Parses a `sigN = (...) -> ... <call_conv>` declaration.
+priv fn parse_signature_decl(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+    sig_num: u32,
+    loc: Location,
+) fails { ParseError } {
+    if ctx.sig_map.get_view(sig_num).is_some() {
+        fail ParseError.new(loc, "duplicate signature declaration")
+    }
+    ps.expect(src, TokenKind.Equal, "expected '=' in signature declaration")?
+    let sig: branelift_ir.Signature = ps.parse_signature(src)?
+    let sig_ref: branelift_ir.SigRef = ctx.func.dfg.import_signature(move sig)
+    ctx.sig_map.insert(sig_num, sig_ref)
+}
+
+/// Parses a `fnN = [colocated] [patchable] <ext_name> (sigM | <inline_sig>)` declaration.
+priv fn parse_ext_func_decl(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+    fn_num: u32,
+    loc: Location,
+) fails { ParseError } {
+    if ctx.fn_map.get_view(fn_num).is_some() {
+        fail ParseError.new(loc, "duplicate function declaration")
+    }
+    ps.expect(src, TokenKind.Equal, "expected '=' in function declaration")?
+    let colocated: bool = ps.optional_ident(src, "colocated")?
+    ps.optional_ident(src, "patchable")?
+    let name: branelift_ir.ExternalName = ps.parse_external_name(src)?
+
+    let .Some(next_tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected signature or sigN in function declaration")
+    }
+    let sig_ref: branelift_ir.SigRef = match next_tok.kind {
+        .SigRef(sig_num) => {
+            ps.consume()
+            let .Some(s) = ctx.sig_map.get_view(sig_num) else {
+                fail ParseError.new(next_tok.location, "undefined signature reference in function declaration")
+            }
+            s.to_owned()
+        }
+        .LPar => {
+            let inline_sig: branelift_ir.Signature = ps.parse_signature(src)?
+            ctx.func.dfg.import_signature(move inline_sig)
+        }
+        _ => fail ParseError.new(next_tok.location, "expected signature or sigN in function declaration"),
+    }
+
+    let fn_ref: branelift_ir.FuncRef = ctx.func.dfg.import_function(branelift_ir.ExtFuncData {
+        name: move name,
+        signature: sig_ref,
+        colocated,
+    })
+    ctx.fn_map.insert(fn_num, fn_ref)
+}
+
+/// Parses a legacy `jtN = jump_table [block1, block2]` (or `jtN = jump_table block0, [block1, ...]`).
+priv fn parse_jump_table_decl(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+    jt_num: u32,
+    loc: Location,
+) fails { ParseError } {
+    if ctx.jt_map.get_view(jt_num).is_some() {
+        fail ParseError.new(loc, "duplicate jump table declaration")
+    }
+    ps.expect(src, TokenKind.Equal, "expected '=' in jump table declaration")?
+    let kw_tok: LocatedToken = ps.expect_ident_tok(src, "expected 'jump_table'")?
+    if kw_tok.slice_str(src) != "jump_table" {
+        fail ParseError.new(kw_tok.location, "expected 'jump_table' in jump table declaration")
+    }
+
+    let default_bc_opt: Option<branelift_ir.BlockCall> = .None
+    if ps.peek(src)? is .Some(tok) {
+        if tok.kind is .Block(def_num) {
+            ps.consume()
+            let def_blk: branelift_ir.Block = ctx.resolve_block(def_num, tok.location)
+            default_bc_opt = .Some(ctx.func.dfg.block_call(def_blk, []))
+            ps.expect(src, TokenKind.Comma, "expected ',' after default block in jump_table")?
+        }
+    }
+
+    ps.expect(src, TokenKind.LBracket, "expected '[' in jump_table declaration")?
+    let targets: Vec<branelift_ir.BlockCall> = Vec.new<branelift_ir.BlockCall>()
+    if !ps.optional(src, TokenKind.RBracket)? {
+        while true {
+            let .Some(btok) = ps.peek(src)? else {
+                fail ParseError.new(ps.loc, "expected block in jump_table")
+            }
+            let .Block(bnum) = btok.kind else {
+                fail ParseError.new(btok.location, "expected block in jump_table")
+            }
+            ps.consume()
+            let blk: branelift_ir.Block = ctx.resolve_block(bnum, btok.location)
+            targets.push(ctx.func.dfg.block_call(blk, []))
+            if !ps.optional(src, TokenKind.Comma)? {
+                break
+            }
+        }
+        ps.expect(src, TokenKind.RBracket, "expected ']' closing jump_table")?
+    }
+
+    let default_bc: branelift_ir.BlockCall = match default_bc_opt {
+        .Some(bc) => bc,
+        .None => {
+            if !targets.is_empty() {
+                targets[0]
+            } else {
+                let dummy: branelift_ir.Block = ctx.resolve_block(0u32, loc)
+                ctx.func.dfg.block_call(dummy, [])
+            }
+        }
+    }
+    let jt: branelift_ir.JumpTable = ctx.func.create_jump_table(
+        branelift_ir.JumpTableData.new(default_bc, move targets),
+    )
+    ctx.jt_map.insert(jt_num, jt)
+}
+
+/// Parses a `constN = [type] <hex_or_bytes>` declaration.
+priv fn parse_constant_decl(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+    const_num: u32,
+    loc: Location,
+) fails { ParseError } {
+    if ctx.const_map.get_view(const_num).is_some() {
+        fail ParseError.new(loc, "duplicate constant declaration")
+    }
+    ps.expect(src, TokenKind.Equal, "expected '=' in constant declaration")?
+    if ps.peek(src)? is .Some(t0) {
+        if t0.kind is .Type(_) {
+            ps.consume()
+        }
+    }
+    let data: branelift_ir.ConstantData = ps.parse_constant_data(src)?
+    let handle: branelift_ir.Constant = ctx.func.dfg.insert_constant(move data)
+    ctx.const_map.insert(const_num, handle)
+}
+
+/// Parses an `immN = <hex_or_bytes>` immediate declaration.
+priv fn parse_immediate_decl(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+    imm_num: u32,
+    loc: Location,
+) fails { ParseError } {
+    if ctx.imm_map.get_view(imm_num).is_some() {
+        fail ParseError.new(loc, "duplicate immediate declaration")
+    }
+    ps.expect(src, TokenKind.Equal, "expected '=' in immediate declaration")?
+    let data: branelift_ir.ConstantData = ps.parse_constant_data(src)?
+    let handle: branelift_ir.Immediate = ctx.func.dfg.insert_immediate(move data)
+    ctx.imm_map.insert(imm_num, handle)
+}
+
+/// Parses all preamble declarations (`ssN`, `gvN`, `sigN`, `fnN`, `jtN`, `constN`, `immN`)
+/// preceding the first basic block of a function.
+pub fn parse_function_preamble(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+) fails { ParseError } {
+    while ps.peek(src)? is .Some(tok) {
+        match tok.kind {
+            .StackSlot(n) => {
+                ps.consume()
+                parse_stack_slot_decl(mut ps, src, mut ctx, n, tok.location)?
+            }
+            .GlobalValue(n) => {
+                ps.consume()
+                parse_global_value_decl(mut ps, src, mut ctx, n, tok.location)?
+            }
+            .SigRef(n) => {
+                ps.consume()
+                parse_signature_decl(mut ps, src, mut ctx, n, tok.location)?
+            }
+            .FuncRef(n) => {
+                ps.consume()
+                parse_ext_func_decl(mut ps, src, mut ctx, n, tok.location)?
+            }
+            .JumpTable(n) => {
+                ps.consume()
+                parse_jump_table_decl(mut ps, src, mut ctx, n, tok.location)?
+            }
+            .Constant(n) => {
+                ps.consume()
+                parse_constant_decl(mut ps, src, mut ctx, n, tok.location)?
+            }
+            .Immediate(n) => {
+                ps.consume()
+                parse_immediate_decl(mut ps, src, mut ctx, n, tok.location)?
+            }
+            _ => return,
+        }
+    }
+}

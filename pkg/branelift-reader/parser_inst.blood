@@ -1,0 +1,492 @@
+/// CLIF instruction operand parsing, typevar inference, and `InstructionData` construction.
+namespace branelift_reader
+
+/// Matches an `IntCC` condition code identifier.
+priv fn expect_int_cc(mut ps: ParserState, src: str) -> branelift_ir.IntCC fails { ParseError } {
+    let tok: LocatedToken = ps.expect_ident_tok(src, "expected integer condition code")?
+    let .Some(cc) = branelift_ir.IntCC.from_name(tok.slice_str(src)) else {
+        fail ParseError.new(tok.location, "unknown integer condition code")
+    }
+    cc
+}
+
+/// Matches a `FloatCC` condition code identifier.
+priv fn expect_float_cc(mut ps: ParserState, src: str) -> branelift_ir.FloatCC fails { ParseError } {
+    let tok: LocatedToken = ps.expect_ident_tok(src, "expected float condition code")?
+    let .Some(cc) = branelift_ir.FloatCC.from_name(tok.slice_str(src)) else {
+        fail ParseError.new(tok.location, "unknown float condition code")
+    }
+    cc
+}
+
+/// Matches a `TrapCode` identifier (`int_divz`, `stk_ovf`, `user0`, ...).
+priv fn expect_trap_code(mut ps: ParserState, src: str) -> branelift_ir.TrapCode fails { ParseError } {
+    let tok: LocatedToken = ps.expect_ident_tok(src, "expected trap code")?
+    let .Some(tc) = branelift_ir.TrapCode.from_name(tok.slice_str(src)) else {
+        fail ParseError.new(tok.location, "unknown trap code")
+    }
+    tc
+}
+
+/// Matches an `AtomicRmwOp` identifier (`add`, `sub`, `xchg`, ...).
+priv fn expect_atomic_rmw_op(mut ps: ParserState, src: str) -> branelift_ir.AtomicRmwOp fails { ParseError } {
+    let tok: LocatedToken = ps.expect_ident_tok(src, "expected atomic RMW operation")?
+    let .Some(op) = branelift_ir.AtomicRmwOp.from_name(tok.slice_str(src)) else {
+        fail ParseError.new(tok.location, "unknown atomic RMW operation")
+    }
+    op
+}
+
+/// Parses an `Ieee32` immediate from a `Float` or `Integer` literal.
+priv fn expect_ieee32_imm(mut ps: ParserState, src: str) -> branelift_ir.Ieee32 fails { ParseError } {
+    let .Some(tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected f32 immediate")
+    }
+    if tok.kind == TokenKind.Float || tok.kind == TokenKind.Integer {
+        ps.consume()
+        return parse_ieee32(tok.slice_str(src), tok.location)?
+    }
+    fail ParseError.new(tok.location, "expected f32 immediate")
+}
+
+/// Parses an `Ieee64` immediate from a `Float` or `Integer` literal.
+priv fn expect_ieee64_imm(mut ps: ParserState, src: str) -> branelift_ir.Ieee64 fails { ParseError } {
+    let .Some(tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected f64 immediate")
+    }
+    if tok.kind == TokenKind.Float || tok.kind == TokenKind.Integer {
+        ps.consume()
+        return parse_ieee64(tok.slice_str(src), tok.location)?
+    }
+    fail ParseError.new(tok.location, "expected f64 immediate")
+}
+
+/// Parses `br_table` operands: `<index>, <default_block>, [<targets...>]` or legacy `jtN`.
+priv fn parse_br_table_data(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+) -> branelift_ir.InstructionData fails { ParseError } {
+    let index: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected index value for br_table")?
+    ps.expect(src, TokenKind.Comma, "expected ',' after br_table index")?
+
+    let .Some(next_tok) = ps.peek(src)? else {
+        fail ParseError.new(ps.loc, "expected jump table or default block for br_table")
+    }
+    if next_tok.kind is .JumpTable(jt_num) {
+        ps.consume()
+        let .Some(jt) = ctx.jt_map.get_view(jt_num) else {
+            fail ParseError.new(next_tok.location, "undefined jump table")
+        }
+        return branelift_ir.InstructionData.BranchTable {
+            opcode: branelift_ir.Opcode.BrTable,
+            arg: index,
+            table: jt.to_owned(),
+        }
+    }
+
+    let default_bc: branelift_ir.BlockCall = parse_block_call(mut ps, src, mut ctx)?
+    ps.expect(src, TokenKind.Comma, "expected ',' after br_table default block")?
+
+    if ps.peek(src)? is .Some(jt_tok) {
+        if jt_tok.kind is .JumpTable(jt_num) {
+            ps.consume()
+            let .Some(jt) = ctx.jt_map.get_view(jt_num) else {
+                fail ParseError.new(jt_tok.location, "undefined jump table")
+            }
+            let jt_handle: branelift_ir.JumpTable = jt.to_owned()
+            ctx.func.jump_tables.update(jt_handle) { mut jt_data =>
+                jt_data.default_block = default_bc
+            }
+            return branelift_ir.InstructionData.BranchTable {
+                opcode: branelift_ir.Opcode.BrTable,
+                arg: index,
+                table: jt_handle,
+            }
+        }
+    }
+
+    ps.expect(src, TokenKind.LBracket, "expected '[' starting br_table targets")?
+    let targets: Vec<branelift_ir.BlockCall> = Vec.new<branelift_ir.BlockCall>()
+    if !ps.optional(src, TokenKind.RBracket)? {
+        while true {
+            targets.push(parse_block_call(mut ps, src, mut ctx)?)
+            if !ps.optional(src, TokenKind.Comma)? {
+                break
+            }
+        }
+        ps.expect(src, TokenKind.RBracket, "expected ']' closing br_table targets")?
+    }
+    let jt: branelift_ir.JumpTable = ctx.func.create_jump_table(
+        branelift_ir.JumpTableData.new(default_bc, move targets),
+    )
+    branelift_ir.InstructionData.BranchTable {
+        opcode: branelift_ir.Opcode.BrTable,
+        arg: index,
+        table: jt,
+    }
+}
+
+/// Parses operands for any `branelift_ir.Opcode` and constructs its `InstructionData`.
+priv fn parse_inst_operands(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+    op: branelift_ir.Opcode,
+) -> branelift_ir.InstructionData fails { ParseError } {
+    match op {
+        // Nullary
+        .Nop | .Debugtrap | .Fence | .GetPinnedReg | .Null => {
+            branelift_ir.InstructionData.Nullary { opcode: op }
+        }
+
+        // Unary (with optional endianness memflags accepted on `bitcast`)
+        .Bitcast => {
+            ps.parse_memflags(src)?
+            let a: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected operand value for bitcast")?
+            branelift_ir.InstructionData.Unary { opcode: op, arg: a }
+        }
+        .SetPinnedReg | .Ineg | .Iabs | .Bnot | .Clz | .Cls | .Ctz | .Popcnt | .Bitrev | .Bswap
+        | .Uextend | .Sextend | .Ireduce | .Isplit | .Bmask
+        | .Sqrt | .Fneg | .Fabs | .Ceil | .Floor | .Trunc | .Nearest
+        | .Fpromote | .Fdemote | .FcvtFromUint | .FcvtFromSint
+        | .FcvtToUint | .FcvtToSint | .FcvtToUintSat | .FcvtToSintSat
+        | .Splat | .VanyTrue | .VallTrue | .VhighBits
+        | .SwidenLow | .SwidenHigh | .UwidenLow | .UwidenHigh => {
+            let a: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected unary operand value")?
+            branelift_ir.InstructionData.Unary { opcode: op, arg: a }
+        }
+
+        // Scalar & vector constants
+        .Iconst => {
+            let imm: branelift_ir.Imm64 = ps.expect_imm64(src, "expected integer immediate for iconst")?
+            branelift_ir.InstructionData.UnaryImm { opcode: op, imm }
+        }
+        .F32const => {
+            let imm: branelift_ir.Ieee32 = expect_ieee32_imm(mut ps, src)?
+            branelift_ir.InstructionData.UnaryIeee32 { opcode: op, imm }
+        }
+        .F64const => {
+            let imm: branelift_ir.Ieee64 = expect_ieee64_imm(mut ps, src)?
+            branelift_ir.InstructionData.UnaryIeee64 { opcode: op, imm }
+        }
+        .Vconst => {
+            let .Some(tok) = ps.peek(src)? else {
+                fail ParseError.new(ps.loc, "expected constant handle or inline literal for vconst")
+            }
+            let handle: branelift_ir.Constant = if tok.kind is .Constant(cnum) {
+                ps.consume()
+                let .Some(c) = ctx.const_map.get_view(cnum) else {
+                    fail ParseError.new(tok.location, "undefined constant handle in vconst")
+                }
+                c.to_owned()
+            } else {
+                let cdata: branelift_ir.ConstantData = ps.parse_constant_data(src)?
+                ctx.func.dfg.insert_constant(move cdata)
+            }
+            branelift_ir.InstructionData.UnaryConst { opcode: op, constant_handle: handle }
+        }
+        .GlobalValue | .SymbolValue => {
+            let gv: branelift_ir.GlobalValue = expect_global_value(mut ps, src, ctx)?
+            branelift_ir.InstructionData.UnaryGlobalValue { opcode: op, global_value: gv }
+        }
+        .FuncAddr => {
+            let fr: branelift_ir.FuncRef = expect_func_ref(mut ps, src, ctx)?
+            branelift_ir.InstructionData.FuncAddr { opcode: op, func_ref: fr }
+        }
+
+        // Binary
+        .Iadd | .Isub | .Imul | .Umulhi | .Smulhi | .Udiv | .Sdiv | .Urem | .Srem
+        | .IaddCout | .UaddOverflow | .SaddOverflow | .UsubOverflow | .SsubOverflow
+        | .UmulOverflow | .SmulOverflow | .Smin | .Smax | .Umin | .Umax
+        | .Band | .Bor | .Bxor | .BandNot | .BorNot | .BxorNot
+        | .Ishl | .Ushr | .Sshr | .Rotl | .Rotr | .Iconcat
+        | .Fadd | .Fsub | .Fmul | .Fdiv | .Fmin | .Fmax | .Fcopysign
+        | .Swizzle | .Snarrow | .Unarrow | .UaddSat | .SaddSat | .UsubSat | .SsubSat => {
+            let lhs: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected first binary operand")?
+            ps.expect(src, TokenKind.Comma, "expected ',' between binary operands")?
+            let rhs: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected second binary operand")?
+            branelift_ir.InstructionData.Binary { opcode: op, args: [lhs, rhs] }
+        }
+
+        // BinaryImm64
+        .IaddImm | .ImulImm | .UdivImm | .SdivImm | .UremImm | .SremImm | .IrsubImm
+        | .BandImm | .BorImm | .BxorImm
+        | .IshlImm | .UshrImm | .SshrImm | .RotlImm | .RotrImm => {
+            let a: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected value operand")?
+            ps.expect(src, TokenKind.Comma, "expected ',' before immediate operand")?
+            let imm: branelift_ir.Imm64 = ps.expect_imm64(src, "expected integer immediate")?
+            branelift_ir.InstructionData.BinaryImm64 { opcode: op, arg: a, imm }
+        }
+
+        // BinaryImm8 / TernaryImm8
+        .Extractlane => {
+            let vec_val: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected vector operand")?
+            ps.expect(src, TokenKind.Comma, "expected ',' before lane index")?
+            let lane: u8 = ps.expect_u8(src, "expected u8 lane index")?
+            branelift_ir.InstructionData.BinaryImm8 { opcode: op, arg: vec_val, imm: lane }
+        }
+        .Insertlane => {
+            let vec_val: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected vector operand")?
+            ps.expect(src, TokenKind.Comma, "expected ',' after vector operand")?
+            let scalar: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected scalar operand")?
+            ps.expect(src, TokenKind.Comma, "expected ',' before lane index")?
+            let lane: u8 = ps.expect_u8(src, "expected u8 lane index")?
+            branelift_ir.InstructionData.TernaryImm8 { opcode: op, args: [vec_val, scalar], imm: lane }
+        }
+
+        // Ternary
+        .Select | .SelectSpectreGuard | .Bitselect | .IaddCin | .Fma => {
+            let a0: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected first ternary operand")?
+            ps.expect(src, TokenKind.Comma, "expected ',' after first ternary operand")?
+            let a1: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected second ternary operand")?
+            ps.expect(src, TokenKind.Comma, "expected ',' after second ternary operand")?
+            let a2: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected third ternary operand")?
+            branelift_ir.InstructionData.Ternary { opcode: op, args: [a0, a1, a2] }
+        }
+
+        // Comparisons
+        .Icmp => {
+            let cond: branelift_ir.IntCC = expect_int_cc(mut ps, src)?
+            let lhs: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected first icmp operand")?
+            ps.expect(src, TokenKind.Comma, "expected ',' between icmp operands")?
+            let rhs: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected second icmp operand")?
+            branelift_ir.InstructionData.IntCompare { opcode: op, cond, args: [lhs, rhs] }
+        }
+        .IcmpImm => {
+            let cond: branelift_ir.IntCC = expect_int_cc(mut ps, src)?
+            let lhs: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected icmp_imm operand")?
+            ps.expect(src, TokenKind.Comma, "expected ',' before icmp_imm immediate")?
+            let imm: branelift_ir.Imm64 = ps.expect_imm64(src, "expected icmp_imm immediate")?
+            branelift_ir.InstructionData.IntCompareImm { opcode: op, cond, arg: lhs, imm }
+        }
+        .Fcmp => {
+            let cond: branelift_ir.FloatCC = expect_float_cc(mut ps, src)?
+            let lhs: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected first fcmp operand")?
+            ps.expect(src, TokenKind.Comma, "expected ',' between fcmp operands")?
+            let rhs: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected second fcmp operand")?
+            branelift_ir.InstructionData.FloatCompare { opcode: op, cond, args: [lhs, rhs] }
+        }
+
+        // Memory loads & stores
+        .Load | .Uload8 | .Sload8 | .Uload16 | .Sload16 | .Uload32 | .Sload32 => {
+            let flags: branelift_ir.MemFlags = ps.parse_memflags(src)?
+            let addr: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected address value for load")?
+            let offset: branelift_ir.Offset32 = ps.optional_offset32(src)?
+            branelift_ir.InstructionData.Load { opcode: op, flags, arg: addr, offset }
+        }
+        .AtomicLoad => {
+            let flags: branelift_ir.MemFlags = ps.parse_memflags(src)?
+            let addr: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected address value for atomic_load")?
+            branelift_ir.InstructionData.LoadNoOffset { opcode: op, flags, arg: addr }
+        }
+        .Store | .Istore8 | .Istore16 | .Istore32 => {
+            let flags: branelift_ir.MemFlags = ps.parse_memflags(src)?
+            let val: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected value operand for store")?
+            ps.expect(src, TokenKind.Comma, "expected ',' between store value and address")?
+            let addr: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected address operand for store")?
+            let offset: branelift_ir.Offset32 = ps.optional_offset32(src)?
+            branelift_ir.InstructionData.Store { opcode: op, flags, args: [val, addr], offset }
+        }
+        .AtomicStore => {
+            let flags: branelift_ir.MemFlags = ps.parse_memflags(src)?
+            let val: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected value for atomic_store")?
+            ps.expect(src, TokenKind.Comma, "expected ',' in atomic_store")?
+            let addr: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected address for atomic_store")?
+            branelift_ir.InstructionData.StoreNoOffset { opcode: op, flags, args: [val, addr] }
+        }
+        .StackLoad | .StackAddr => {
+            let ss: branelift_ir.StackSlot = expect_stack_slot(mut ps, src, ctx)?
+            let offset: branelift_ir.Offset32 = ps.optional_offset32(src)?
+            branelift_ir.InstructionData.StackLoad { opcode: op, stack_slot: ss, offset }
+        }
+        .StackStore => {
+            let val: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected value for stack_store")?
+            ps.expect(src, TokenKind.Comma, "expected ',' before stack slot")?
+            let ss: branelift_ir.StackSlot = expect_stack_slot(mut ps, src, ctx)?
+            let offset: branelift_ir.Offset32 = ps.optional_offset32(src)?
+            branelift_ir.InstructionData.StackStore { opcode: op, arg: val, stack_slot: ss, offset }
+        }
+
+        // Atomics
+        .AtomicRmw => {
+            let flags: branelift_ir.MemFlags = ps.parse_memflags(src)?
+            let rmw_op: branelift_ir.AtomicRmwOp = expect_atomic_rmw_op(mut ps, src)?
+            let addr: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected address for atomic_rmw")?
+            ps.expect(src, TokenKind.Comma, "expected ',' in atomic_rmw")?
+            let val: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected value for atomic_rmw")?
+            branelift_ir.InstructionData.AtomicRmw { opcode: op, flags, op: rmw_op, args: [addr, val] }
+        }
+        .AtomicCas => {
+            let flags: branelift_ir.MemFlags = ps.parse_memflags(src)?
+            let addr: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected address for atomic_cas")?
+            ps.expect(src, TokenKind.Comma, "expected ',' after atomic_cas address")?
+            let expected: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected expected value for atomic_cas")?
+            ps.expect(src, TokenKind.Comma, "expected ',' after atomic_cas expected value")?
+            let desired: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected desired value for atomic_cas")?
+            branelift_ir.InstructionData.AtomicCas { opcode: op, flags, args: [addr, expected, desired] }
+        }
+
+        // Shuffle
+        .Shuffle => {
+            let lhs: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected first shuffle operand")?
+            ps.expect(src, TokenKind.Comma, "expected ',' after first shuffle operand")?
+            let rhs: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected second shuffle operand")?
+            ps.expect(src, TokenKind.Comma, "expected ',' before shuffle mask")?
+            let .Some(mtok) = ps.peek(src)? else {
+                fail ParseError.new(ps.loc, "expected shuffle immediate mask")
+            }
+            let imm_handle: branelift_ir.Immediate = if mtok.kind is .Immediate(inum) {
+                ps.consume()
+                let .Some(ih) = ctx.imm_map.get_view(inum) else {
+                    fail ParseError.new(mtok.location, "undefined immediate handle in shuffle")
+                }
+                ih.to_owned()
+            } else {
+                let mask_data: branelift_ir.ConstantData = ps.parse_constant_data(src)?
+                ctx.func.dfg.insert_immediate(move mask_data)
+            }
+            branelift_ir.InstructionData.Shuffle { opcode: op, args: [lhs, rhs], imm: imm_handle }
+        }
+
+        // Calls
+        .Call | .ReturnCall => {
+            let fr: branelift_ir.FuncRef = expect_func_ref(mut ps, src, ctx)?
+            let args: Vec<branelift_ir.Value> = parse_paren_value_list(mut ps, src, ctx)?
+            let list = branelift_entity.EntityList.from_slice<branelift_ir.Value>(
+                mut ctx.func.dfg.value_lists,
+                args.view_of(),
+            )
+            branelift_ir.InstructionData.Call { opcode: op, func_ref: fr, args: list }
+        }
+        .CallIndirect | .ReturnCallIndirect => {
+            let sr: branelift_ir.SigRef = expect_sig_ref(mut ps, src, ctx)?
+            ps.expect(src, TokenKind.Comma, "expected ',' after signature in call_indirect")?
+            let callee: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected callee value in call_indirect")?
+            let call_args: Vec<branelift_ir.Value> = parse_paren_value_list(mut ps, src, ctx)?
+            let all_args: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(call_args.len() + 1u64)
+            all_args.push(callee)
+            for i: u64 in 0..call_args.len() {
+                all_args.push(call_args[i])
+            }
+            let list = branelift_entity.EntityList.from_slice<branelift_ir.Value>(
+                mut ctx.func.dfg.value_lists,
+                all_args.view_of(),
+            )
+            branelift_ir.InstructionData.CallIndirect { opcode: op, sig_ref: sr, args: list }
+        }
+
+        // Control flow
+        .Jump => {
+            let dest: branelift_ir.BlockCall = parse_block_call(mut ps, src, mut ctx)?
+            branelift_ir.InstructionData.Jump { opcode: op, destination: dest }
+        }
+        .Brif => {
+            let cond: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected condition value for brif")?
+            ps.expect(src, TokenKind.Comma, "expected ',' after brif condition")?
+            let then_bc: branelift_ir.BlockCall = parse_block_call(mut ps, src, mut ctx)?
+            ps.expect(src, TokenKind.Comma, "expected ',' between brif branches")?
+            let else_bc: branelift_ir.BlockCall = parse_block_call(mut ps, src, mut ctx)?
+            branelift_ir.InstructionData.Brif { opcode: op, arg: cond, blocks: [then_bc, else_bc] }
+        }
+        .BrTable => parse_br_table_data(mut ps, src, mut ctx)?,
+        .Return => {
+            let vals: Vec<branelift_ir.Value> = parse_value_list(mut ps, src, ctx)?
+            let list = branelift_entity.EntityList.from_slice<branelift_ir.Value>(
+                mut ctx.func.dfg.value_lists,
+                vals.view_of(),
+            )
+            branelift_ir.InstructionData.MultiAry { opcode: op, args: list }
+        }
+        .Trap | .ResumableTrap => {
+            let code: branelift_ir.TrapCode = expect_trap_code(mut ps, src)?
+            branelift_ir.InstructionData.Trap { opcode: op, code }
+        }
+        .Trapz | .Trapnz => {
+            let arg: branelift_ir.Value = expect_value(mut ps, src, ctx, "expected value for conditional trap")?
+            ps.expect(src, TokenKind.Comma, "expected ',' before trap code")?
+            let code: branelift_ir.TrapCode = expect_trap_code(mut ps, src)?
+            branelift_ir.InstructionData.CondTrap { opcode: op, arg, code }
+        }
+    }
+}
+
+/// Determines the controlling `Type` for `op`, using `explicit_ty` when given or inferring from
+/// the controlling operand value when `op.uses_typevar_operand()` is true.
+priv fn infer_ctrl_typevar(
+    ctx: FuncContext,
+    op: branelift_ir.Opcode,
+    explicit_ty: Option<branelift_ir.Type>,
+    inst_data: branelift_ir.InstructionData,
+    loc: Location,
+) -> branelift_ir.Type fails { ParseError } {
+    if !op.can_have_typevar() {
+        if explicit_ty.is_some() {
+            fail ParseError.new(loc, "opcode does not take a controlling type suffix")
+        }
+        return branelift_ir.INVALID
+    }
+    if explicit_ty is .Some(t) {
+        return t
+    }
+    if op.uses_typevar_operand() {
+        if inst_data.typevar_operand(ctx.func.dfg.value_lists) is .Some(ctrl_val) {
+            return ctx.func.dfg.value_type(ctrl_val)
+        }
+    }
+    fail ParseError.new(loc, "explicit '.type' suffix required for polymorphic opcode")
+}
+
+/// Parses a single instruction (after its optional `v0, v1 = ` prefix), appends it to `block`,
+/// attaches its `SourceLoc`, and binds its result numbers in `ctx.value_map`.
+pub fn parse_instruction(
+    mut ps: ParserState,
+    src: str,
+    mut ctx: FuncContext,
+    block: branelift_ir.Block,
+    result_nums: [u32],
+    srcloc: branelift_ir.SourceLoc,
+) fails { ParseError } {
+    let op_tok: LocatedToken = ps.expect_ident_tok(src, "expected instruction opcode")?
+    let op_loc: Location = op_tok.location
+    let op_name: view str = op_tok.slice_str(src)
+    let .Some(op) = branelift_ir.Opcode.from_name(op_name) else {
+        let buf = std.bytes.Bytes.with_capacity(op_name.len() + 24u64)
+        buf.push_str("unknown opcode '")
+        buf.push_str(op_name)
+        buf.push_byte('\'')
+        fail ParseError.new(op_loc, buf.into_str_lossy())
+    }
+
+    let explicit_ty: Option<branelift_ir.Type> = if ps.optional(src, TokenKind.Dot)? {
+        .Some(ps.expect_type(src, "expected type after '.'")?)
+    } else {
+        .None
+    }
+
+    let inst_data: branelift_ir.InstructionData = parse_inst_operands(mut ps, src, mut ctx, op)?
+    let ctrl_ty: branelift_ir.Type = infer_ctrl_typevar(ctx, op, explicit_ty, inst_data, op_loc)?
+
+    let inst: branelift_ir.Inst = ctx.func.dfg.create_inst(inst_data)
+    let actual_count: u64 = if op is .ReturnCall | .ReturnCallIndirect {
+        ctx.func.dfg.create_inst_results_with_types(inst, ctrl_ty, [])
+    } else {
+        ctx.func.dfg.create_inst_results(inst, ctrl_ty)
+    }
+    ctx.func.layout.append_inst(inst, block)
+    if !srcloc.is_default() {
+        ctx.func.set_srcloc(inst, srcloc)
+    }
+
+    if result_nums.len != actual_count {
+        fail ParseError.new(op_loc, "instruction result count does not match left-hand side")
+    }
+    let res_vals: Vec<branelift_ir.Value> = ctx.func.dfg.inst_results(inst).to_vec()
+    for i: u64 in 0..result_nums.len {
+        let vnum: u32 = result_nums[i]
+        if ctx.value_map.get_view(vnum).is_some() {
+            fail ParseError.new(op_loc, "duplicate SSA value definition")
+        }
+        ctx.value_map.insert(vnum, res_vals[i])
+    }
+}

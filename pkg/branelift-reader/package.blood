@@ -1,0 +1,12 @@
+/// `branelift-reader`: parser for Cranelift IR (`.clif`) text format and test directives, ported from `cranelift-reader`.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_reader"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "branelift_entity" }
+        Dep { name: "branelift_ir" }
+    ]
+    caps: []
+}

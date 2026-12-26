@@ -1,0 +1,407 @@
+/// Immediate integer, offset, IEEE 754 float (hex/decimal/NaN/Inf), and constant byte parsers.
+namespace branelift_reader
+
+/// Returns wrapping negation of `x` without trapping on `0` or `u64::MAX`.
+@overflow(wrap)
+@inline
+priv fn wrap_neg_u64(x: u64) -> u64 {
+    0u64 - x
+}
+
+/// Decodes a single ASCII hex digit into `0..16`, or `.None`.
+@inline
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// Parses an unsigned 64-bit integer from decimal or `0x`/`0X` hex bytes (allowing `_` separators).
+pub fn parse_u64_bytes(bytes: [u8], loc: Location) -> u64 fails { ParseError } {
+    let val: u64 = 0u64
+    let digits: u32 = 0u32
+
+    if bytes.len >= 2u64 && bytes[0] == '0' && (bytes[1] == 'x' || bytes[1] == 'X') {
+        for i: u64 in 2u64..bytes.len {
+            let b: u8 = bytes[i]
+            if b == '_' {
+                continue
+            }
+            let .Some(d) = hex_digit(b) else {
+                fail ParseError.new(loc, "invalid character in hexadecimal integer")
+            }
+            digits = digits + 1u32
+            if digits > 16u32 {
+                fail ParseError.new(loc, "hexadecimal integer has too many digits for 64 bits")
+            }
+            val = (val << 4u64) | d.to_u64()
+        }
+    } else {
+        for i: u64 in 0..bytes.len {
+            let b: u8 = bytes[i]
+            if b == '_' {
+                continue
+            }
+            if b < '0' || b > '9' {
+                fail ParseError.new(loc, "invalid character in decimal integer")
+            }
+            let d: u64 = (b - '0').to_u64()
+            digits = digits + 1u32
+            if val > (std.u64.MAX - d) / 10u64 {
+                fail ParseError.new(loc, "decimal integer overflows 64 bits")
+            }
+            val = val * 10u64 + d
+        }
+    }
+
+    if digits == 0u32 {
+        fail ParseError.new(loc, "no digits in integer literal")
+    }
+    val
+}
+
+/// Parses a CLIF `Imm64` covering `-2^63 ..= 2^64 - 1` (decimal or hex, with `_` separators).
+pub fn parse_imm64(text: str, loc: Location) -> branelift_ir.Imm64 fails { ParseError } {
+    let bytes: [u8] = text
+    if bytes.len == 0u64 {
+        fail ParseError.new(loc, "empty integer immediate")
+    }
+    let negative: bool = bytes[0] == '-'
+    let body: [u8] = if negative || bytes[0] == '+' {
+        bytes[1u64..bytes.len]
+    } else {
+        bytes
+    }
+    let mag: u64 = parse_u64_bytes(body, loc)?
+    if negative {
+        if mag > 0x8000_0000_0000_0000u64 {
+            fail ParseError.new(loc, "negative integer immediate too small for i64")
+        }
+        let neg_bits: u64 = wrap_neg_u64(mag)
+        branelift_ir.Imm64.from_u64(neg_bits)
+    } else {
+        branelift_ir.Imm64.from_u64(mag)
+    }
+}
+
+/// Parses an unsigned 64-bit immediate (no negative sign).
+pub fn parse_u64_imm(text: str, loc: Location) -> u64 fails { ParseError } {
+    let bytes: [u8] = text
+    if bytes.len == 0u64 {
+        fail ParseError.new(loc, "empty unsigned integer immediate")
+    }
+    let body: [u8] = if bytes[0] == '+' { bytes[1u64..bytes.len] } else { bytes }
+    parse_u64_bytes(body, loc)?
+}
+
+/// Parses a 32-bit unsigned integer immediate (`0 ..= u32::MAX`).
+pub fn parse_u32_imm(text: str, loc: Location) -> u32 fails { ParseError } {
+    let v: u64 = parse_u64_imm(text, loc)?
+    if v > 0xFFFF_FFFFu64 {
+        fail ParseError.new(loc, "integer immediate exceeds u32 range")
+    }
+    v.to_u32()
+}
+
+/// Parses an 8-bit unsigned integer immediate (`0 ..= 255`).
+pub fn parse_u8_imm(text: str, loc: Location) -> u8 fails { ParseError } {
+    let v: u64 = parse_u64_imm(text, loc)?
+    if v > 255u64 {
+        fail ParseError.new(loc, "integer immediate exceeds u8 range")
+    }
+    v.to_u8()
+}
+
+/// Parses a signed 32-bit `Offset32` immediate (`i32::MIN ..= i32::MAX`).
+pub fn parse_offset32(text: str, loc: Location) -> branelift_ir.Offset32 fails { ParseError } {
+    let imm: branelift_ir.Imm64 = parse_imm64(text, loc)?
+    let v: i64 = imm.as_i64()
+    if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+        fail ParseError.new(loc, "offset immediate exceeds i32 range")
+    }
+    branelift_ir.Offset32.new(v.to_i32())
+}
+
+/// Returns the number of leading zero bits of a non-zero `u64`.
+priv fn leading_zeros_u64(x: u64) -> u32 {
+    if x == 0u64 {
+        return 64u32
+    }
+    let n: u32 = 0u32
+    let cur: u64 = x
+    if (cur & 0xFFFF_FFFF_0000_0000u64) == 0u64 { n = n + 32u32; cur = cur << 32u64 }
+    if (cur & 0xFFFF_0000_0000_0000u64) == 0u64 { n = n + 16u32; cur = cur << 16u64 }
+    if (cur & 0xFF00_0000_0000_0000u64) == 0u64 { n = n + 8u32; cur = cur << 8u64 }
+    if (cur & 0xF000_0000_0000_0000u64) == 0u64 { n = n + 4u32; cur = cur << 4u64 }
+    if (cur & 0xC000_0000_0000_0000u64) == 0u64 { n = n + 2u32; cur = cur << 2u64 }
+    if (cur & 0x8000_0000_0000_0000u64) == 0u64 { n = n + 1u32 }
+    n
+}
+
+/// Parses an IEEE 754 float bit pattern with exponent width `w` and significand width `t`
+/// (`w=8, t=23` for binary32; `w=11, t=52` for binary64) from Cranelift hex/special syntax.
+priv fn parse_ieee_hex_or_special(
+    bytes: [u8],
+    w: u32,
+    t: u32,
+    loc: Location,
+) -> Option<u64> fails { ParseError } {
+    if bytes.len == 0u64 {
+        fail ParseError.new(loc, "empty floating-point immediate")
+    }
+    let sign_bit: u64 = if bytes[0] == '-' { 1u64 << (w + t).to_u64() } else { 0u64 }
+    let body: [u8] = if bytes[0] == '-' || bytes[0] == '+' {
+        bytes[1u64..bytes.len]
+    } else {
+        bytes
+    }
+
+    let max_e_bits: u64 = ((1u64 << w.to_u64()) - 1u64) << t.to_u64()
+    let quiet_bit: u64 = 1u64 << (t - 1u32).to_u64()
+
+    if body.len == 3u64 && body[0] == 'I' && body[1] == 'n' && body[2] == 'f' {
+        return .Some(sign_bit | max_e_bits)
+    }
+    if body.len == 3u64 && body[0] == 'N' && body[1] == 'a' && body[2] == 'N' {
+        return .Some(sign_bit | max_e_bits | quiet_bit)
+    }
+    if body.len == 4u64 && body[0] == 's' && body[1] == 'N' && body[2] == 'a' && body[3] == 'N' {
+        return .Some(sign_bit | max_e_bits | 1u64)
+    }
+    if body.len >= 6u64 && body[0] == 'N' && body[1] == 'a' && body[2] == 'N' && body[3] == ':'
+        && body[4] == '0' && (body[5] == 'x' || body[5] == 'X') {
+        let payload: u64 = parse_u64_bytes(body[4u64..body.len], loc)?
+        if payload >= quiet_bit {
+            fail ParseError.new(loc, "NaN payload exceeds significand width")
+        }
+        return .Some(sign_bit | max_e_bits | quiet_bit | payload)
+    }
+    if body.len >= 7u64 && body[0] == 's' && body[1] == 'N' && body[2] == 'a' && body[3] == 'N'
+        && body[4] == ':' && body[5] == '0' && (body[6] == 'x' || body[6] == 'X') {
+        let payload: u64 = parse_u64_bytes(body[5u64..body.len], loc)?
+        if payload == 0u64 || payload >= quiet_bit {
+            fail ParseError.new(loc, "sNaN payload must be non-zero and fit in significand")
+        }
+        return .Some(sign_bit | max_e_bits | payload)
+    }
+
+    // Not a hexadecimal float: caller will handle decimal float parsing.
+    if body.len < 2u64 || body[0] != '0' || (body[1] != 'x' && body[1] != 'X') {
+        return .None
+    }
+
+    let hex_part: [u8] = body[2u64..body.len]
+
+    // Canonical raw IEEE 754 bit pattern when `0x...` has no sign, no '.', and no 'p'/'P'.
+    let has_dot_or_p: bool = for scan_i: u64 in 0..hex_part.len {
+        let sc: u8 = hex_part[scan_i]
+        if sc == '.' || sc == 'p' || sc == 'P' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_dot_or_p && bytes[0] != '-' && bytes[0] != '+' {
+        let raw_bits: u64 = parse_u64_bytes(body, loc)?
+        let total_bits: u32 = 1u32 + w + t
+        if total_bits < 64u32 && raw_bits >= (1u64 << total_bits.to_u64()) {
+            fail ParseError.new(loc, "raw float bit pattern exceeds format width")
+        }
+        return .Some(raw_bits)
+    }
+
+    let digits: u32 = 0u32
+    let digits_before_dot: Option<u32> = .None
+    let significand: u64 = 0u64
+    let exponent: i32 = 0i32
+    let idx: u64 = 0u64
+
+    while idx < hex_part.len {
+        let ch: u8 = hex_part[idx]
+        if ch == '_' {
+            idx = idx + 1u64
+            continue
+        }
+        if ch == '.' {
+            if digits_before_dot.is_some() {
+                fail ParseError.new(loc, "multiple radix points in hex float")
+            }
+            digits_before_dot = .Some(digits)
+            idx = idx + 1u64
+            continue
+        }
+        if ch == 'p' || ch == 'P' {
+            let exp_slice: [u8] = hex_part[idx + 1u64..hex_part.len]
+            if exp_slice.len == 0u64 {
+                fail ParseError.new(loc, "missing exponent in hex float")
+            }
+            let exp_neg: bool = exp_slice[0] == '-'
+            let exp_digits: [u8] = if exp_neg || exp_slice[0] == '+' {
+                exp_slice[1u64..exp_slice.len]
+            } else {
+                exp_slice
+            }
+            let exp_mag: u64 = parse_u64_bytes(exp_digits, loc)?
+            if exp_mag > 32767u64 {
+                fail ParseError.new(loc, "hex float exponent out of range")
+            }
+            exponent = if exp_neg { -(exp_mag.to_i32()) } else { exp_mag.to_i32() }
+            break
+        }
+        let .Some(d) = hex_digit(ch) else {
+            fail ParseError.new(loc, "invalid character in hex float")
+        }
+        digits = digits + 1u32
+        if significand == 0u64 && d == 0u8 {
+            idx = idx + 1u64
+            continue
+        }
+        if significand >= (1u64 << 60u64) {
+            if d != 0u8 {
+                fail ParseError.new(loc, "hex float has too many significant digits")
+            }
+            exponent = exponent + 4i32
+        } else {
+            significand = (significand << 4u64) | d.to_u64()
+        }
+        idx = idx + 1u64
+    }
+
+    if digits == 0u32 {
+        fail ParseError.new(loc, "no digits in hex float")
+    }
+    if significand == 0u64 {
+        return .Some(sign_bit)
+    }
+
+    if digits_before_dot is .Some(d_before) {
+        exponent = exponent - 4i32 * (digits - d_before).to_i32()
+    }
+
+    let sig_bits: u32 = 64u32 - leading_zeros_u64(significand)
+    let needed: u32 = t + 1u32
+    if sig_bits > needed {
+        let adjust: u32 = sig_bits - needed
+        if (significand & ((1u64 << adjust.to_u64()) - 1u64)) != 0u64 {
+            fail ParseError.new(loc, "hex float has too many significant bits")
+        }
+        significand = significand >> adjust.to_u64()
+        exponent = exponent + adjust.to_i32()
+    } else if sig_bits < needed {
+        let adjust: u32 = needed - sig_bits
+        significand = significand << adjust.to_u64()
+        exponent = exponent - adjust.to_i32()
+    }
+
+    let t_bits: u64 = significand & ((1u64 << t.to_u64()) - 1u64)
+    let max_exp: i32 = (1i32 << w.to_i32()) - 2i32
+    let bias: i32 = (1i32 << (w - 1u32).to_i32()) - 1i32
+    exponent = exponent + bias + t.to_i32()
+
+    if exponent > max_exp {
+        fail ParseError.new(loc, "hex float magnitude too large")
+    } else if exponent > 0i32 {
+        let e_bits: u64 = exponent.to_u64() << t.to_u64()
+        .Some(sign_bit | e_bits | t_bits)
+    } else if 1i32 - exponent <= t.to_i32() {
+        let adjust: u32 = (1i32 - exponent).to_u32()
+        if (significand & ((1u64 << adjust.to_u64()) - 1u64)) != 0u64 {
+            fail ParseError.new(loc, "hex float subnormal underflow")
+        }
+        significand = significand >> adjust.to_u64()
+        .Some(sign_bit | significand)
+    } else {
+        fail ParseError.new(loc, "hex float magnitude too small")
+    }
+}
+
+/// Parses an `Ieee32` from hex float, decimal float, `NaN`, `sNaN`, or `Inf` syntax.
+pub fn parse_ieee32(text: str, loc: Location) -> branelift_ir.Ieee32 fails { ParseError } {
+    let bytes: [u8] = text
+    if parse_ieee_hex_or_special(bytes, 8u32, 23u32, loc)? is .Some(bits) {
+        return branelift_ir.Ieee32.with_bits(bits.to_u32())
+    }
+    let val: f32 = try {
+        std.num.parse_f32_bytes(bytes)?
+    } catch {
+        std.Malformed => fail ParseError.new(loc, "invalid f32 floating-point literal")
+    }
+    branelift_ir.Ieee32.with_float(val)
+}
+
+/// Parses an `Ieee64` from hex float, decimal float, `NaN`, `sNaN`, or `Inf` syntax.
+pub fn parse_ieee64(text: str, loc: Location) -> branelift_ir.Ieee64 fails { ParseError } {
+    let bytes: [u8] = text
+    if parse_ieee_hex_or_special(bytes, 11u32, 52u32, loc)? is .Some(bits) {
+        return branelift_ir.Ieee64.with_bits(bits)
+    }
+    let val: f64 = try {
+        std.num.parse_f64_bytes(bytes)?
+    } catch {
+        std.Malformed => fail ParseError.new(loc, "invalid f64 floating-point literal")
+    }
+    branelift_ir.Ieee64.with_float(val)
+}
+
+/// Parses a Cranelift big-endian hexadecimal constant (`0x0102...`) into little-endian `ConstantData`.
+pub fn parse_hex_constant_data(text: str, loc: Location) -> branelift_ir.ConstantData fails { ParseError } {
+    let bytes: [u8] = text
+    if bytes.len < 3u64 || bytes[0] != '0' || (bytes[1] != 'x' && bytes[1] != 'X') {
+        fail ParseError.new(loc, "expected 0x-prefixed hexadecimal constant")
+    }
+    let nibbles: Vec<u8> = Vec.with_capacity<u8>(bytes.len - 2u64)
+    for i: u64 in 2u64..bytes.len {
+        let b: u8 = bytes[i]
+        if b == '_' {
+            continue
+        }
+        let .Some(d) = hex_digit(b) else {
+            fail ParseError.new(loc, "invalid hex digit in constant")
+        }
+        nibbles.push(d)
+    }
+    if nibbles.is_empty() {
+        fail ParseError.new(loc, "empty hexadecimal constant")
+    }
+    let n_slice: [u8] = nibbles.view_of()
+    let out: Vec<u8> = Vec.with_capacity<u8>((n_slice.len + 1u64) / 2u64)
+    // Walk from least-significant nibble pair to most-significant so output is little-endian.
+    let pos: u64 = n_slice.len
+    while pos >= 2u64 {
+        let lo: u8 = n_slice[pos - 1u64]
+        let hi: u8 = n_slice[pos - 2u64]
+        out.push((hi << 4u8) | lo)
+        pos = pos - 2u64
+    }
+    if pos == 1u64 {
+        out.push(n_slice[0])
+    }
+    branelift_ir.ConstantData.from_vec(move out)
+}
+
+/// Parses a raw `#HEX` byte sequence (in-order bytes, big-endian pairs as written).
+pub fn parse_hex_sequence_data(hex: str, loc: Location) -> branelift_ir.ConstantData fails { ParseError } {
+    let bytes: [u8] = hex
+    if bytes.len == 0u64 || (bytes.len % 2u64) != 0u64 {
+        fail ParseError.new(loc, "hex sequence must contain an even, non-zero number of digits")
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len / 2u64)
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let .Some(hi) = hex_digit(bytes[i]) else {
+            fail ParseError.new(loc, "invalid hex digit in hex sequence")
+        }
+        let .Some(lo) = hex_digit(bytes[i + 1u64]) else {
+            fail ParseError.new(loc, "invalid hex digit in hex sequence")
+        }
+        out.push((hi << 4u8) | lo)
+        i = i + 2u64
+    }
+    branelift_ir.ConstantData.from_vec(move out)
+}

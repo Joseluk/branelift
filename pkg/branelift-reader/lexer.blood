@@ -1,0 +1,547 @@
+/// Zero-allocation Cranelift CLIF lexer operating directly on borrowed `[u8]` / `view str` slices.
+namespace branelift_reader
+
+/// Lexical token kind emitted by `Lexer`.
+///
+/// Slice-bearing tokens store their byte span `(start, end)` in `LocatedToken` so lexing
+/// performs zero string allocations.
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Comment,
+    LPar,
+    RPar,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    LAngle,
+    RAngle,
+    Minus,
+    Plus,
+    Multiply,
+    Comma,
+    Dot,
+    Colon,
+    Equal,
+    Bang,
+    At,
+    Arrow,
+    Float,
+    Integer,
+    Type(branelift_ir.Type),
+    Value(u32),
+    Block(u32),
+    Cold,
+    StackSlot(u32),
+    GlobalValue(u32),
+    JumpTable(u32),
+    Constant(u32),
+    Immediate(u32),
+    FuncRef(u32),
+    SigRef(u32),
+    UserRef(u32),
+    Name,
+    String,
+    HexSequence,
+    Identifier,
+    SourceLoc,
+}
+
+/// A lexed token carrying its `TokenKind`, byte span `[start, end)` in the source, and `Location`.
+@derive(Copy, Eq)
+pub struct LocatedToken {
+    pub kind: TokenKind
+    pub start: u64
+    pub end: u64
+    pub location: Location
+}
+
+/// Borrows the raw source bytes of `tok` from `src` with zero allocation.
+@inline
+pub fn LocatedToken.slice_bytes(tok: LocatedToken, src: [u8]) -> [u8] from { src } {
+    src[tok.start..tok.end]
+}
+
+/// Borrows the UTF-8 text of `tok` from `src` with zero allocation.
+@inline
+pub fn LocatedToken.slice_str(tok: LocatedToken, src: str) -> view str from { src } {
+    src[tok.start..tok.end]
+}
+
+/// Stateful byte cursor for scanning CLIF source text into `LocatedToken`s.
+@derive(Copy, Eq)
+pub struct Lexer {
+    pub pos: u64
+    pub line: u32
+    pub col: u32
+}
+
+/// Creates a new `Lexer` positioned at byte `0` (`line 1, col 1`).
+@inline
+pub fn Lexer.new() -> Lexer {
+    Lexer { pos: 0u64, line: 1u32, col: 1u32 }
+}
+
+/// Returns the current `Location` of `lex`.
+@inline
+pub fn Lexer.location(lex: Lexer) -> Location {
+    Location.new(lex.line, lex.col)
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline
+priv fn is_ident_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_'
+}
+
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || (b >= 0x09u8 && b <= 0x0Du8)
+}
+
+@inline
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i: u64 in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+priv fn starts_with_bytes(src: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len > src.len {
+        return false
+    }
+    for i: u64 in 0..needle.len {
+        if src[pos + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Advances `lex` by one byte, updating `line` and `col`.
+@inline
+priv fn advance_byte(mut lex: Lexer, src: [u8]) {
+    if lex.pos < src.len {
+        let b: u8 = src[lex.pos]
+        lex.pos = lex.pos + 1u64
+        if b == '\n' {
+            lex.line = lex.line + 1u32
+            lex.col = 1u32
+        } else {
+            lex.col = lex.col + 1u32
+        }
+    }
+}
+
+/// Advances `lex` by `count` bytes (must not cross newlines unless counted accurately).
+priv fn advance_n(mut lex: Lexer, src: [u8], count: u64) {
+    for _i: u64 in 0..count {
+        advance_byte(mut lex, src)
+    }
+}
+
+/// Checks if `src[pos..]` begins with a standalone `NaN`, `sNaN`, or `Inf` float token.
+priv fn looking_at_special_float(src: [u8], pos: u64) -> bool {
+    if starts_with_bytes(src, pos, b"NaN:") || starts_with_bytes(src, pos, b"sNaN:") {
+        return true
+    }
+    if starts_with_bytes(src, pos, b"NaN") {
+        let after: u64 = pos + 3u64
+        return after >= src.len || !is_ident_char(src[after])
+    }
+    if starts_with_bytes(src, pos, b"sNaN") {
+        let after: u64 = pos + 4u64
+        return after >= src.len || !is_ident_char(src[after])
+    }
+    if starts_with_bytes(src, pos, b"Inf") {
+        let after: u64 = pos + 3u64
+        return after >= src.len || !is_ident_char(src[after])
+    }
+    false
+}
+
+/// Checks if `src[pos..]` starts a numeric literal (digits, `.`, or special float keyword).
+priv fn looking_at_numeric(src: [u8], pos: u64) -> bool {
+    if pos >= src.len {
+        return false
+    }
+    let b: u8 = src[pos]
+    if is_ascii_digit(b) || b == '.' {
+        return true
+    }
+    looking_at_special_float(src, pos)
+}
+
+/// Splits an entity name byte slice (e.g. `b"block12"`) into `(prefix, number)`.
+/// Rejects non-canonical leading zeros like `v00` or `block01` and values exceeding `u32::MAX`.
+pub fn split_entity_name(name: [u8]) -> Option<([u8], u32)> from { name } {
+    if name.len == 0u64 {
+        return .None
+    }
+    let split_at: u64 = name.len
+    while split_at > 0u64 && is_ascii_digit(name[split_at - 1u64]) {
+        split_at = split_at - 1u64
+    }
+    let tail_len: u64 = name.len - split_at
+    if tail_len == 0u64 {
+        return .None
+    }
+    if tail_len > 1u64 && name[split_at] == '0' {
+        return .None
+    }
+    let num: u64 = 0u64
+    for i: u64 in split_at..name.len {
+        let d: u64 = (name[i] - '0').to_u64()
+        num = num * 10u64 + d
+        if num > 0xFFFF_FFFFu64 {
+            return .None
+        }
+    }
+    .Some((name[0u64..split_at], num.to_u32()))
+}
+
+/// Maps a known entity prefix and index to its `TokenKind`, or `.None` if unrecognized.
+priv fn classify_numbered_entity(prefix: [u8], num: u32) -> Option<TokenKind> {
+    if bytes_eq(prefix, b"v") {
+        if num < 0xFFFF_FFFFu32 { .Some(.Value(num)) } else { .None }
+    } else if bytes_eq(prefix, b"block") {
+        if num < 0xFFFF_FFFFu32 { .Some(.Block(num)) } else { .None }
+    } else if bytes_eq(prefix, b"ss") {
+        .Some(.StackSlot(num))
+    } else if bytes_eq(prefix, b"gv") {
+        .Some(.GlobalValue(num))
+    } else if bytes_eq(prefix, b"jt") {
+        .Some(.JumpTable(num))
+    } else if bytes_eq(prefix, b"const") {
+        .Some(.Constant(num))
+    } else if bytes_eq(prefix, b"imm") {
+        .Some(.Immediate(num))
+    } else if bytes_eq(prefix, b"fn") {
+        .Some(.FuncRef(num))
+    } else if bytes_eq(prefix, b"sig") {
+        .Some(.SigRef(num))
+    } else if bytes_eq(prefix, b"u") {
+        .Some(.UserRef(num))
+    } else {
+        .None
+    }
+}
+
+/// Maps a scalar type byte slice to a `branelift_ir.Type`.
+priv fn classify_scalar_type(s: [u8]) -> Option<branelift_ir.Type> {
+    if bytes_eq(s, b"i8") {
+        .Some(branelift_ir.I8)
+    } else if bytes_eq(s, b"i16") {
+        .Some(branelift_ir.I16)
+    } else if bytes_eq(s, b"i32") {
+        .Some(branelift_ir.I32)
+    } else if bytes_eq(s, b"i64") {
+        .Some(branelift_ir.I64)
+    } else if bytes_eq(s, b"i128") {
+        .Some(branelift_ir.I128)
+    } else if bytes_eq(s, b"f16") {
+        .Some(branelift_ir.F16)
+    } else if bytes_eq(s, b"f32") {
+        .Some(branelift_ir.F32)
+    } else if bytes_eq(s, b"f64") {
+        .Some(branelift_ir.F64)
+    } else if bytes_eq(s, b"f128") {
+        .Some(branelift_ir.F128)
+    } else {
+        .None
+    }
+}
+
+/// Recognizes scalar (`i32`, `f64`) and fixed SIMD vector (`i8x16`, `f32x4`) types.
+priv fn classify_value_type(full: [u8], prefix: [u8], num: u32) -> Option<TokenKind> {
+    if prefix.len > 0u64 && prefix[prefix.len - 1u64] == 'x' {
+        let base_slice: [u8] = prefix[0u64..prefix.len - 1u64]
+        let .Some(base) = classify_scalar_type(base_slice) else {
+            return .None
+        }
+        if num >= 2u32 && num <= 256u32 {
+            if base.by(num) is .Some(vty) {
+                return .Some(.Type(vty))
+            }
+        }
+        return .None
+    }
+    if classify_scalar_type(full) is .Some(ty) {
+        .Some(.Type(ty))
+    } else {
+        .None
+    }
+}
+
+/// Consumes through the end of the current line (not including `\n` or trailing `\r`) and returns
+/// its byte span `(start, end)`.
+pub fn Lexer.rest_of_line(mut lex: Lexer, src: [u8]) -> (u64, u64) {
+    let start: u64 = lex.pos
+    while lex.pos < src.len && src[lex.pos] != '\n' {
+        advance_byte(mut lex, src)
+    }
+    let end: u64 = lex.pos
+    if end > start && src[end - 1u64] == '\r' {
+        end = end - 1u64
+    }
+    (start, end)
+}
+
+/// Scans a comment (`; ...`) to the end of the current line.
+priv fn scan_comment(mut lex: Lexer, src: [u8]) -> LocatedToken {
+    let loc: Location = lex.location()
+    let (start, end) = lex.rest_of_line(src)
+    LocatedToken { kind: TokenKind.Comment, start, end, location: loc }
+}
+
+/// Scans a numeric literal (decimal/hex integer or decimal/hex/special IEEE float).
+priv fn scan_number(mut lex: Lexer, src: [u8]) -> LocatedToken {
+    let start: u64 = lex.pos
+    let loc: Location = lex.location()
+    let is_float: bool = false
+
+    let first: u8 = src[lex.pos]
+    if first == '-' {
+        advance_byte(mut lex, src)
+        if !looking_at_numeric(src, lex.pos) {
+            return LocatedToken { kind: TokenKind.Minus, start, end: lex.pos, location: loc }
+        }
+    } else if first == '+' {
+        advance_byte(mut lex, src)
+        if !looking_at_numeric(src, lex.pos) {
+            return LocatedToken { kind: TokenKind.Plus, start, end: lex.pos, location: loc }
+        }
+    }
+
+    if starts_with_bytes(src, lex.pos, b"NaN:") {
+        advance_n(mut lex, src, 4u64)
+        is_float = true
+    } else if starts_with_bytes(src, lex.pos, b"sNaN:") {
+        advance_n(mut lex, src, 5u64)
+        is_float = true
+    } else if starts_with_bytes(src, lex.pos, b"sNaN") {
+        advance_n(mut lex, src, 4u64)
+        return LocatedToken { kind: TokenKind.Float, start, end: lex.pos, location: loc }
+    } else if starts_with_bytes(src, lex.pos, b"NaN") || starts_with_bytes(src, lex.pos, b"Inf") {
+        advance_n(mut lex, src, 3u64)
+        return LocatedToken { kind: TokenKind.Float, start, end: lex.pos, location: loc }
+    }
+
+    let is_hex: bool = starts_with_bytes(src, lex.pos, b"0x") || starts_with_bytes(src, lex.pos, b"0X")
+    if is_hex {
+        advance_n(mut lex, src, 2u64)
+    }
+
+    let expect_exp_sign: bool = false
+    while lex.pos < src.len {
+        let b: u8 = src[lex.pos]
+        if expect_exp_sign && (b == '+' || b == '-') {
+            expect_exp_sign = false
+            advance_byte(mut lex, src)
+        } else if b == '.' {
+            is_float = true
+            expect_exp_sign = false
+            advance_byte(mut lex, src)
+        } else if b == '_' {
+            expect_exp_sign = false
+            advance_byte(mut lex, src)
+        } else if is_hex && (b == 'p' || b == 'P') {
+            is_float = true
+            expect_exp_sign = true
+            advance_byte(mut lex, src)
+        } else if !is_hex && !is_float && (b == 'e' || b == 'E') {
+            is_float = true
+            expect_exp_sign = true
+            advance_byte(mut lex, src)
+        } else if !is_hex && is_float && (b == 'e' || b == 'E') {
+            expect_exp_sign = true
+            advance_byte(mut lex, src)
+        } else if is_ascii_digit(b) || is_ascii_alpha(b) {
+            expect_exp_sign = false
+            advance_byte(mut lex, src)
+        } else {
+            break
+        }
+    }
+
+    let kind: TokenKind = if is_float { TokenKind.Float } else { TokenKind.Integer }
+    LocatedToken { kind, start, end: lex.pos, location: loc }
+}
+
+/// Scans an identifier, type, `cold`, or numbered entity token (`v0`, `block1`, `ss0`, ...).
+priv fn scan_word(mut lex: Lexer, src: [u8]) -> LocatedToken {
+    let start: u64 = lex.pos
+    let loc: Location = lex.location()
+    while lex.pos < src.len && is_ident_char(src[lex.pos]) {
+        advance_byte(mut lex, src)
+    }
+    let word: [u8] = src[start..lex.pos]
+    let kind: TokenKind = if split_entity_name(word) is .Some((prefix, num)) {
+        if classify_numbered_entity(prefix, num) is .Some(ek) {
+            ek
+        } else if classify_value_type(word, prefix, num) is .Some(tk) {
+            tk
+        } else {
+            TokenKind.Identifier
+        }
+    } else if bytes_eq(word, b"cold") {
+        TokenKind.Cold
+    } else {
+        TokenKind.Identifier
+    }
+    LocatedToken { kind, start, end: lex.pos, location: loc }
+}
+
+/// Scans a `%name` external symbol identifier (stored span excludes the leading `%`).
+priv fn scan_name(mut lex: Lexer, src: [u8]) -> LocatedToken {
+    let loc: Location = lex.location()
+    advance_byte(mut lex, src)
+    let start: u64 = lex.pos
+    while lex.pos < src.len && is_ident_char(src[lex.pos]) {
+        advance_byte(mut lex, src)
+    }
+    LocatedToken { kind: TokenKind.Name, start, end: lex.pos, location: loc }
+}
+
+/// Scans a double-quoted string literal (stored span excludes the surrounding quotes).
+priv fn scan_string(mut lex: Lexer, src: [u8]) -> LocatedToken fails { ParseError } {
+    let loc: Location = lex.location()
+    advance_byte(mut lex, src)
+    let start: u64 = lex.pos
+    while lex.pos < src.len && src[lex.pos] != '"' {
+        advance_byte(mut lex, src)
+    }
+    if lex.pos >= src.len {
+        fail ParseError.new(loc, "unterminated string literal")
+    }
+    let end: u64 = lex.pos
+    advance_byte(mut lex, src)
+    LocatedToken { kind: TokenKind.String, start, end, location: loc }
+}
+
+/// Scans a `#HEX` raw byte sequence (stored span excludes the leading `#`).
+priv fn scan_hex_sequence(mut lex: Lexer, src: [u8]) -> LocatedToken {
+    let loc: Location = lex.location()
+    advance_byte(mut lex, src)
+    let start: u64 = lex.pos
+    while lex.pos < src.len && is_ascii_hex(src[lex.pos]) {
+        advance_byte(mut lex, src)
+    }
+    LocatedToken { kind: TokenKind.HexSequence, start, end: lex.pos, location: loc }
+}
+
+/// Scans a single-byte punctuation token.
+@inline
+priv fn scan_single(mut lex: Lexer, src: [u8], kind: TokenKind) -> LocatedToken {
+    let start: u64 = lex.pos
+    let loc: Location = lex.location()
+    advance_byte(mut lex, src)
+    LocatedToken { kind, start, end: lex.pos, location: loc }
+}
+
+/// Scans the next token from `src`, or returns `.None` at end-of-input.
+pub fn Lexer.next_token(mut lex: Lexer, src: [u8]) -> Option<LocatedToken> fails { ParseError } {
+    while lex.pos < src.len && is_ascii_ws(src[lex.pos]) {
+        advance_byte(mut lex, src)
+    }
+    if lex.pos >= src.len {
+        return .None
+    }
+
+    let b: u8 = src[lex.pos]
+    let loc: Location = lex.location()
+
+    if b == ';' {
+        return .Some(scan_comment(mut lex, src))
+    }
+    if b == '(' { return .Some(scan_single(mut lex, src, TokenKind.LPar)) }
+    if b == ')' { return .Some(scan_single(mut lex, src, TokenKind.RPar)) }
+    if b == '{' { return .Some(scan_single(mut lex, src, TokenKind.LBrace)) }
+    if b == '}' { return .Some(scan_single(mut lex, src, TokenKind.RBrace)) }
+    if b == '[' { return .Some(scan_single(mut lex, src, TokenKind.LBracket)) }
+    if b == ']' { return .Some(scan_single(mut lex, src, TokenKind.RBracket)) }
+    if b == '<' { return .Some(scan_single(mut lex, src, TokenKind.LAngle)) }
+    if b == '>' { return .Some(scan_single(mut lex, src, TokenKind.RAngle)) }
+    if b == ',' { return .Some(scan_single(mut lex, src, TokenKind.Comma)) }
+    if b == '.' { return .Some(scan_single(mut lex, src, TokenKind.Dot)) }
+    if b == ':' { return .Some(scan_single(mut lex, src, TokenKind.Colon)) }
+    if b == '=' { return .Some(scan_single(mut lex, src, TokenKind.Equal)) }
+    if b == '!' { return .Some(scan_single(mut lex, src, TokenKind.Bang)) }
+    if b == '*' { return .Some(scan_single(mut lex, src, TokenKind.Multiply)) }
+    if b == '+' {
+        return .Some(scan_number(mut lex, src))
+    }
+    if b == '-' {
+        if starts_with_bytes(src, lex.pos, b"->") {
+            let start: u64 = lex.pos
+            advance_n(mut lex, src, 2u64)
+            return .Some(LocatedToken { kind: TokenKind.Arrow, start, end: lex.pos, location: loc })
+        }
+        return .Some(scan_number(mut lex, src))
+    }
+    if is_ascii_digit(b) {
+        return .Some(scan_number(mut lex, src))
+    }
+    if is_ascii_alpha(b) || b == '_' {
+        if looking_at_special_float(src, lex.pos) {
+            return .Some(scan_number(mut lex, src))
+        }
+        return .Some(scan_word(mut lex, src))
+    }
+    if b == '%' {
+        return .Some(scan_name(mut lex, src))
+    }
+    if b == '"' {
+        let tok = scan_string(mut lex, src)?
+        return .Some(tok)
+    }
+    if b == '#' {
+        return .Some(scan_hex_sequence(mut lex, src))
+    }
+    if b == '@' {
+        let at_start: u64 = lex.pos
+        advance_byte(mut lex, src)
+        if lex.pos < src.len && is_ascii_hex(src[lex.pos]) {
+            let hex_start: u64 = lex.pos
+            while lex.pos < src.len && is_ascii_hex(src[lex.pos]) {
+                advance_byte(mut lex, src)
+            }
+            return .Some(LocatedToken {
+                kind: TokenKind.SourceLoc,
+                start: hex_start,
+                end: lex.pos,
+                location: loc,
+            })
+        }
+        return .Some(LocatedToken {
+            kind: TokenKind.At,
+            start: at_start,
+            end: lex.pos,
+            location: loc,
+        })
+    }
+
+    advance_byte(mut lex, src)
+    fail ParseError.new(loc, "unexpected character in CLIF input")
+}

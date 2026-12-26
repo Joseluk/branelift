@@ -1,0 +1,321 @@
+/// Unit and integration tests for `branelift_reader` covering lexing, numeric parsing,
+/// directives, all 11 oracle CLIF fixtures, print-reparse roundtrips, and error diagnostics.
+namespace branelift_reader
+
+/// Helper: parses `clif`, prints every function with `write_function`, re-parses the printed
+/// text, and asserts identical canonical CLIF output on the second print.
+priv fn assert_roundtrip(clif: str) -> Vec<branelift_ir.Function> fails { ParseError } {
+    let funcs: Vec<branelift_ir.Function> = parse_functions(clif)?
+    assert !funcs.is_empty()
+    for i: u64 in 0..funcs.len() {
+        let printed1: str = branelift_ir.write_function(funcs[i])
+        let reparsed: Vec<branelift_ir.Function> = parse_functions(printed1)?
+        assert reparsed.len() == 1u64
+        let printed2: str = branelift_ir.write_function(reparsed[0])
+        assert printed1 == printed2
+    }
+    funcs
+}
+
+test "lexer tokenizes punctuation, entities, types, names, strings, hex, srclocs, and positions" {
+    let src: str = "; header\n(v0, block5, ss2, gv3, jt1, sig4, fn7, const8, imm9, u0:1)\n%foo \"hi\" #DEAD @00c7 i8x16 f64 -> +16 -0x1.0p+2 Inf Info"
+    let lex: Lexer = Lexer.new()
+    let toks: Vec<LocatedToken> = Vec.new<LocatedToken>()
+    while true {
+        match lex.next_token(src)? {
+            .None => break,
+            .Some(t) => toks.push(t),
+        }
+    }
+
+    assert toks[0].kind == TokenKind.Comment
+    assert toks[0].slice_str(src) == "; header"
+    assert toks[0].location == Location.new(1u32, 1u32)
+
+    assert toks[1].kind == TokenKind.LPar
+    assert toks[1].location == Location.new(2u32, 1u32)
+    assert toks[2].kind == TokenKind.Value(0u32)
+    assert toks[4].kind == TokenKind.Block(5u32)
+    assert toks[6].kind == TokenKind.StackSlot(2u32)
+    assert toks[8].kind == TokenKind.GlobalValue(3u32)
+    assert toks[10].kind == TokenKind.JumpTable(1u32)
+    assert toks[12].kind == TokenKind.SigRef(4u32)
+    assert toks[14].kind == TokenKind.FuncRef(7u32)
+    assert toks[16].kind == TokenKind.Constant(8u32)
+    assert toks[18].kind == TokenKind.Immediate(9u32)
+    assert toks[20].kind == TokenKind.UserRef(0u32)
+    assert toks[21].kind == TokenKind.Colon
+    assert toks[22].kind == TokenKind.Integer
+    assert toks[22].slice_str(src) == "1"
+
+    // Line 3 tokens
+    assert toks[24].kind == TokenKind.Name
+    assert toks[24].slice_str(src) == "foo"
+    assert toks[24].location == Location.new(3u32, 1u32)
+    assert toks[25].kind == TokenKind.String
+    assert toks[25].slice_str(src) == "hi"
+    assert toks[26].kind == TokenKind.HexSequence
+    assert toks[26].slice_str(src) == "DEAD"
+    assert toks[27].kind == TokenKind.SourceLoc
+    assert toks[27].slice_str(src) == "00c7"
+    assert toks[28].kind == TokenKind.Type(branelift_ir.I8X16)
+    assert toks[29].kind == TokenKind.Type(branelift_ir.F64)
+    assert toks[30].kind == TokenKind.Arrow
+    assert toks[31].kind == TokenKind.Integer
+    assert toks[31].slice_str(src) == "+16"
+    assert toks[32].kind == TokenKind.Float
+    assert toks[32].slice_str(src) == "-0x1.0p+2"
+    assert toks[33].kind == TokenKind.Float
+    assert toks[33].slice_str(src) == "Inf"
+    // `Info` must remain an identifier, not `Inf` + `o`.
+    assert toks[34].kind == TokenKind.Identifier
+    assert toks[34].slice_str(src) == "Info"
+
+    // Non-canonical leading zeros stay identifiers.
+    let lex2: Lexer = Lexer.new()
+    let t_v00 = lex2.next_token("v00 block01")?
+    assert t_v00 is .Some(t) && t.kind == TokenKind.Identifier
+    let t_b01 = lex2.next_token("v00 block01")?
+    assert t_b01 is .Some(t) && t.kind == TokenKind.Identifier
+}
+
+test "numbers parses integers, offsets, decimal floats, hex floats, NaN, sNaN, Inf, and raw bit patterns" {
+    let loc: Location = Location.new(1u32, 1u32)
+    assert parse_imm64("42", loc)?.as_i64() == 42i64
+    assert parse_imm64("-1", loc)?.as_i64() == -1i64
+    assert parse_imm64("0x7fffffff_ffffffff", loc)?.as_i64() == std.i64.MAX
+    assert parse_imm64("-0x80000000_00000000", loc)?.as_i64() == std.i64.MIN
+    assert parse_imm64("0xffff_ffff_ffff_ffff", loc)?.as_i64() == -1i64
+    assert parse_offset32("-8", loc)?.as_i32() == -8i32
+    assert parse_offset32("+16", loc)?.as_i32() == 16i32
+
+    // Hex floats (with and without explicit `p` exponent)
+    assert parse_ieee32("0x1.8p0", loc)?.as_f32() == 1.5f32
+    assert parse_ieee32("-0x1.0p+2", loc)?.as_f32() == -4.0f32
+    assert parse_ieee32("0x1.8p2", loc)?.as_f32() == 6.0f32
+    assert parse_ieee64("0x5.0", loc)?.as_f64() == 5.0f64
+    assert parse_ieee64("-0x3.8", loc)?.as_f64() == -3.5f64
+    assert parse_ieee64("0x0.0", loc)?.bits() == 0u64
+    assert parse_ieee64("-0x0.0", loc)?.bits() == 0x8000_0000_0000_0000u64
+
+    // Decimal floats
+    assert parse_ieee32("1.5", loc)?.as_f32() == 1.5f32
+    assert parse_ieee64("-0.0", loc)?.bits() == 0x8000_0000_0000_0000u64
+    assert parse_ieee64("1.25e-3", loc)?.as_f64() == 0.00125f64
+
+    // Special IEEE values and raw bit patterns
+    assert parse_ieee32("Inf", loc)?.bits() == 0x7F80_0000u32
+    assert parse_ieee32("-Inf", loc)?.bits() == 0xFF80_0000u32
+    assert parse_ieee32("NaN", loc)?.bits() == 0x7FC0_0000u32
+    assert parse_ieee32("NaN:0x12", loc)?.bits() == 0x7FC0_0012u32
+    assert parse_ieee32("sNaN:0x5", loc)?.bits() == 0x7F80_0005u32
+    assert parse_ieee32("0x3f800000", loc)?.as_f32() == 1.0f32
+    assert parse_ieee64("0x3ff0000000000000", loc)?.as_f64() == 1.0f64
+    assert parse_ieee64("sNaN", loc)?.bits() == 0x7FF0_0000_0000_0001u64
+}
+
+test "filetest directives parse test commands, set flags, target triples, run, and trap assertions" {
+    let clif: str = "test interpret\ntest compile\nset opt_level=speed\nset enable_verifier=true\nset is_pic=true\ntarget x86_64-unknown-linux-gnu haswell\ntarget aarch64\n\n; preamble note\nfunction %div(i64, i64) -> i64 {\nblock0(v0: i64, v1: i64):\n    v2 = sdiv v0, v1\n    return v2\n}\n; run: %div(20, 4) == 5\n; run: %div(1, 0) == trap(int_divz)\n; run: %div(i64 10, i64 2) != 0\n; trap: %div(1, 0)\n"
+
+    let tf: TestFile = parse_test(clif)?
+    assert tf.commands.len() == 2u64
+    assert tf.commands[0].command == "interpret"
+    assert tf.commands[1].command == "compile"
+    assert tf.flags.opt_level == branelift_ir.OptLevel.Speed
+    assert tf.flags.enable_verifier
+    assert tf.flags.is_pic
+    assert tf.flag_settings.len() == 3u64
+
+    assert tf.isa_specs.len() == 2u64
+    assert tf.isa_specs[0].target == "x86_64-unknown-linux-gnu"
+    assert tf.isa_specs[0].triple == .Some(branelift_ir.TargetTriple.new(
+        branelift_ir.Arch.X86_64,
+        branelift_ir.OperatingSystem.Linux,
+    ))
+    assert tf.isa_specs[0].options.len() == 1u64
+    assert tf.isa_specs[1].triple == .Some(branelift_ir.TargetTriple.new(
+        branelift_ir.Arch.Aarch64,
+        branelift_ir.OperatingSystem.Unknown,
+    ))
+
+    assert tf.preamble_comments.len() == 1u64
+    assert tf.functions.len() == 1u64
+    let rds: [RunDirective] = tf.functions[0].run_directives.view_of()
+    assert rds.len == 4u64
+    assert rds[0].func_name == "div"
+    assert rds[0].args == [RunValue.I64(20i64), RunValue.I64(4i64)]
+    assert rds[0].comparison == RunComparison.Equals
+    assert rds[0].expected == RunExpected.Values([RunValue.I64(5i64)])
+
+    assert rds[1].expected == RunExpected.Trap(.Some(branelift_ir.TRAP_INTEGER_DIVISION_BY_ZERO))
+    assert rds[2].comparison == RunComparison.NotEquals
+    assert rds[2].args == [RunValue.I64(10i64), RunValue.I64(2i64)]
+    assert rds[3].expected == RunExpected.Trap(.None)
+}
+
+test "fixtures 01_int_arithmetic and 02_bitwise_shifts parse, roundtrip, and capture run directives" {
+    let f01: str = "function %iadd_i64(i64, i64) -> i64 {\nblock0(v0: i64, v1: i64):\n    v2 = iadd v0, v1\n    return v2\n}\n; run: %iadd_i64(0x7fffffff_ffffffff, 1) == -0x80000000_00000000\n\nfunction %smin_smax_i32(i32, i32) -> i32 {\nblock0(v0: i32, v1: i32):\n    v2 = smin v0, v1\n    v3 = smax v0, v1\n    v4 = isub v3, v2\n    return v4\n}\n; run: %smin_smax_i32(-10, 5) == 15\n\nfunction %ineg_iabs(i64) -> i64 {\nblock0(v0: i64):\n    v1 = ineg v0\n    v2 = iabs v1\n    return v2\n}\n; run: %ineg_iabs(-19) == 19\n"
+    let tf01: TestFile = parse_test(f01)?
+    assert tf01.functions.len() == 3u64
+    assert tf01.functions[0].run_directives[0].expected == RunExpected.Values([RunValue.I64(std.i64.MIN)])
+    let _ = assert_roundtrip(f01)?
+
+    let f02: str = "function %bitwise_ops(i64, i64) -> i64 {\nblock0(v0: i64, v1: i64):\n    v2 = band v0, v1\n    v3 = bor v0, v1\n    v4 = bxor v3, v2\n    v5 = bnot v4\n    return v5\n}\n; run: %bitwise_ops(0x0f0f, 0x00ff) == -0x0ff1\n\nfunction %bit_counts_i64(i64) -> i64 {\nblock0(v0: i64):\n    v1 = clz v0\n    v2 = ctz v0\n    v3 = popcnt v0\n    v4 = iadd v1, v2\n    v5 = iadd v4, v3\n    return v5\n}\n; run: %bit_counts_i64(0x80000000_00000001) == 2\n\nfunction %shifts_rot(i32, i32) -> i32 {\nblock0(v0: i32, v1: i32):\n    v2 = ishl v0, v1\n    v3 = ushr v2, v1\n    v4 = sshr v3, v1\n    v5 = rotl v4, v1\n    v6 = rotr v5, v1\n    v7 = bswap v6\n    v8 = bitrev v7\n    return v8\n}\n; run: %shifts_rot(0x12345678, 8) == 0x12345678\n"
+    let tf02: TestFile = parse_test(f02)?
+    assert tf02.functions.len() == 3u64
+    assert tf02.functions[0].run_directives[0].args == [RunValue.I64(0x0f0fi64), RunValue.I64(0x00ffi64)]
+    assert tf02.functions[0].run_directives[0].expected == RunExpected.Values([RunValue.I64(-0x0ff1i64)])
+    let _ = assert_roundtrip(f02)?
+}
+
+test "fixtures 03_cmp_select_conv and 04_control_flow handle type inference, loops, and br_table" {
+    let f03: str = "function %icmp_select_clamp(i64, i64, i64) -> i64 {\nblock0(v0: i64, v1: i64, v2: i64):\n    v3 = icmp slt v0, v1\n    v4 = select v3, v1, v0\n    v5 = icmp sgt v4, v2\n    v6 = select v5, v2, v4\n    return v6\n}\n; run: %icmp_select_clamp(-3, 0, 10) == 0\n\nfunction %extend_reduce_roundtrip(i32) -> i32 {\nblock0(v0: i32):\n    v1 = sextend.i64 v0\n    v4 = iconst.i64 100\n    v2 = iadd v1, v4\n    v3 = ireduce.i32 v2\n    return v3\n}\n; run: %extend_reduce_roundtrip(-50) == 50\n"
+    let funcs03: Vec<branelift_ir.Function> = assert_roundtrip(f03)?
+    // `icmp` must produce `I8`, `select` must infer `I64` from `v1` (not `v3: i8`).
+    assert funcs03[0].dfg.value_type(branelift_ir.Value.from_u32(3u32)) == branelift_ir.I8
+    assert funcs03[0].dfg.value_type(branelift_ir.Value.from_u32(4u32)) == branelift_ir.I64
+
+    let f04: str = "function %fib(i64) -> i64 {\nblock0(v0: i64):\n    v1 = iconst.i64 0\n    v2 = iconst.i64 1\n    v3 = iconst.i64 0\n    jump block1(v3, v1, v2)\n\nblock1(v4: i64, v5: i64, v6: i64):\n    v7 = icmp slt v4, v0\n    brif v7, block2, block3\n\nblock2:\n    v8 = iadd v5, v6\n    v10 = iconst.i64 1\n    v9 = iadd v4, v10\n    jump block1(v9, v6, v8)\n\nblock3:\n    return v5\n}\n; run: %fib(10) == 55\n\nfunction %switch_dispatch(i32) -> i32 {\nblock0(v0: i32):\n    br_table v0, block4, [block1, block2, block3]\nblock1:\n    v1 = iconst.i32 100\n    jump block5(v1)\nblock2:\n    v2 = iconst.i32 200\n    jump block5(v2)\nblock3:\n    v3 = iconst.i32 300\n    jump block5(v3)\nblock4:\n    v4 = iconst.i32 -1\n    jump block5(v4)\nblock5(v5: i32):\n    return v5\n}\n; run: %switch_dispatch(2) == 300\n; run: %switch_dispatch(-5) == -1\n"
+    let funcs04: Vec<branelift_ir.Function> = assert_roundtrip(f04)?
+    assert funcs04[0].dfg.num_blocks() == 4u64
+    assert funcs04[1].dfg.num_blocks() == 6u64
+    assert funcs04[1].jump_tables.len() == 1u64
+}
+
+test "fixtures 05_stack_memory, 06_floating_point, and 07_calls_and_traps parse and roundtrip" {
+    let f05: str = "function %stack_slot_pair(i64, i64) -> i64 {\n    ss0 = explicit_slot 16, align = 8\nblock0(v0: i64, v1: i64):\n    v10 = stack_addr.i64 ss0\n    v11 = stack_addr.i64 ss0+8\n    store.i64 notrap aligned v0, v10\n    store.i64 notrap little v1, v11\n    v2 = load.i64 notrap v10\n    v3 = load.i64 notrap v11-8\n    v4 = stack_load.i64 ss0+8\n    stack_store v4, ss0\n    v5 = isub v2, v3\n    return v5\n}\n"
+    let funcs05: Vec<branelift_ir.Function> = assert_roundtrip(f05)?
+    assert funcs05[0].stack_slots.len() == 1u64
+    assert funcs05[0].stack_slots.at(branelift_ir.StackSlot.from_u32(0u32)).align_shift == 3u8
+
+    let f06: str = "function %fp_arith_f64(f64, f64) -> f64 {\nblock0(v0: f64, v1: f64):\n    v2 = fadd v0, v1\n    v3 = fsub v0, v1\n    v4 = fmul v2, v3\n    v5 = f64const -0.0\n    v6 = fadd v4, v5\n    return v6\n}\n; run: %fp_arith_f64(0x5.0, 0x3.0) == 0x1.0p4\n\nfunction %fp_promote_demote(f32) -> f32 {\nblock0(v0: f32):\n    v1 = fpromote.f64 v0\n    v2 = fcmp gt v1, v1\n    v3 = fdemote.f32 v1\n    v4 = f32const 0x1.8p0\n    v5 = select v2, v3, v4\n    return v5\n}\n; run: %fp_promote_demote(0x1.8p2) == 0x1.8p3\n"
+    let tf06: TestFile = parse_test(f06)?
+    assert tf06.functions[0].run_directives[0].args == [
+        RunValue.F64(branelift_ir.Ieee64.with_float(5.0f64)),
+        RunValue.F64(branelift_ir.Ieee64.with_float(3.0f64)),
+    ]
+    assert tf06.functions[0].run_directives[0].expected == RunExpected.Values([
+        RunValue.F64(branelift_ir.Ieee64.with_float(16.0f64)),
+    ])
+    let _ = assert_roundtrip(f06)?
+
+    let f07: str = "function %sum_squares_via_call(i64, i64) -> i64 {\n    fn0 = %helper_square(i64) -> i64\nblock0(v0: i64, v1: i64):\n    v2 = call fn0(v0)\n    v3 = call fn0(v1)\n    v4 = iadd v2, v3\n    return v4\n}\n; run: %sum_squares_via_call(3, 4) == 25\n\nfunction %checked_nonzero(i64) -> i64 {\nblock0(v0: i64):\n    trapz v0, user1\n    trapnz v0, stk_ovf\n    return v0\n}\n; trap: %checked_nonzero(0)\n"
+    let tf07: TestFile = parse_test(f07)?
+    assert tf07.functions.len() == 2u64
+    assert tf07.functions[1].run_directives[0].expected == RunExpected.Trap(.None)
+    let _ = assert_roundtrip(f07)?
+}
+
+test "advanced features parse preamble globals, signatures, calls, overflow multi-results, atomics, SIMD, aliases, and legacy jt0" {
+    let clif: str = "function u0:1(i64, i64 sret, i64 vmctx) -> i64, i32 system_v {\n    ss5 = explicit_slot 32, align = 16\n    sig2 = (i64, i64) -> i64 fast\n    fn3 = colocated %helper sig2\n    fn4 = u1:2 sig2\n    gv0 = vmctx\n    gv1 = symbol colocated %foo + 8\n    gv2 = load.i64 notrap aligned gv0+16\n    gv3 = iadd_imm.i64 gv0, 8\n    jt0 = jump_table [block10, block20]\n    const0 = 0x0f0e0d0c0b0a09080706050403020100\n\nblock5(v10: i64, v11: i64, v12: i64):\n    v13 -> v10\n    @002a v20, v21 = uadd_overflow v13, v11\n    v22 = call fn3(v20, v12)\n    v23 = func_addr.i64 fn4\n    v24 = call_indirect sig2, v23(v22, v11)\n    v25 = atomic_rmw.i64 add v12, v24\n    v26 = atomic_cas.i64 v12, v25, v24\n    fence\n    v27 = vconst.i8x16 const0\n    v28 = vconst.i8x16 [0x01 0x02 0x03 0x04 0x05 0x06 0x07 0x08 0x09 0x0a 0x0b 0x0c 0x0d 0x0e 0x0f 0x10]\n    v29 = shuffle v27, v28, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]\n    v30 = global_value.i64 gv2\n    v31 = ireduce.i32 v26\n    br_table v31, block20, jt0\n\nblock10 cold:\n    return v30, v31\n\nblock20:\n    trap int_divz\n}\n"
+
+    let funcs: Vec<branelift_ir.Function> = parse_functions(clif)?
+    assert funcs.len() == 1u64
+    let f = funcs[0]
+    // Verify canonical print -> re-parse -> print -> re-parse roundtrip stability
+    // (legacy `jt0` preamble is normalized to inline `br_table` on first print).
+    let printed1: str = branelift_ir.write_function(f)
+    let reparsed1: Vec<branelift_ir.Function> = parse_functions(printed1)?
+    assert reparsed1.len() == 1u64
+    let printed2: str = branelift_ir.write_function(reparsed1[0])
+    let reparsed2: Vec<branelift_ir.Function> = parse_functions(printed2)?
+    assert reparsed2.len() == 1u64
+    let printed3: str = branelift_ir.write_function(reparsed2[0])
+    assert printed2 == printed3
+    assert f.name == branelift_ir.ExternalName.user(0u32, 1u32)
+    assert f.signature.call_conv == branelift_ir.CallConv.SystemV
+    assert f.signature.params.len() == 3u64
+    assert f.signature.params[1].purpose == branelift_ir.ArgumentPurpose.StructReturn
+    assert f.signature.params[2].purpose == branelift_ir.ArgumentPurpose.VMContext
+    assert f.signature.returns.len() == 2u64
+    assert f.global_values.len() == 4u64
+    assert f.dfg.ext_funcs.len() == 2u64
+    assert f.dfg.constants.len() == 2u64
+    assert f.dfg.num_blocks() == 3u64
+}
+
+test "verifier-negative fixtures parse valid syntax and reject undefined SSA values with accurate location" {
+    // 1. invalid_block_arg_mismatch: syntactically valid CLIF (caught by verifier, not parser).
+    let inv1: str = "function %bad_block_arg_mismatch(i64) -> i64 {\nblock0(v0: i64):\n    jump block1(v0)\nblock1(v1: i64, v2: i64):\n    v3 = iadd v1, v2\n    return v3\n}\n"
+    assert parse_functions(inv1)?.len() == 1u64
+
+    // 2. invalid_missing_terminator: syntactically valid CLIF (caught by verifier).
+    let inv2: str = "function %bad_missing_terminator(i64, i64) -> i64 {\nblock0(v0: i64, v1: i64):\n    v2 = iadd v0, v1\n}\n"
+    assert parse_functions(inv2)?.len() == 1u64
+
+    // 3. invalid_type_mismatch: syntactically valid CLIF (caught by verifier).
+    let inv3: str = "function %bad_type_mismatch(i32, i64) -> i32 {\nblock0(v0: i32, v1: i64):\n    v2 = iadd v0, v1\n    return v2\n}\n"
+    assert parse_functions(inv3)?.len() == 1u64
+
+    // 4. invalid_undefined_value: v99 is never defined -> ParseError at line 3, col 19!
+    let inv4: str = "function %bad_undefined_value(i64) -> i64 {\nblock0(v0: i64):\n    v1 = iadd v0, v99\n    return v1\n}\n"
+    let err4: Option<ParseError> = try {
+        let _ = parse_functions(inv4)?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err4 is .Some(e) && e.location == Location.new(3u32, 19u32) && e.message.contains("v99")
+
+    // Undefined forward-referenced block -> ParseError with accurate reference line.
+    let bad_blk: str = "function %missing_blk() {\nblock0:\n    jump block9\n}\n"
+    let err_blk: Option<ParseError> = try {
+        let _ = parse_functions(bad_blk)?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_blk is .Some(e) && e.location == Location.new(3u32, 10u32) && e.message.contains("block9")
+
+    // Unknown opcode -> ParseError with exact line & column.
+    let bad_op: str = "function %bad_op(i64) -> i64 {\nblock0(v0: i64):\n    v1 = frobnicate v0\n    return v1\n}\n"
+    let err_op: Option<ParseError> = try {
+        let _ = parse_functions(bad_op)?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_op is .Some(e) && e.location == Location.new(3u32, 10u32) && e.message.contains("frobnicate")
+
+    // Missing explicit type on iconst -> ParseError.
+    let bad_ty: str = "function %no_ty() -> i64 {\nblock0:\n    v0 = iconst 42\n    return v0\n}\n"
+    let err_ty: Option<ParseError> = try {
+        let _ = parse_functions(bad_ty)?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_ty is .Some(e) && e.location.line == 3u32
+    if err_ty is .Some(e) {
+        let formatted: str = std.text.show(e)
+        assert formatted.starts_with("3:")
+    }
+}
+
+test "calling conventions, ABI extensions, tail calls, immediates, SIMD lane ops, and multi-return run directives" {
+    let clif: str = "function %tail_and_simd(i8 uext, i16 sext, i64 sarg(16)) -> i64, i32 windows_fastcall {\n    sig0 = (i64) -> i64, i32 tail\n    fn0 = %callee sig0\nblock0(v0: i8, v1: i16, v2: i64):\n    v3 = iadd_imm v2, 16\n    v4 = icmp_imm eq v3, 0\n    v5 = ishl_imm v3, 2\n    v6 = bitcast.f64 little v5\n    v7 = splat.i32x4 v4\n    v8 = extractlane v7, 1\n    v9 = insertlane v7, v8, 3\n    v10 = extractlane v9, 3\n    v11 = f32const 1.5\n    v12 = f32const 0x0.4p-126\n    v13 = f64const NaN\n    v14 = f64const -Inf\n    nop\n    return_call fn0(v3)\n}\n; run: %tail_and_simd(1, -2, 10) == [26, 0]\n; print: %tail_and_simd(1, 2, 3)\n"
+
+    let tf: TestFile = parse_test(clif)?
+    assert tf.functions.len() == 1u64
+    let f = tf.functions[0].function
+    assert f.signature.call_conv == branelift_ir.CallConv.WindowsFastcall
+    assert f.signature.params[0].extension == branelift_ir.ArgumentExtension.Uext
+    assert f.signature.params[1].extension == branelift_ir.ArgumentExtension.Sext
+    assert f.signature.params[2].purpose == branelift_ir.ArgumentPurpose.StructArgument(16u32)
+    assert tf.functions[0].run_directives.len() == 2u64
+    assert tf.functions[0].run_directives[0].expected == RunExpected.Values([
+        RunValue.I64(26i64),
+        RunValue.I32(0i32),
+    ])
+    assert tf.functions[0].run_directives[1].expected == RunExpected.Print
+    let _ = assert_roundtrip(clif)?
+
+    let convs: str = "function %c1() fast { block0: return }\nfunction %c2() cold { block0: return }\nfunction %c3() tail { block0: return }\nfunction %c4() apple_aarch64 { block0: return }\n"
+    let cfns: Vec<branelift_ir.Function> = assert_roundtrip(convs)?
+    assert cfns.len() == 4u64
+    assert cfns[0].signature.call_conv == branelift_ir.CallConv.Fast
+    assert cfns[1].signature.call_conv == branelift_ir.CallConv.Cold
+    assert cfns[2].signature.call_conv == branelift_ir.CallConv.Tail
+    assert cfns[3].signature.call_conv == branelift_ir.CallConv.AppleAarch64
+}
+

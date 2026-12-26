@@ -1,0 +1,163 @@
+/// Cranelift filetest commands (`TestCommand`), target ISA specs (`IsaSpec`), flag settings, and `TestFile`.
+namespace branelift_reader
+
+/// A single option on a `test` or `target` directive (`flag` or `key=value`).
+@derive(Eq)
+pub enum TestOption {
+    Flag(str),
+    Value { key: str, value: str },
+}
+
+/// Parses a whitespace-free token into `TestOption.Flag` or `TestOption.Value`.
+pub fn TestOption.parse(s: str) -> TestOption {
+    let bytes: [u8] = s
+    let eq_pos: u64 = bytes.find_byte(0u64, bytes.len, '=')
+    if eq_pos == bytes.len {
+        TestOption.Flag(s.clone())
+    } else {
+        let k: view str = s[0u64..eq_pos]
+        let v: view str = s[eq_pos + 1u64..s.len()]
+        TestOption.Value { key: k.to_owned(), value: v.to_owned() }
+    }
+}
+
+/// A `test <command> [options...]` directive line in a `.clif` file.
+@derive(Eq)
+pub struct TestCommand {
+    pub command: str
+    pub options: Vec<TestOption>
+}
+
+/// Splits a trimmed directive tail by ASCII whitespace and parses it into a `TestCommand`.
+pub fn TestCommand.parse(line: str) -> TestCommand {
+    let bytes: [u8] = line
+    let parts: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < bytes.len {
+        while i < bytes.len && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r') {
+            i = i + 1u64
+        }
+        let start: u64 = i
+        while i < bytes.len && bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\r' {
+            i = i + 1u64
+        }
+        if i > start {
+            let piece: view str = line[start..i]
+            parts.push(piece.to_owned())
+        }
+    }
+    if parts.is_empty() {
+        return TestCommand { command: "", options: Vec.new<TestOption>() }
+    }
+    let cmd: str = parts[0].clone()
+    let opts: Vec<TestOption> = Vec.with_capacity<TestOption>(parts.len() - 1u64)
+    for idx: u64 in 1u64..parts.len() {
+        opts.push(TestOption.parse(parts[idx]))
+    }
+    TestCommand { command: move cmd, options: move opts }
+}
+
+/// A `set <name>=<value>` (or boolean `set <name>`) compiler flag directive.
+@derive(Eq)
+pub struct FlagSetting {
+    pub name: str
+    pub value: str
+}
+
+/// A `target <triple> [isa-options...]` specification line.
+@derive(Eq)
+pub struct IsaSpec {
+    pub target: str
+    pub triple: Option<branelift_ir.TargetTriple>
+    pub options: Vec<TestOption>
+}
+
+/// Parses a Cranelift target string (e.g. `x86_64`, `aarch64`, `x86_64-unknown-linux-gnu`)
+/// into `Option<branelift_ir.TargetTriple>`.
+pub fn parse_target_triple(target: str) -> Option<branelift_ir.TargetTriple> {
+    let bytes: [u8] = target
+    let dash: u64 = bytes.find_byte(0u64, bytes.len, '-')
+    let arch_str: view str = target[0u64..dash]
+    let arch: branelift_ir.Arch = if arch_str == "x86_64" {
+        branelift_ir.Arch.X86_64
+    } else if arch_str == "aarch64" || arch_str == "arm64" {
+        branelift_ir.Arch.Aarch64
+    } else if arch_str == "riscv64" {
+        branelift_ir.Arch.Riscv64
+    } else if arch_str == "wasm32" {
+        branelift_ir.Arch.Wasm32
+    } else if arch_str == "wasm64" {
+        branelift_ir.Arch.Wasm64
+    } else if arch_str == "s390x" {
+        branelift_ir.Arch.S390x
+    } else {
+        return .None
+    }
+
+    let os: branelift_ir.OperatingSystem = if target.contains("windows") {
+        branelift_ir.OperatingSystem.Windows
+    } else if target.contains("darwin") || target.contains("macos") || target.contains("apple") {
+        branelift_ir.OperatingSystem.MacOS
+    } else if target.contains("linux") {
+        branelift_ir.OperatingSystem.Linux
+    } else if target.contains("wasi") {
+        branelift_ir.OperatingSystem.Wasi
+    } else {
+        branelift_ir.OperatingSystem.Unknown
+    }
+    .Some(branelift_ir.TargetTriple.new(arch, os))
+}
+
+/// Applies a parsed `set` directive onto `flags` when the key matches a known `branelift_ir.Flags` field.
+pub fn apply_flag_setting(flags: branelift_ir.Flags, name: str, value: str) -> branelift_ir.Flags {
+    let enabled: bool = value.is_empty() || value == "true" || value == "on" || value == "yes" || value == "1"
+    if name == "opt_level" {
+        if value == "none" {
+            flags.with_opt_level(branelift_ir.OptLevel.None)
+        } else if value == "speed" {
+            flags.with_opt_level(branelift_ir.OptLevel.Speed)
+        } else if value == "speed_and_size" {
+            flags.with_opt_level(branelift_ir.OptLevel.SpeedAndSize)
+        } else {
+            flags
+        }
+    } else if name == "enable_verifier" {
+        flags.with_verifier(enabled)
+    } else if name == "enable_simd" {
+        flags.with_simd(enabled)
+    } else if name == "is_pic" {
+        flags.with_pic(enabled)
+    } else if name == "preserve_frame_pointers" {
+        flags.with_preserve_frame_pointers(enabled)
+    } else if name == "enable_probestack" {
+        branelift_ir.Flags { enable_probestack: enabled, ..flags }
+    } else if name == "enable_alias_analysis" {
+        branelift_ir.Flags { enable_alias_analysis: enabled, ..flags }
+    } else if name == "enable_heap_access_spectre_mitigation" {
+        branelift_ir.Flags { enable_heap_access_spectre_mitigation: enabled, ..flags }
+    } else if name == "enable_table_access_spectre_mitigation" {
+        branelift_ir.Flags { enable_table_access_spectre_mitigation: enabled, ..flags }
+    } else if name == "unwind_info" {
+        branelift_ir.Flags { unwind_info: enabled, ..flags }
+    } else {
+        flags
+    }
+}
+
+/// A parsed function paired with its source location, attached comments, and run directives.
+pub struct TestFunction {
+    pub function: branelift_ir.Function
+    pub location: Location
+    pub comments: Vec<str>
+    pub run_directives: Vec<RunDirective>
+}
+
+/// Complete parsed `.clif` test file including commands, ISA specs, flags, and functions.
+pub struct TestFile {
+    pub commands: Vec<TestCommand>
+    pub isa_specs: Vec<IsaSpec>
+    pub flag_settings: Vec<FlagSetting>
+    pub flags: branelift_ir.Flags
+    pub preamble_comments: Vec<str>
+    pub functions: Vec<TestFunction>
+}

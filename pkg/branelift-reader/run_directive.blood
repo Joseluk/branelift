@@ -1,0 +1,446 @@
+/// Structured `; run:`, `; trap:`, and `; print:` directive types and parser for Cranelift runtests.
+namespace branelift_reader
+
+/// Typed runtime value parsed from `; run:` / `; trap:` / `; print:` directives.
+@derive(Eq)
+pub enum RunValue {
+    I8(i8),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    F32(branelift_ir.Ieee32),
+    F64(branelift_ir.Ieee64),
+    V128(branelift_ir.ConstantData),
+}
+
+/// Comparison operator in a `; run:` directive (`==` or `!=`).
+@derive(Copy, Eq)
+pub enum RunComparison {
+    Equals,
+    NotEquals,
+}
+
+/// Expected outcome of a `; run:` / `; trap:` / `; print:` directive.
+@derive(Eq)
+pub enum RunExpected {
+    Values(Vec<RunValue>),
+    Trap(Option<branelift_ir.TrapCode>),
+    Print,
+}
+
+/// Structured representation of a `; run:`, `; trap:`, or `; print:` test directive.
+@derive(Eq)
+pub struct RunDirective {
+    pub func_name: str
+    pub args: Vec<RunValue>
+    pub comparison: RunComparison
+    pub expected: RunExpected
+    pub location: Location
+}
+
+/// Local cursor over tokens lexed from a single directive comment line.
+priv struct RunCursor {
+    priv tokens: Vec<LocatedToken>
+    priv idx: u64
+    priv base_loc: Location
+}
+
+priv fn RunCursor.peek(cur: RunCursor) -> Option<LocatedToken> {
+    if cur.idx < cur.tokens.len() {
+        .Some(cur.tokens[cur.idx])
+    } else {
+        .None
+    }
+}
+
+priv fn RunCursor.advance(mut cur: RunCursor) -> Option<LocatedToken> {
+    if cur.idx < cur.tokens.len() {
+        let tok: LocatedToken = cur.tokens[cur.idx]
+        cur.idx = cur.idx + 1u64
+        .Some(tok)
+    } else {
+        .None
+    }
+}
+
+priv fn RunCursor.loc(cur: RunCursor) -> Location {
+    if cur.peek() is .Some(tok) {
+        Location.new(cur.base_loc.line, cur.base_loc.col + tok.location.col - 1u32)
+    } else {
+        cur.base_loc
+    }
+}
+
+/// Parses a single `RunValue` (optionally prefixed with an explicit type like `i64 10` or `i64:10`).
+priv fn parse_run_value(
+    mut cur: RunCursor,
+    src: str,
+    inferred_ty: Option<branelift_ir.Type>,
+) -> RunValue fails { ParseError } {
+    let loc: Location = cur.loc()
+    let ty_opt: Option<branelift_ir.Type> = inferred_ty
+
+    // Optional explicit type prefix: `i32 42` or `i32:42`.
+    if cur.peek() is .Some(t0) {
+        if t0.kind is .Type(explicit_ty) {
+            cur.advance()
+            ty_opt = .Some(explicit_ty)
+            if cur.peek() is .Some(t_sep) {
+                if t_sep.kind == TokenKind.Colon {
+                    cur.advance()
+                }
+            }
+        }
+    }
+
+    let .Some(tok) = cur.advance() else {
+        fail ParseError.new(loc, "expected value in run directive")
+    }
+    let text: view str = tok.slice_str(src)
+
+    // Allow `true`/`false` booleans for integer types.
+    if tok.kind == TokenKind.Identifier {
+        if text == "true" || text == "false" {
+            let bit: i64 = if text == "true" { 1i64 } else { 0i64 }
+            let ty: branelift_ir.Type = ty_opt ?? branelift_ir.I8
+            if ty == branelift_ir.I8 { return RunValue.I8(bit.to_i8()) }
+            if ty == branelift_ir.I16 { return RunValue.I16(bit.to_i16()) }
+            if ty == branelift_ir.I32 { return RunValue.I32(bit.to_i32()) }
+            return RunValue.I64(bit)
+        }
+        fail ParseError.new(loc, "unexpected identifier in run directive value")
+    }
+
+    // Vector byte array `[0x01 0x02 ...]` or `[0x01, 0x02, ...]`.
+    if tok.kind == TokenKind.LBracket {
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(16u64)
+        while cur.peek() is .Some(elem) {
+            if elem.kind == TokenKind.RBracket {
+                cur.advance()
+                return RunValue.V128(branelift_ir.ConstantData.from_vec(move bytes))
+            }
+            if elem.kind == TokenKind.Comma {
+                cur.advance()
+                continue
+            }
+            cur.advance()
+            let b_val: u8 = parse_u8_imm(elem.slice_str(src), loc)?
+            bytes.push(b_val)
+        }
+        fail ParseError.new(loc, "unterminated '[' in vector run value")
+    }
+
+    let ty: branelift_ir.Type = match ty_opt {
+        .Some(t) => t,
+        .None => {
+            if tok.kind == TokenKind.Float {
+                branelift_ir.F64
+            } else {
+                branelift_ir.I64
+            }
+        }
+    }
+
+    if ty == branelift_ir.F32 {
+        let f: branelift_ir.Ieee32 = parse_ieee32(text, loc)?
+        return RunValue.F32(f)
+    }
+    if ty == branelift_ir.F64 {
+        let f: branelift_ir.Ieee64 = parse_ieee64(text, loc)?
+        return RunValue.F64(f)
+    }
+    if ty.is_vector() {
+        let cdata: branelift_ir.ConstantData = parse_hex_constant_data(text, loc)?
+        return RunValue.V128(move cdata)
+    }
+
+    let imm: branelift_ir.Imm64 = parse_imm64(text, loc)?
+    let raw: i64 = imm.as_i64()
+    if ty == branelift_ir.I8 {
+        RunValue.I8(raw.to_i8())
+    } else if ty == branelift_ir.I16 {
+        RunValue.I16(raw.to_i16())
+    } else if ty == branelift_ir.I32 {
+        RunValue.I32(raw.to_i32())
+    } else {
+        RunValue.I64(raw)
+    }
+}
+
+/// Parses a parenthesized call invocation `%name(arg0, arg1, ...)` inside a run/trap directive.
+priv fn parse_run_invocation(
+    mut cur: RunCursor,
+    src: str,
+    sig: branelift_ir.Signature,
+) -> (str, Vec<RunValue>) fails { ParseError } {
+    let loc: Location = cur.loc()
+    let .Some(name_tok) = cur.advance() else {
+        fail ParseError.new(loc, "expected function name '%name' in run directive")
+    }
+    if name_tok.kind != TokenKind.Name {
+        fail ParseError.new(loc, "expected '%name' in run directive")
+    }
+    let fn_name: str = name_tok.slice_str(src).to_owned()
+
+    let .Some(lp) = cur.advance() else {
+        fail ParseError.new(cur.loc(), "expected '(' after function name in run directive")
+    }
+    if lp.kind != TokenKind.LPar {
+        fail ParseError.new(cur.loc(), "expected '(' after function name in run directive")
+    }
+
+    let args: Vec<RunValue> = Vec.new<RunValue>()
+    let arg_idx: u64 = 0u64
+    let params: [branelift_ir.AbiParam] = sig.params.view_of()
+
+    if cur.peek() is .Some(next_tok) {
+        if next_tok.kind != TokenKind.RPar {
+            while true {
+                let param_ty: Option<branelift_ir.Type> = if arg_idx < params.len {
+                    .Some(params[arg_idx].value_type)
+                } else {
+                    .None
+                }
+                let v: RunValue = parse_run_value(mut cur, src, param_ty)?
+                args.push(move v)
+                arg_idx = arg_idx + 1u64
+                if cur.peek() is .Some(sep) {
+                    if sep.kind == TokenKind.Comma {
+                        cur.advance()
+                        continue
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    let .Some(rp) = cur.advance() else {
+        fail ParseError.new(cur.loc(), "expected ')' after arguments in run directive")
+    }
+    if rp.kind != TokenKind.RPar {
+        fail ParseError.new(cur.loc(), "expected ')' after arguments in run directive")
+    }
+
+    (move fn_name, move args)
+}
+
+/// Parses the expected side of a `; run: %f(...) == <expected>` directive:
+/// `trap(code)`, `trap`, `[v0, v1]`, `[]`, or a single value.
+priv fn parse_run_expected(
+    mut cur: RunCursor,
+    src: str,
+    sig: branelift_ir.Signature,
+) -> RunExpected fails { ParseError } {
+    if cur.peek() is .Some(first) {
+        if first.kind == TokenKind.Identifier && first.slice_str(src) == "trap" {
+            cur.advance()
+            if cur.peek() is .Some(lp) {
+                if lp.kind == TokenKind.LPar {
+                    cur.advance()
+                    let .Some(code_tok) = cur.advance() else {
+                        fail ParseError.new(cur.loc(), "expected trap code inside trap(...)")
+                    }
+                    let code_str: view str = code_tok.slice_str(src)
+                    let .Some(tc) = branelift_ir.TrapCode.from_name(code_str) else {
+                        fail ParseError.new(cur.loc(), "unknown trap code in run directive")
+                    }
+                    let .Some(rp) = cur.advance() else {
+                        fail ParseError.new(cur.loc(), "expected ')' after trap code")
+                    }
+                    if rp.kind != TokenKind.RPar {
+                        fail ParseError.new(cur.loc(), "expected ')' after trap code")
+                    }
+                    return RunExpected.Trap(.Some(tc))
+                }
+            }
+            return RunExpected.Trap(.None)
+        }
+    }
+
+    let returns: [branelift_ir.AbiParam] = sig.returns.view_of()
+    let vals: Vec<RunValue> = Vec.new<RunValue>()
+
+    let bracketed: bool = false
+    if cur.peek() is .Some(lb) {
+        if lb.kind == TokenKind.LBracket && returns.len != 1u64 {
+            bracketed = true
+            cur.advance()
+        } else if lb.kind == TokenKind.LBracket && returns.len == 1u64 && !returns[0].value_type.is_vector() {
+            bracketed = true
+            cur.advance()
+        }
+    }
+
+    if bracketed {
+        let idx: u64 = 0u64
+        if cur.peek() is .Some(next_tok) {
+            if next_tok.kind != TokenKind.RBracket {
+                while true {
+                    let rty: Option<branelift_ir.Type> = if idx < returns.len {
+                        .Some(returns[idx].value_type)
+                    } else {
+                        .None
+                    }
+                    let v: RunValue = parse_run_value(mut cur, src, rty)?
+                    vals.push(move v)
+                    idx = idx + 1u64
+                    if cur.peek() is .Some(sep) {
+                        if sep.kind == TokenKind.Comma {
+                            cur.advance()
+                            continue
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        let .Some(rb) = cur.advance() else {
+            fail ParseError.new(cur.loc(), "expected ']' closing expected return values")
+        }
+        if rb.kind != TokenKind.RBracket {
+            fail ParseError.new(cur.loc(), "expected ']' closing expected return values")
+        }
+        return RunExpected.Values(move vals)
+    }
+
+    let rty0: Option<branelift_ir.Type> = if returns.len > 0u64 {
+        .Some(returns[0].value_type)
+    } else {
+        .None
+    }
+    let v0: RunValue = parse_run_value(mut cur, src, rty0)?
+    vals.push(move v0)
+    RunExpected.Values(move vals)
+}
+
+/// Parses a CLIF comment line as a `RunDirective` if it begins with `; run`, `; trap:`, or `; print:`.
+///
+/// Returns `.None` for ordinary comments that are not run/trap/print directives.
+pub fn parse_run_directive(
+    comment: str,
+    sig: branelift_ir.Signature,
+    loc: Location,
+) -> Option<RunDirective> fails { ParseError } {
+    let bytes: [u8] = comment
+    let start: u64 = 0u64
+    while start < bytes.len && (bytes[start] == ';' || bytes[start] == ' ' || bytes[start] == '\t') {
+        start = start + 1u64
+    }
+    if start >= bytes.len {
+        return .None
+    }
+    let body: view str = comment[start..comment.len()]
+
+    let lex: Lexer = Lexer.new()
+    let tokens: Vec<LocatedToken> = Vec.new<LocatedToken>()
+    while true {
+        let next_tok: Option<LocatedToken> = try {
+            lex.next_token(body)?
+        } catch {
+            e => {
+                if tokens.is_empty() {
+                    return .None
+                }
+                let kw0: view str = tokens[0].slice_str(body)
+                if tokens[0].kind == TokenKind.Identifier
+                    && (kw0 == "run" || kw0 == "trap" || kw0 == "print") {
+                    fail ParseError.new(Location.new(loc.line, loc.col + e.location.col), e.message.clone())
+                }
+                return .None
+            }
+        }
+        match next_tok {
+            .None => break,
+            .Some(t) => {
+                if t.kind == TokenKind.Comment {
+                    break
+                }
+                tokens.push(t)
+            }
+        }
+    }
+    if tokens.is_empty() {
+        return .None
+    }
+    let first: LocatedToken = tokens[0]
+    if first.kind != TokenKind.Identifier {
+        return .None
+    }
+    let kw: view str = first.slice_str(body)
+    if kw != "run" && kw != "trap" && kw != "print" {
+        return .None
+    }
+
+    let cur = RunCursor { tokens: move tokens, idx: 1u64, base_loc: loc }
+
+    if kw == "trap" {
+        let .Some(colon) = cur.advance() else { return .None }
+        if colon.kind != TokenKind.Colon { return .None }
+        let (fn_name, args) = parse_run_invocation(mut cur, body, sig)?
+        return .Some(RunDirective {
+            func_name: move fn_name,
+            args: move args,
+            comparison: RunComparison.Equals,
+            expected: RunExpected.Trap(.None),
+            location: loc,
+        })
+    }
+
+    if kw == "print" {
+        if cur.peek() is .Some(colon) {
+            if colon.kind == TokenKind.Colon {
+                cur.advance()
+                let (fn_name, args) = parse_run_invocation(mut cur, body, sig)?
+                return .Some(RunDirective {
+                    func_name: move fn_name,
+                    args: move args,
+                    comparison: RunComparison.Equals,
+                    expected: RunExpected.Print,
+                    location: loc,
+                })
+            }
+        }
+        return .None
+    }
+
+    if cur.peek() is .Some(colon) {
+        if colon.kind == TokenKind.Colon {
+            cur.advance()
+            let (fn_name, args) = parse_run_invocation(mut cur, body, sig)?
+            let .Some(op1) = cur.advance() else {
+                fail ParseError.new(cur.loc(), "expected '==' or '!=' in run directive")
+            }
+            let .Some(op2) = cur.advance() else {
+                fail ParseError.new(cur.loc(), "expected '==' or '!=' in run directive")
+            }
+            let cmp: RunComparison = if op1.kind == TokenKind.Equal && op2.kind == TokenKind.Equal {
+                RunComparison.Equals
+            } else if op1.kind == TokenKind.Bang && op2.kind == TokenKind.Equal {
+                RunComparison.NotEquals
+            } else {
+                fail ParseError.new(cur.loc(), "expected '==' or '!=' in run directive")
+            }
+            let expected: RunExpected = parse_run_expected(mut cur, body, sig)?
+            return .Some(RunDirective {
+                func_name: move fn_name,
+                args: move args,
+                comparison: cmp,
+                expected: move expected,
+                location: loc,
+            })
+        }
+    }
+
+    if cur.peek().is_none() {
+        let zero_vals: Vec<RunValue> = [RunValue.I8(0i8)]
+        return .Some(RunDirective {
+            func_name: "default",
+            args: Vec.new<RunValue>(),
+            comparison: RunComparison.NotEquals,
+            expected: RunExpected.Values(move zero_vals),
+            location: loc,
+        })
+    }
+    .None
+}
