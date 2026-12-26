@@ -1,0 +1,23 @@
+/// `branelift-cli`: command-line tool for verifying, optimizing, interpreting, compiling, running, and parity-checking CLIF IR.
+Package {
+    name: "branelift-cli"
+    version: "0.1.0"
+    src: "."
+    entry: "branelift_cli.main"
+    deps: [
+        Dep { name: "branelift_entity" }
+        Dep { name: "branelift_ir" }
+        Dep { name: "branelift_reader" }
+        Dep { name: "branelift_opt" }
+        Dep { name: "branelift_interpreter" }
+        Dep { name: "branelift_filetests" }
+        Dep { name: "branelift_isle" }
+        Dep { name: "branelift_native" }
+        Dep { name: "branelift_objfmt" }
+        Dep { name: "branelift_codegen_x64", allow_ffi: true }
+        Dep { name: "branelift_codegen_aarch64" }
+        Dep { name: "branelift_jit_mem", allow_ffi: true }
+    ]
+    caps: [.Env, .Fs, .Stdio]
+    ffi: Ffi {}
+}

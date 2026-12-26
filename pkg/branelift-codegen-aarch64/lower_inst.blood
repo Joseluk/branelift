@@ -221,6 +221,7 @@ priv fn lower_unary(
             ctx.vcode.blocks[vb].insts.push(.Rbit { size: dst_sz, dst: tmp, src })
             ctx.vcode.blocks[vb].insts.push(.Clz { size: dst_sz, dst, src: tmp })
         }
+        .Popcnt => lower_popcnt(mut ctx, vb, dst_ty, dst_sz, dst, src)?
         .Iabs => {
             let bits = int_type_bits(dst_ty)?
             let zero = ctx.vcode.alloc_vreg(.Int)
@@ -343,6 +344,67 @@ priv fn lower_unary(
         }
         _ => fail CodegenError.UnsupportedOpcode(op)
     }
+}
+
+/// Lowers `Opcode.Popcnt` for 8/16/32/64-bit integers via branchless SWAR Hamming weight.
+priv fn lower_popcnt(
+    mut ctx: LowerContext,
+    vb: u64,
+    ty: branelift_ir.Type,
+    sz: branelift_aarch64_asm.OperandSize,
+    dst: branelift_regalloc.VReg,
+    src: branelift_regalloc.VReg,
+) fails { CodegenError } {
+    let x = maybe_extend_narrow_int(mut ctx, vb, src, ty, false)?
+    let is64 = sz == .Size64
+    let mask55: u64 = if is64 { 0x5555_5555_5555_5555u64 } else { 0x5555_5555u64 }
+    let mask33: u64 = if is64 { 0x3333_3333_3333_3333u64 } else { 0x3333_3333u64 }
+    let mask0f: u64 = if is64 { 0x0F0F_0F0F_0F0F_0F0Fu64 } else { 0x0F0F_0F0Fu64 }
+    let mult01: u64 = if is64 { 0x0101_0101_0101_0101u64 } else { 0x0101_0101u64 }
+    let final_shift: u64 = if is64 { 56u64 } else { 24u64 }
+
+    let sh1 = ctx.vcode.alloc_vreg(.Int)
+    let m55 = ctx.vcode.alloc_vreg(.Int)
+    let x_shr1 = ctx.vcode.alloc_vreg(.Int)
+    let x_hi1 = ctx.vcode.alloc_vreg(.Int)
+    let t1 = ctx.vcode.alloc_vreg(.Int)
+    ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst: sh1, imm: 1u64 })
+    ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst: m55, imm: mask55 })
+    ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Lsr, size: sz, dst: x_shr1, lhs: x, rhs: sh1 })
+    ctx.vcode.blocks[vb].insts.push(.AluRR { op: .And, size: sz, dst: x_hi1, lhs: x_shr1, rhs: m55 })
+    ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Sub, size: sz, dst: t1, lhs: x, rhs: x_hi1 })
+
+    let sh2 = ctx.vcode.alloc_vreg(.Int)
+    let m33 = ctx.vcode.alloc_vreg(.Int)
+    let t1_lo = ctx.vcode.alloc_vreg(.Int)
+    let t1_shr2 = ctx.vcode.alloc_vreg(.Int)
+    let t1_hi = ctx.vcode.alloc_vreg(.Int)
+    let t2 = ctx.vcode.alloc_vreg(.Int)
+    ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst: sh2, imm: 2u64 })
+    ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst: m33, imm: mask33 })
+    ctx.vcode.blocks[vb].insts.push(.AluRR { op: .And, size: sz, dst: t1_lo, lhs: t1, rhs: m33 })
+    ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Lsr, size: sz, dst: t1_shr2, lhs: t1, rhs: sh2 })
+    ctx.vcode.blocks[vb].insts.push(.AluRR { op: .And, size: sz, dst: t1_hi, lhs: t1_shr2, rhs: m33 })
+    ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Add, size: sz, dst: t2, lhs: t1_lo, rhs: t1_hi })
+
+    let sh4 = ctx.vcode.alloc_vreg(.Int)
+    let m0f = ctx.vcode.alloc_vreg(.Int)
+    let t2_shr4 = ctx.vcode.alloc_vreg(.Int)
+    let t2_sum = ctx.vcode.alloc_vreg(.Int)
+    let t3 = ctx.vcode.alloc_vreg(.Int)
+    ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst: sh4, imm: 4u64 })
+    ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst: m0f, imm: mask0f })
+    ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Lsr, size: sz, dst: t2_shr4, lhs: t2, rhs: sh4 })
+    ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Add, size: sz, dst: t2_sum, lhs: t2, rhs: t2_shr4 })
+    ctx.vcode.blocks[vb].insts.push(.AluRR { op: .And, size: sz, dst: t3, lhs: t2_sum, rhs: m0f })
+
+    let mul_c = ctx.vcode.alloc_vreg(.Int)
+    let prod = ctx.vcode.alloc_vreg(.Int)
+    let sh_fin = ctx.vcode.alloc_vreg(.Int)
+    ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst: mul_c, imm: mult01 })
+    ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Mul, size: sz, dst: prod, lhs: t3, rhs: mul_c })
+    ctx.vcode.blocks[vb].insts.push(.MovImm64 { dst: sh_fin, imm: final_shift })
+    ctx.vcode.blocks[vb].insts.push(.AluRR { op: .Lsr, size: sz, dst, lhs: prod, rhs: sh_fin })
 }
 
 /// Extends an `I8`/`I16` value to 32-bit for instructions that inspect upper bits in a `W` register.

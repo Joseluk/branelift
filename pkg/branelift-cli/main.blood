@@ -1,0 +1,265 @@
+/// Entry point and terminal I/O dispatch for `branelift-cli`.
+namespace branelift_cli
+
+/// Writes `text` to stdout, returning `false` on I/O failure.
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Writes an error message to stderr and returns exit code `1`.
+priv fn report_error(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("branelift-cli: error: $msg")
+    1u8
+}
+
+/// Reads a UTF-8 text file from `path`, wrapping I/O or UTF-8 failures in `CliError`.
+priv fn read_input_file(path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.new("failed to read '$path': $kind")
+        std.Malformed { .. } => fail CliError.new("file '$path' is not valid UTF-8")
+    }
+}
+
+/// Runs `branelift-cli test <file.clif | dir>` across one file or a directory of `.clif` fixtures.
+priv fn execute_test_command(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let paths = try {
+        collect_clif_paths(path)?
+    } catch {
+        e => return report_error(e.message)
+    }
+    if paths.is_empty() {
+        return report_error("no .clif files found under '$path'")
+    }
+
+    let total = branelift_filetests.FiletestReport.new()
+    for i in 0u64..paths.len() {
+        let p = paths[i]
+        let source = try {
+            read_input_file(p)?
+        } catch {
+            e => return report_error(e.message)
+        }
+        let report = if is_expected_invalid_file(p, source) {
+            branelift_filetests.run_verifier_text(p, source)
+        } else {
+            branelift_filetests.run_interpret_and_opt_equivalence(p, source)
+        }
+        total.merge(move report)
+    }
+
+    let summary = std.text.show(total)
+    let _ = write_stdout("filetests (${paths.len()} file(s)): $summary\n")
+    if total.is_ok() { 0u8 } else { 1u8 }
+}
+
+/// Formats a human-readable summary of an `InterpretJsonReport`.
+priv fn format_interpret_human(report: InterpretJsonReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(report.file)
+    out.push_str(": ")
+    out.push_u64(report.functions)
+    out.push_str(" function(s), ")
+    out.push_u64(report.checks_passed)
+    out.push_str(" passed, ")
+    out.push_u64(report.checks_failed)
+    out.push_str(" failed\n")
+    for i in 0u64..report.results.len() {
+        let r = report.results[i]
+        out.push_str("  %")
+        out.push_str(r.func)
+        out.push_byte('(')
+        out.push_str(std.text.join(r.args, ", "))
+        out.push_str(") -> ")
+        if r.trap is .Some(t) {
+            out.push_str("trap(")
+            out.push_str(t)
+            out.push_byte(')')
+        } else {
+            out.push_str(std.text.join(r.values, ", "))
+        }
+        if r.matched is .Some(ok) {
+            out.push_str(if ok { " [ok]\n" } else { " [FAIL]\n" })
+        } else {
+            out.push_byte('\n')
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Formats a human-readable summary of a `CompileJsonReport`.
+priv fn format_compile_human(report: CompileJsonReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("target=")
+    out.push_str(report.target)
+    out.push_str(" opt=")
+    out.push_str(report.opt_level)
+    out.push_str(" functions=")
+    out.push_u64(report.functions.len())
+    out.push_byte('\n')
+    for i in 0u64..report.functions.len() {
+        let f = report.functions[i]
+        out.push_str("function ")
+        out.push_str(f.name)
+        out.push_str(": ")
+        out.push_u64(f.code_len)
+        out.push_str(" bytes, ")
+        out.push_u64(f.reloc_count)
+        out.push_str(" reloc(s), ")
+        out.push_u64(f.trap_count)
+        out.push_str(" trap(s), frame=")
+        out.push_u64(f.stack_frame_size.to_u64())
+        out.push_str("B\n  hex: ")
+        out.push_str(f.code_hex)
+        out.push_byte('\n')
+        for ri in 0u64..f.relocs.len() {
+            let r = f.relocs[ri]
+            out.push_str("  reloc @")
+            out.push_u64(r.offset.to_u64())
+            out.push_str(": ")
+            out.push_str(r.kind)
+            out.push_byte(' ')
+            out.push_str(r.target)
+            out.push_str(" + ")
+            out.push_i64(r.addend)
+            out.push_byte('\n')
+        }
+        for ti in 0u64..f.traps.len() {
+            let t = f.traps[ti]
+            out.push_str("  trap @")
+            out.push_u64(t.offset.to_u64())
+            out.push_str(": ")
+            out.push_str(t.code)
+            out.push_byte('\n')
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Executes a parsed `Command` and returns the process exit status (`0` on success, `1` on error).
+priv fn dispatch_command(cmd: Command) -> u8 needs { std.sys.Fs, std.sys.Stdio, branelift_jit_mem.JitSys } {
+    match cmd {
+        .Help => {
+            if write_stdout(usage_text()) { 0u8 } else { 1u8 }
+        }
+        .Version => {
+            if write_stdout("branelift-cli $CLI_VERSION\n") { 0u8 } else { 1u8 }
+        }
+        .Verify { file } => {
+            let source = try { read_input_file(file)? } catch { e => return report_error(e.message) }
+            let count = try { verify_source(source)? } catch { e => return report_error(e.message) }
+            if write_stdout("verified $count function(s) in $file\n") { 0u8 } else { 1u8 }
+        }
+        .Cat { file } => {
+            let source = try { read_input_file(file)? } catch { e => return report_error(e.message) }
+            let text = try { cat_source(source)? } catch { e => return report_error(e.message) }
+            if write_stdout(text) { 0u8 } else { 1u8 }
+        }
+        .Opt { file, opt_level } => {
+            let source = try { read_input_file(file)? } catch { e => return report_error(e.message) }
+            let text = try { opt_source(source, opt_level)? } catch { e => return report_error(e.message) }
+            if write_stdout(text) { 0u8 } else { 1u8 }
+        }
+        .PrintCfg { file } => {
+            let source = try { read_input_file(file)? } catch { e => return report_error(e.message) }
+            let dot = try { print_cfg_source(source)? } catch { e => return report_error(e.message) }
+            if write_stdout(dot) { 0u8 } else { 1u8 }
+        }
+        .Interpret { file, json } => {
+            let source = try { read_input_file(file)? } catch { e => return report_error(e.message) }
+            let report = interpret_source(file, source)
+            let ok = report.ok
+            if json {
+                let text = encode_json_pretty(report)
+                let _ = write_stdout(text)
+            } else {
+                let text = format_interpret_human(report)
+                let _ = write_stdout(text)
+                for i in 0u64..report.errors.len() {
+                    std.sys.Stdio.eprintln("error: ${report.errors[i]}")
+                }
+            }
+            if ok { 0u8 } else { 1u8 }
+        }
+        .Test { path } => execute_test_command(path)
+        .Compile { file, target, opt_level, json } => {
+            let source = try { read_input_file(file)? } catch { e => return report_error(e.message) }
+            let report = compile_source(source, target, opt_level)
+            let ok = report.ok
+            if json {
+                let text = encode_json_pretty(report)
+                let _ = write_stdout(text)
+            } else {
+                let text = format_compile_human(report)
+                let _ = write_stdout(text)
+                for i in 0u64..report.errors.len() {
+                    std.sys.Stdio.eprintln("error: ${report.errors[i]}")
+                }
+            }
+            if ok { 0u8 } else { 1u8 }
+        }
+        .Run { file, fn_name, args_raw } => {
+            let source = try { read_input_file(file)? } catch { e => return report_error(e.message) }
+            let rendered = try {
+                run_native_source(source, fn_name, args_raw)?
+            } catch {
+                e => return report_error(e.message)
+            }
+            if write_stdout("$rendered\n") { 0u8 } else { 1u8 }
+        }
+        .EmitObj { file, target, output, opt_level } => {
+            let source = try { read_input_file(file)? } catch { e => return report_error(e.message) }
+            let emitted = try {
+                emit_object_bytes(source, target, opt_level)?
+            } catch {
+                e => return report_error(e.message)
+            }
+            let bytes = move emitted.0
+            let summary = emitted.1
+            try {
+                std.sys.Fs.write(output, bytes)?
+            } catch {
+                std.sys.IoError { kind, .. } => return report_error("failed to write '$output': $kind")
+            }
+            let msg = "wrote ${summary.byte_size} bytes (${std.text.show(summary.format)}/${std.text.show(summary.arch)}, ${summary.functions} function(s)) to $output\n"
+            if write_stdout(msg) { 0u8 } else { 1u8 }
+        }
+        .Isle { file } => {
+            let source = try { read_input_file(file)? } catch { e => return report_error(e.message) }
+            let blood_src = try {
+                compile_isle_source(file, source)?
+            } catch {
+                e => return report_error(e.message)
+            }
+            if write_stdout(blood_src) { 0u8 } else { 1u8 }
+        }
+        .ParityCorpus { dir, opt_level } => {
+            let report = run_parity_corpus(dir, opt_level)
+            let ok = report.ok
+            let text = encode_json_pretty(report)
+            let _ = write_stdout(text)
+            if ok { 0u8 } else { 1u8 }
+        }
+    }
+}
+
+/// Process entry point for `branelift-cli`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let cmd = try {
+        parse_args(args.view_of())?
+    } catch {
+        e => return report_error(e.message)
+    }
+    provide { std.Unsafe } {
+        provide { branelift_jit_mem.JitSys } {
+            dispatch_command(cmd)
+        }
+    }
+}

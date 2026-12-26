@@ -1,0 +1,489 @@
+/// Formatting, JSON encoding, file collection, value parsing, and live x86-64 JIT execution helpers.
+namespace branelift_cli
+
+/// Strips a single leading `%` from a CLIF function name when present.
+pub fn strip_leading_percent(name: str) -> str {
+    if name.starts_with("%") && name.len() > 1u64 {
+        let tail: view str = name[1u64..name.len()]
+        tail.to_owned()
+    } else {
+        name.clone()
+    }
+}
+
+/// Encodes `bytes` as a lowercase hexadecimal string without a `0x` prefix.
+pub fn bytes_to_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2u64)
+    for i in 0u64..bytes.len {
+        out.push_hex(bytes[i].to_u64(), 2u64, std.enc.Case.Lower)
+    }
+    out.into_str_lossy()
+}
+
+/// Formats a `DataValue` consistently with `cranelift-oracle` (`"i64:42"`, `"f64:3.5"`, etc.).
+pub fn format_data_value(val: branelift_interpreter.DataValue) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    match val {
+        .I8(v) => {
+            out.push_str("i8:")
+            out.push_i64(v.to_i64())
+        }
+        .I16(v) => {
+            out.push_str("i16:")
+            out.push_i64(v.to_i64())
+        }
+        .I32(v) => {
+            out.push_str("i32:")
+            out.push_i64(v.to_i64())
+        }
+        .I64(v) => {
+            out.push_str("i64:")
+            out.push_i64(v)
+        }
+        .I128 { lo, hi } => {
+            out.push_str("i128:0x")
+            out.push_hex(hi, 16u64, std.enc.Case.Lower)
+            out.push_hex(lo, 16u64, std.enc.Case.Lower)
+        }
+        .F32(bits) => {
+            out.push_str("f32:")
+            let s = std.text.show(std.f32.from_bits(bits))
+            out.push_str(s)
+        }
+        .F64(bits) => {
+            out.push_str("f64:")
+            let s = std.text.show(std.f64.from_bits(bits))
+            out.push_str(s)
+        }
+        .V128 { lo, hi } => {
+            out.push_str("v128:0x")
+            let raw = val.to_le_bytes()
+            out.push_str(bytes_to_hex(raw.view_of()))
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Formats the exact raw bit pattern of `val` as a lowercase hex string for bit-exact comparisons.
+pub fn format_data_value_bits(val: branelift_interpreter.DataValue) -> str {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_str("0x")
+    match val {
+        .I8(v) => out.push_hex(v.to_u8().to_u64(), 2u64, std.enc.Case.Lower)
+        .I16(v) => out.push_hex(v.to_u16().to_u64(), 4u64, std.enc.Case.Lower)
+        .I32(v) => out.push_hex(v.cast_unsigned().to_u64(), 8u64, std.enc.Case.Lower)
+        .I64(v) => out.push_hex(v.cast_unsigned(), 16u64, std.enc.Case.Lower)
+        .I128 { lo, hi } => {
+            out.push_hex(hi, 16u64, std.enc.Case.Lower)
+            out.push_hex(lo, 16u64, std.enc.Case.Lower)
+        }
+        .F32(bits) => out.push_hex(bits.to_u64(), 8u64, std.enc.Case.Lower)
+        .F64(bits) => out.push_hex(bits, 16u64, std.enc.Case.Lower)
+        .V128 { lo, hi } => {
+            out.push_hex(hi, 16u64, std.enc.Case.Lower)
+            out.push_hex(lo, 16u64, std.enc.Case.Lower)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Encodes `val` as pretty-printed 2-space indented JSON ending with a newline.
+pub fn encode_json_pretty<T: std.Json>(val: T) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    std.json.encode_pretty_into<T>(val, std.json.PrettyOptions { indent: 2u64, max_output: 0u64 }, mut out)
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+/// Returns `true` when `rel_path` or `source` marks the fixture as an expected parse/verify error.
+pub fn is_expected_invalid_file(rel_path: str, source: str) -> bool {
+    let leaf = file_basename(rel_path)
+    if leaf.starts_with("invalid_") || leaf.contains("verifier_negative") {
+        return true
+    }
+    let lines = source.lines()
+    for i in 0u64..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("; expect-error")
+            || t.starts_with(";; expect-error")
+            || t.starts_with("; expect-verify-error")
+            || t.starts_with(";; expect-verify-error")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts the final path component after `/` or `\`.
+pub fn file_basename(path: str) -> str {
+    let start: u64 = 0u64
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1u64
+        }
+    }
+    let tail: view str = path[start..path.len()]
+    tail.to_owned()
+}
+
+/// Normalizes Windows path separators `\` to POSIX `/` for stable cross-platform JSON keys.
+pub fn normalize_slashes(path: str) -> str {
+    path.replace("\\", "/")
+}
+
+/// Computes `path` relative to `base_dir` with forward slashes.
+pub fn relative_posix_path(base_dir: str, path: str) -> str {
+    let norm_base = normalize_slashes(base_dir)
+    let norm_path = normalize_slashes(path)
+    let prefix = if norm_base.ends_with("/") {
+        norm_base.clone()
+    } else {
+        let p = norm_base.clone()
+        p.push("/")
+        p
+    }
+    if norm_path.starts_with(prefix) && norm_path.len() > prefix.len() {
+        let tail: view str = norm_path[prefix.len()..norm_path.len()]
+        tail.to_owned()
+    } else {
+        norm_path
+    }
+}
+
+/// Recursively collects `.clif` files under `dir` into `out`.
+priv fn walk_clif_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { CliError } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail CliError.new("failed to list directory '$dir': ${e.kind}")
+    }
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        let child = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => walk_clif_dir(child, mut out)?
+            .File => {
+                if entry.name.ends_with(".clif") {
+                    out.push(move child)
+                }
+            }
+            .Symlink | .Other => {
+                if entry.name.ends_with(".clif") {
+                    out.push(move child)
+                }
+            }
+        }
+    }
+}
+
+/// Collects sorted `.clif` paths from either a single file or a directory tree.
+pub fn collect_clif_paths(path: str) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail CliError.new("failed to stat '$path': ${e.kind}")
+    }
+    let out: Vec<str> = Vec.new<str>()
+    match st.kind {
+        .Dir => {
+            walk_clif_dir(path, mut out)?
+            out.sort()
+        }
+        .File | .Symlink | .Other => {
+            out.push(path.clone())
+        }
+    }
+    out
+}
+
+/// Parses a single signed/hex integer or float token for `--args`, optionally with `type:value`.
+priv fn parse_single_cli_arg(
+    raw_item: str,
+    inferred_ty: branelift_ir.Type,
+) -> branelift_interpreter.DataValue fails { CliError } {
+    let item = raw_item.trim()
+    let ty = inferred_ty
+    let val_str = item.clone()
+
+    let colon: Option<u64> = try {
+        Option.Some(item.find(":")?)
+    } catch {
+        NotFound => Option.None
+    }
+    if colon is .Some(pos) {
+        let ty_part: view str = item[0u64..pos]
+        let val_part: view str = item[pos + 1u64..item.len()]
+        let .Some(parsed_ty) = branelift_ir.Type.from_name(ty_part.trim()) else {
+            fail CliError.new("unknown argument type '${ty_part.trim()}' in '$item'")
+        }
+        ty = parsed_ty
+        val_str = val_part.trim()
+    }
+
+    if ty == branelift_ir.F32 {
+        let v = try {
+            std.num.parse_f64(val_str)?
+        } catch {
+            std.Malformed => fail CliError.new("invalid f32 argument '$val_str'")
+        }
+        return branelift_interpreter.DataValue.f32(v.to_f32())
+    }
+    if ty == branelift_ir.F64 {
+        let v = try {
+            std.num.parse_f64(val_str)?
+        } catch {
+            std.Malformed => fail CliError.new("invalid f64 argument '$val_str'")
+        }
+        return branelift_interpreter.DataValue.f64(v)
+    }
+
+    let clean = val_str.replace("_", "")
+    let parsed_i64: i64 = if clean == "true" {
+        1i64
+    } else if clean == "false" {
+        0i64
+    } else {
+        let imm = try {
+            branelift_reader.parse_imm64(clean, branelift_reader.Location.new(1u32, 1u32))?
+        } catch {
+            e => fail CliError.new("invalid integer argument '$val_str': ${std.text.show(e)}")
+        }
+        imm.as_i64()
+    }
+
+    if ty == branelift_ir.I8 {
+        branelift_interpreter.DataValue.i8(parsed_i64.to_i8())
+    } else if ty == branelift_ir.I16 {
+        branelift_interpreter.DataValue.i16(parsed_i64.to_i16())
+    } else if ty == branelift_ir.I32 {
+        branelift_interpreter.DataValue.i32(parsed_i64.to_i32())
+    } else if ty == branelift_ir.I64 {
+        branelift_interpreter.DataValue.i64(parsed_i64)
+    } else {
+        fail CliError.new("unsupported CLI argument type '${ty.name()}'")
+    }
+}
+
+/// Parses comma-separated CLI `--args` (e.g. `"10,20"` or `"i64:10,i64:20"`) against `sig`.
+pub fn parse_cli_run_args(
+    args_raw: Option<str>,
+    sig: branelift_ir.Signature,
+) -> Vec<branelift_interpreter.DataValue> fails { CliError } {
+    let out: Vec<branelift_interpreter.DataValue> = Vec.new<branelift_interpreter.DataValue>()
+    let raw = match args_raw {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    if !raw.is_empty() {
+        let parts = raw.split(",")
+        for i in 0u64..parts.len() {
+            let trimmed = parts[i].trim()
+            if trimmed.is_empty() {
+                continue
+            }
+            let inferred = if out.len() < sig.params.len() {
+                sig.params[out.len()].value_type
+            } else {
+                branelift_ir.I64
+            }
+            out.push(parse_single_cli_arg(trimmed, inferred)?)
+        }
+    }
+    if out.len() != sig.params.len() {
+        fail CliError.new(
+            "argument count mismatch: expected ${sig.params.len()} argument(s), got ${out.len()}",
+        )
+    }
+    out
+}
+
+/// Returns `true` when this host CPU and OS support live x86-64 JIT execution via `branelift_jit_mem`.
+pub fn host_supports_live_x64() -> bool {
+    let cpu_ok = std.os.host_cpu() is .X86_64
+    let os_ok = match std.os.target() {
+        .Windows | .Linux => true
+        .MacOs | .Wasm => false
+    }
+    cpu_ok && os_ok
+}
+
+/// Supported live-execution C-ABI trampoline shapes backed by `branelift_jit_mem.CodeRegion`.
+@derive(Copy, Eq)
+pub enum NativeCallShape {
+    Int0ToI64,
+    Int1ToI64,
+    Int2ToI64,
+    Int3ToI64,
+    Int4ToI64,
+    F64x1ToF64,
+    F64x2ToF64,
+    F32x1ToF32,
+    F32x2ToF32,
+    Void0,
+}
+
+/// Classifies `sig` into a supported `NativeCallShape`, or returns `.None` if ineligible.
+pub fn classify_native_shape(sig: branelift_ir.Signature) -> Option<NativeCallShape> {
+    let n_params = sig.params.len()
+    let n_rets = sig.returns.len()
+    if n_rets == 0u64 && n_params == 0u64 {
+        return .Some(.Void0)
+    }
+    if n_rets != 1u64 {
+        return .None
+    }
+    let ret_ty = sig.returns[0].value_type
+    if ret_ty == branelift_ir.I64 && n_params <= 4u64 {
+        for i in 0u64..n_params {
+            if sig.params[i].value_type != branelift_ir.I64 {
+                return .None
+            }
+        }
+        return match n_params {
+            0u64 => .Some(.Int0ToI64)
+            1u64 => .Some(.Int1ToI64)
+            2u64 => .Some(.Int2ToI64)
+            3u64 => .Some(.Int3ToI64)
+            _ => .Some(.Int4ToI64)
+        }
+    }
+    if ret_ty == branelift_ir.F64 && (n_params == 1u64 || n_params == 2u64) {
+        for i in 0u64..n_params {
+            if sig.params[i].value_type != branelift_ir.F64 {
+                return .None
+            }
+        }
+        return if n_params == 1u64 { .Some(.F64x1ToF64) } else { .Some(.F64x2ToF64) }
+    }
+    if ret_ty == branelift_ir.F32 && (n_params == 1u64 || n_params == 2u64) {
+        for i in 0u64..n_params {
+            if sig.params[i].value_type != branelift_ir.F32 {
+                return .None
+            }
+        }
+        return if n_params == 1u64 { .Some(.F32x1ToF32) } else { .Some(.F32x2ToF32) }
+    }
+    .None
+}
+
+/// Extracts an `i64` from `v`, failing with `CliError` on type mismatch.
+priv fn expect_i64_arg(v: branelift_interpreter.DataValue) -> i64 fails { CliError } {
+    match v {
+        .I64(x) => x,
+        _ => fail CliError.new("expected i64 argument for native call"),
+    }
+}
+
+/// Extracts an `f64` from `v`, failing with `CliError` on type mismatch.
+priv fn expect_f64_arg(v: branelift_interpreter.DataValue) -> f64 fails { CliError } {
+    match v {
+        .F64(bits) => std.f64.from_bits(bits),
+        _ => fail CliError.new("expected f64 argument for native call"),
+    }
+}
+
+/// Extracts an `f32` from `v`, failing with `CliError` on type mismatch.
+priv fn expect_f32_arg(v: branelift_interpreter.DataValue) -> f32 fails { CliError } {
+    match v {
+        .F32(bits) => std.f32.from_bits(bits),
+        _ => fail CliError.new("expected f32 argument for native call"),
+    }
+}
+
+/// Invokes already-compiled host-ABI x86-64 machine code live on the CPU via `branelift_jit_mem`.
+pub fn invoke_compiled_x64(
+    bytes: [u8],
+    shape: NativeCallShape,
+    args: [branelift_interpreter.DataValue],
+) -> Option<branelift_interpreter.DataValue> needs { branelift_jit_mem.JitSys } fails { CliError } {
+    if !host_supports_live_x64() {
+        fail CliError.new("live x86-64 native execution is not supported on this host")
+    }
+    let code_reg = try {
+        branelift_jit_mem.CodeRegion.from_code(bytes)?
+    } catch {
+        e => fail CliError.new("JIT allocation failed: ${std.text.show(e)}")
+    }
+    defer branelift_jit_mem.CodeRegion.free(move code_reg)
+
+    match shape {
+        .Void0 => {
+            try { code_reg.call_0_void(0u64)? } catch {
+                e => fail CliError.new("JIT invoke failed: ${std.text.show(e)}")
+            }
+            .None
+        }
+        .Int0ToI64 => {
+            let v = try { code_reg.call_0_i64(0u64)? } catch {
+                e => fail CliError.new("JIT invoke failed: ${std.text.show(e)}")
+            }
+            .Some(branelift_interpreter.DataValue.i64(v))
+        }
+        .Int1ToI64 => {
+            let a0 = expect_i64_arg(args[0])?
+            let v = try { code_reg.call_1_i64(0u64, a0)? } catch {
+                e => fail CliError.new("JIT invoke failed: ${std.text.show(e)}")
+            }
+            .Some(branelift_interpreter.DataValue.i64(v))
+        }
+        .Int2ToI64 => {
+            let a0 = expect_i64_arg(args[0])?
+            let a1 = expect_i64_arg(args[1])?
+            let v = try { code_reg.call_2_i64(0u64, a0, a1)? } catch {
+                e => fail CliError.new("JIT invoke failed: ${std.text.show(e)}")
+            }
+            .Some(branelift_interpreter.DataValue.i64(v))
+        }
+        .Int3ToI64 => {
+            let a0 = expect_i64_arg(args[0])?
+            let a1 = expect_i64_arg(args[1])?
+            let a2 = expect_i64_arg(args[2])?
+            let v = try { code_reg.call_3_i64(0u64, a0, a1, a2)? } catch {
+                e => fail CliError.new("JIT invoke failed: ${std.text.show(e)}")
+            }
+            .Some(branelift_interpreter.DataValue.i64(v))
+        }
+        .Int4ToI64 => {
+            let a0 = expect_i64_arg(args[0])?
+            let a1 = expect_i64_arg(args[1])?
+            let a2 = expect_i64_arg(args[2])?
+            let a3 = expect_i64_arg(args[3])?
+            let v = try { code_reg.call_4_i64(0u64, a0, a1, a2, a3)? } catch {
+                e => fail CliError.new("JIT invoke failed: ${std.text.show(e)}")
+            }
+            .Some(branelift_interpreter.DataValue.i64(v))
+        }
+        .F64x1ToF64 => {
+            let a0 = expect_f64_arg(args[0])?
+            let v = try { code_reg.call_1_f64(0u64, a0)? } catch {
+                e => fail CliError.new("JIT invoke failed: ${std.text.show(e)}")
+            }
+            .Some(branelift_interpreter.DataValue.f64(v))
+        }
+        .F64x2ToF64 => {
+            let a0 = expect_f64_arg(args[0])?
+            let a1 = expect_f64_arg(args[1])?
+            let v = try { code_reg.call_2_f64(0u64, a0, a1)? } catch {
+                e => fail CliError.new("JIT invoke failed: ${std.text.show(e)}")
+            }
+            .Some(branelift_interpreter.DataValue.f64(v))
+        }
+        .F32x1ToF32 => {
+            let a0 = expect_f32_arg(args[0])?
+            let v = try { code_reg.call_1_f32(0u64, a0)? } catch {
+                e => fail CliError.new("JIT invoke failed: ${std.text.show(e)}")
+            }
+            .Some(branelift_interpreter.DataValue.f32(v))
+        }
+        .F32x2ToF32 => {
+            let a0 = expect_f32_arg(args[0])?
+            let a1 = expect_f32_arg(args[1])?
+            let v = try { code_reg.call_2_f32(0u64, a0, a1)? } catch {
+                e => fail CliError.new("JIT invoke failed: ${std.text.show(e)}")
+            }
+            .Some(branelift_interpreter.DataValue.f32(v))
+        }
+    }
+}

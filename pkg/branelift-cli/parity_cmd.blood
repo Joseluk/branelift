@@ -1,0 +1,468 @@
+/// Corpus parity runner (`parity-corpus`) executing parse, verify, pre/post-opt interpret,
+/// x86-64 and AArch64 compilation, and live x86-64 native CPU execution across a `.clif` directory.
+namespace branelift_cli
+
+/// Result of executing a single eligible `; run:` directive natively on the host x86-64 CPU.
+@derive(Eq, std.Json)
+pub struct LiveX64ResultEntry {
+    pub func: str
+    pub args: Vec<str>
+    pub value: str
+    pub value_bits: str
+    pub expected: str
+    pub expected_bits: str
+    pub matched: bool
+}
+
+/// Complete per-file parity report emitted inside `ParityCorpusReport`.
+@derive(Eq, std.Json)
+pub struct ParityFileReport {
+    pub file: str
+    pub expected_invalid: bool
+    pub ok: bool
+    pub num_functions: u64
+    pub parse_verify_ok: bool
+    pub pre_opt_interpret_ok: bool
+    pub post_opt_interpret_ok: bool
+    pub interpret_checks: u64
+    pub x86_64_compile_ok: bool
+    pub x86_64_code_bytes: u64
+    pub aarch64_compile_ok: bool
+    pub aarch64_code_bytes: u64
+    pub live_x86_64_executed: u64
+    pub live_x86_64_passed: u64
+    pub pre_opt_results: Vec<InterpretResultEntry>
+    pub post_opt_results: Vec<InterpretResultEntry>
+    pub live_x86_64_results: Vec<LiveX64ResultEntry>
+    pub errors: Vec<str>
+}
+
+/// Top-level JSON report emitted by `branelift-cli parity-corpus <dir>`.
+@derive(Eq, std.Json)
+pub struct ParityCorpusReport {
+    pub ok: bool
+    pub dir: str
+    pub opt_level: str
+    pub total_files: u64
+    pub valid_files: u64
+    pub expected_invalid_files: u64
+    pub total_valid_functions: u64
+    pub parse_verify_passed: u64
+    pub pre_opt_interpret_passed: u64
+    pub post_opt_interpret_passed: u64
+    pub interpret_total_checks: u64
+    pub x86_64_compile_passed: u64
+    pub aarch64_compile_passed: u64
+    pub expected_invalid_caught: u64
+    pub live_x86_64_executed: u64
+    pub live_x86_64_passed: u64
+    pub failures: Vec<str>
+    pub files: Vec<ParityFileReport>
+}
+
+/// Returns `true` if `rd_name` targets function `fname` (with or without leading `%`).
+priv fn directive_targets_function(rd_name: str, fname: str) -> bool {
+    if rd_name == "default" {
+        return true
+    }
+    if rd_name.starts_with("%") && rd_name.len() > 1u64 {
+        let tail: view str = rd_name[1u64..rd_name.len()]
+        tail == fname
+    } else {
+        rd_name == fname
+    }
+}
+
+/// Executes all eligible non-trapping `i64`/`f64`/`f32` `; run:` directives in `source`
+/// live on the host x86-64 CPU via `branelift_codegen_x64` + `branelift_jit_mem`.
+priv fn run_live_x64_directives(
+    source: str,
+    opt_level: branelift_ir.OptLevel,
+    mut errors: Vec<str>,
+) -> (Vec<LiveX64ResultEntry>, u64, u64) needs { branelift_jit_mem.JitSys } {
+    let out: Vec<LiveX64ResultEntry> = Vec.new<LiveX64ResultEntry>()
+    if !host_supports_live_x64() {
+        return (move out, 0u64, 0u64)
+    }
+
+    let tf = try {
+        branelift_reader.parse_test(source)?
+    } catch {
+        e => {
+            errors.push("live x64 parse error: ${std.text.show(e)}")
+            return (move out, 0u64, 0u64)
+        }
+    }
+
+    let flags = tf.flags.with_opt_level(opt_level)
+    let executed: u64 = 0u64
+    let passed: u64 = 0u64
+
+    for entry in move tf.functions {
+        let func = move entry.function
+        let fname = strip_leading_percent(std.text.show(func.name))
+        let rds = move entry.run_directives
+        if rds.is_empty() {
+            continue
+        }
+
+        let .Some(shape) = classify_native_shape(func.signature) else {
+            continue
+        }
+        if shape == NativeCallShape.Void0 {
+            continue
+        }
+
+        // Only execute functions whose signature matches eligible directives targeting this function.
+        let has_eligible = for di in 0u64..rds.len() {
+            let rd = rds[di]
+            if directive_targets_function(rd.func_name, fname)
+                && rd.expected is .Values(_)
+                && rd.comparison == branelift_reader.RunComparison.Equals
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_eligible {
+            continue
+        }
+
+        if opt_level != branelift_ir.OptLevel.None {
+            let opt_ok = try {
+                let _ = branelift_opt.optimize_function(mut func, flags)?
+                true
+            } catch {
+                verrs => {
+                    errors.push("live x64 optimize %$fname failed: ${std.text.show(verrs)}")
+                    false
+                }
+            }
+            if !opt_ok {
+                continue
+            }
+        }
+
+        func.signature.call_conv = branelift_codegen_x64.host_call_conv()
+        let compiled = try {
+            branelift_codegen_x64.compile_function(func, flags)?
+        } catch {
+            e => {
+                errors.push("live x64 compile %$fname failed: ${std.text.show(e)}")
+                continue
+            }
+        }
+        if !compiled.relocs.is_empty() {
+            continue
+        }
+
+        for di in 0u64..rds.len() {
+            let rd = rds[di]
+            if !directive_targets_function(rd.func_name, fname)
+                || rd.comparison != branelift_reader.RunComparison.Equals
+            {
+                continue
+            }
+            let .Values(exp_rvs) = rd.expected else {
+                continue
+            }
+            if exp_rvs.len() != 1u64 {
+                continue
+            }
+            let exp_dv = branelift_filetests.run_value_to_data_value(exp_rvs[0])
+            let arg_dvs: Vec<branelift_interpreter.DataValue> =
+                Vec.with_capacity<branelift_interpreter.DataValue>(rd.args.len())
+            let fargs: Vec<str> = Vec.with_capacity<str>(rd.args.len())
+            for ai in 0u64..rd.args.len() {
+                let dv = branelift_filetests.run_value_to_data_value(rd.args[ai])
+                fargs.push(format_data_value(dv))
+                arg_dvs.push(dv)
+            }
+
+            let invoked = try {
+                invoke_compiled_x64(compiled.bytes.view_of(), shape, arg_dvs.view_of())?
+            } catch {
+                e => {
+                    executed += 1u64
+                    errors.push("live x64 run %$fname failed: ${e.message}")
+                    continue
+                }
+            }
+            let .Some(actual_dv) = invoked else {
+                continue
+            }
+            executed += 1u64
+            let matched = actual_dv == exp_dv
+            if matched {
+                passed += 1u64
+            } else {
+                errors.push(
+                    "live x64 mismatch in %$fname(${std.text.join(fargs, ", ")}): expected ${format_data_value(exp_dv)} (${format_data_value_bits(exp_dv)}), got ${format_data_value(actual_dv)} (${format_data_value_bits(actual_dv)})",
+                )
+            }
+            out.push(LiveX64ResultEntry {
+                func: fname.clone(),
+                args: move fargs,
+                value: format_data_value(actual_dv),
+                value_bits: format_data_value_bits(actual_dv),
+                expected: format_data_value(exp_dv),
+                expected_bits: format_data_value_bits(exp_dv),
+                matched,
+            })
+        }
+    }
+
+    (move out, executed, passed)
+}
+
+/// Runs the full parity pipeline across every `.clif` fixture under `dir`.
+pub fn run_parity_corpus(
+    dir: str,
+    opt_level: branelift_ir.OptLevel,
+) -> ParityCorpusReport needs { std.sys.Fs, branelift_jit_mem.JitSys } {
+    let clif_paths = try {
+        collect_clif_paths(dir)?
+    } catch {
+        e => {
+            return ParityCorpusReport {
+                ok: false,
+                dir: normalize_slashes(dir),
+                opt_level: opt_level.name(),
+                total_files: 0u64,
+                valid_files: 0u64,
+                expected_invalid_files: 0u64,
+                total_valid_functions: 0u64,
+                parse_verify_passed: 0u64,
+                pre_opt_interpret_passed: 0u64,
+                post_opt_interpret_passed: 0u64,
+                interpret_total_checks: 0u64,
+                x86_64_compile_passed: 0u64,
+                aarch64_compile_passed: 0u64,
+                expected_invalid_caught: 0u64,
+                live_x86_64_executed: 0u64,
+                live_x86_64_passed: 0u64,
+                failures: [e.message.clone()],
+                files: Vec.new<ParityFileReport>(),
+            }
+        }
+    }
+
+    let valid_files: u64 = 0u64
+    let expected_invalid_files: u64 = 0u64
+    let total_valid_functions: u64 = 0u64
+    let parse_verify_passed: u64 = 0u64
+    let pre_opt_interpret_passed: u64 = 0u64
+    let post_opt_interpret_passed: u64 = 0u64
+    let interpret_total_checks: u64 = 0u64
+    let x86_64_compile_passed: u64 = 0u64
+    let aarch64_compile_passed: u64 = 0u64
+    let expected_invalid_caught: u64 = 0u64
+    let total_live_executed: u64 = 0u64
+    let total_live_passed: u64 = 0u64
+    let failures: Vec<str> = Vec.new<str>()
+    let file_reports: Vec<ParityFileReport> = Vec.with_capacity<ParityFileReport>(clif_paths.len())
+
+    for i in 0u64..clif_paths.len() {
+        let full_path = clif_paths[i]
+        let rel = relative_posix_path(dir, full_path)
+
+        let source = try {
+            std.sys.Fs.read_text(full_path)?
+        } catch {
+            e => {
+                let msg = "$rel: failed to read file"
+                let _ = e
+                failures.push(msg.clone())
+                file_reports.push(ParityFileReport {
+                    file: move rel,
+                    expected_invalid: false,
+                    ok: false,
+                    num_functions: 0u64,
+                    parse_verify_ok: false,
+                    pre_opt_interpret_ok: false,
+                    post_opt_interpret_ok: false,
+                    interpret_checks: 0u64,
+                    x86_64_compile_ok: false,
+                    x86_64_code_bytes: 0u64,
+                    aarch64_compile_ok: false,
+                    aarch64_code_bytes: 0u64,
+                    live_x86_64_executed: 0u64,
+                    live_x86_64_passed: 0u64,
+                    pre_opt_results: Vec.new<InterpretResultEntry>(),
+                    post_opt_results: Vec.new<InterpretResultEntry>(),
+                    live_x86_64_results: Vec.new<LiveX64ResultEntry>(),
+                    errors: [move msg],
+                })
+                continue
+            }
+        }
+
+        let expected_invalid = is_expected_invalid_file(rel, source)
+        let pv_res: Result<u64, CliError> = try {
+            verify_source(source)?
+        }
+
+        if expected_invalid {
+            expected_invalid_files += 1u64
+            let caught = pv_res.is_err()
+            let file_errors: Vec<str> = Vec.new<str>()
+            if caught {
+                expected_invalid_caught += 1u64
+                if pv_res is .Err(err) {
+                    file_errors.push(err.message.clone())
+                }
+            } else {
+                let msg = "$rel: expected parse/verifier error, but succeeded"
+                file_errors.push(msg.clone())
+                failures.push(move msg)
+            }
+            let n_funcs = match pv_res {
+                .Ok(n) => n,
+                .Err(_) => 0u64,
+            }
+            file_reports.push(ParityFileReport {
+                file: move rel,
+                expected_invalid: true,
+                ok: caught,
+                num_functions: n_funcs,
+                parse_verify_ok: !caught,
+                pre_opt_interpret_ok: false,
+                post_opt_interpret_ok: false,
+                interpret_checks: 0u64,
+                x86_64_compile_ok: false,
+                x86_64_code_bytes: 0u64,
+                aarch64_compile_ok: false,
+                aarch64_code_bytes: 0u64,
+                live_x86_64_executed: 0u64,
+                live_x86_64_passed: 0u64,
+                pre_opt_results: Vec.new<InterpretResultEntry>(),
+                post_opt_results: Vec.new<InterpretResultEntry>(),
+                live_x86_64_results: Vec.new<LiveX64ResultEntry>(),
+                errors: move file_errors,
+            })
+            continue
+        }
+
+        valid_files += 1u64
+        let file_errors: Vec<str> = Vec.new<str>()
+        let pv_ok = pv_res.is_ok()
+        let num_functions = match pv_res {
+            .Ok(n) => n,
+            .Err(err) => {
+                file_errors.push("parse/verify: ${err.message}")
+                0u64
+            }
+        }
+        total_valid_functions += num_functions
+        if pv_ok {
+            parse_verify_passed += 1u64
+        }
+
+        let pre_interp = evaluate_interpret_source(rel, source, branelift_ir.OptLevel.None)
+        let post_opt_lvl = if opt_level == branelift_ir.OptLevel.None {
+            branelift_ir.OptLevel.Speed
+        } else {
+            opt_level
+        }
+        let post_interp = evaluate_interpret_source(rel, source, post_opt_lvl)
+
+        let checks = pre_interp.results.len()
+        interpret_total_checks += checks
+        if pre_interp.ok {
+            pre_opt_interpret_passed += 1u64
+        } else {
+            for ei in 0u64..pre_interp.errors.len() {
+                file_errors.push("pre-opt interpret: ${pre_interp.errors[ei]}")
+            }
+        }
+        if post_interp.ok {
+            post_opt_interpret_passed += 1u64
+        } else {
+            for ei in 0u64..post_interp.errors.len() {
+                file_errors.push("post-opt interpret: ${post_interp.errors[ei]}")
+            }
+        }
+
+        let x64_comp = compile_source(source, TargetArch.X86_64, opt_level)
+        let x64_bytes: u64 = 0u64
+        for fi in 0u64..x64_comp.functions.len() {
+            x64_bytes += x64_comp.functions[fi].code_len
+        }
+        if x64_comp.ok {
+            x86_64_compile_passed += 1u64
+        } else {
+            for ei in 0u64..x64_comp.errors.len() {
+                file_errors.push("x86_64 compile: ${x64_comp.errors[ei]}")
+            }
+        }
+
+        let arm_comp = compile_source(source, TargetArch.Aarch64, opt_level)
+        let arm_bytes: u64 = 0u64
+        for fi in 0u64..arm_comp.functions.len() {
+            arm_bytes += arm_comp.functions[fi].code_len
+        }
+        if arm_comp.ok {
+            aarch64_compile_passed += 1u64
+        } else {
+            for ei in 0u64..arm_comp.errors.len() {
+                file_errors.push("aarch64 compile: ${arm_comp.errors[ei]}")
+            }
+        }
+
+        let live_tuple = run_live_x64_directives(source, opt_level, mut file_errors)
+        let live_results = move live_tuple.0
+        let live_exec = live_tuple.1
+        let live_pass = live_tuple.2
+        total_live_executed += live_exec
+        total_live_passed += live_pass
+        let live_ok = live_exec == live_pass
+
+        let file_ok = pv_ok && pre_interp.ok && post_interp.ok && x64_comp.ok && arm_comp.ok && live_ok
+        if !file_ok {
+            failures.push("$rel: ${std.text.join(file_errors, "; ")}")
+        }
+
+        file_reports.push(ParityFileReport {
+            file: move rel,
+            expected_invalid: false,
+            ok: file_ok,
+            num_functions,
+            parse_verify_ok: pv_ok,
+            pre_opt_interpret_ok: pre_interp.ok,
+            post_opt_interpret_ok: post_interp.ok,
+            interpret_checks: checks,
+            x86_64_compile_ok: x64_comp.ok,
+            x86_64_code_bytes: x64_bytes,
+            aarch64_compile_ok: arm_comp.ok,
+            aarch64_code_bytes: arm_bytes,
+            live_x86_64_executed: live_exec,
+            live_x86_64_passed: live_pass,
+            pre_opt_results: move pre_interp.results,
+            post_opt_results: move post_interp.results,
+            live_x86_64_results: move live_results,
+            errors: move file_errors,
+        })
+    }
+
+    ParityCorpusReport {
+        ok: failures.is_empty(),
+        dir: normalize_slashes(dir),
+        opt_level: opt_level.name(),
+        total_files: clif_paths.len(),
+        valid_files,
+        expected_invalid_files,
+        total_valid_functions,
+        parse_verify_passed,
+        pre_opt_interpret_passed,
+        post_opt_interpret_passed,
+        interpret_total_checks,
+        x86_64_compile_passed,
+        aarch64_compile_passed,
+        expected_invalid_caught,
+        live_x86_64_executed: total_live_executed,
+        live_x86_64_passed: total_live_passed,
+        failures: move failures,
+        files: move file_reports,
+    }
+}

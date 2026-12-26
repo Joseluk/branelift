@@ -1,0 +1,422 @@
+/// Native code compilation (`compile`), object-file emission (`emit-obj`), and live x86-64 execution (`run`).
+namespace branelift_cli
+
+/// Relocation entry in `CompileFunctionReport`.
+@derive(Eq, std.Json)
+pub struct CompileRelocReport {
+    pub offset: u32
+    pub kind: str
+    pub target: str
+    pub addend: i64
+}
+
+/// Trap-site entry in `CompileFunctionReport`.
+@derive(Eq, std.Json)
+pub struct CompileTrapReport {
+    pub offset: u32
+    pub code: str
+}
+
+/// Per-function compilation artifact summary emitted by `branelift-cli compile`.
+@derive(Eq, std.Json)
+pub struct CompileFunctionReport {
+    pub name: str
+    pub code_hex: str
+    pub code_len: u64
+    pub reloc_count: u64
+    pub relocs: Vec<CompileRelocReport>
+    pub trap_count: u64
+    pub traps: Vec<CompileTrapReport>
+    pub stack_frame_size: u32
+}
+
+/// Top-level compilation report emitted by `branelift-cli compile --json`.
+@derive(Eq, std.Json)
+pub struct CompileJsonReport {
+    pub ok: bool
+    pub target: str
+    pub opt_level: str
+    pub functions: Vec<CompileFunctionReport>
+    pub errors: Vec<str>
+}
+
+/// Summary of an emitted relocatable object file returned by `emit_object_bytes`.
+@derive(Copy, Eq)
+pub struct ObjectEmitSummary {
+    pub format: branelift_objfmt.BinaryFormat
+    pub arch: branelift_objfmt.Architecture
+    pub functions: u64
+    pub byte_size: u64
+}
+
+/// Resolves an AArch64 numeric relocation symbol index back to a function external name when present.
+priv fn resolve_aarch64_symbol_name(func: branelift_ir.Function, sym_idx: u32) -> str {
+    if sym_idx.to_u64() < func.dfg.ext_funcs.len() {
+        let fref = branelift_ir.FuncRef.from_u32(sym_idx)
+        return std.text.show(func.dfg.ext_funcs.at(fref).name)
+    }
+    "sym$sym_idx"
+}
+
+/// Compiles every function in `source` to `target` machine code at `opt_level`.
+pub fn compile_source(
+    source: str,
+    target: TargetArch,
+    opt_level: branelift_ir.OptLevel,
+) -> CompileJsonReport {
+    let tf = try {
+        branelift_reader.parse_test(source)?
+    } catch {
+        e => {
+            return CompileJsonReport {
+                ok: false,
+                target: target.name(),
+                opt_level: opt_level.name(),
+                functions: Vec.new<CompileFunctionReport>(),
+                errors: ["parse error: ${std.text.show(e)}"],
+            }
+        }
+    }
+
+    let flags = tf.flags.with_opt_level(opt_level)
+    let compiled_fns: Vec<CompileFunctionReport> = Vec.with_capacity<CompileFunctionReport>(tf.functions.len())
+    let errors: Vec<str> = Vec.new<str>()
+
+    for entry in move tf.functions {
+        let func = move entry.function
+        let fname = std.text.show(func.name)
+        try {
+            branelift_opt.verify_function(func, flags)?
+        } catch {
+            verrs => {
+                errors.push("$fname: verify failed: ${std.text.show(verrs)}")
+                continue
+            }
+        }
+        if opt_level != branelift_ir.OptLevel.None {
+            try {
+                let _ = branelift_opt.optimize_function(mut func, flags)?
+            } catch {
+                verrs => {
+                    errors.push("$fname: optimize failed: ${std.text.show(verrs)}")
+                    continue
+                }
+            }
+        }
+
+        match target {
+            .X86_64 => {
+                let compiled = try {
+                    branelift_codegen_x64.compile_function(func, flags)?
+                } catch {
+                    err => {
+                        errors.push("$fname: x86_64 codegen failed: ${std.text.show(err)}")
+                        continue
+                    }
+                }
+                let relocs: Vec<CompileRelocReport> = Vec.with_capacity<CompileRelocReport>(compiled.relocs.len())
+                for ri in 0u64..compiled.relocs.len() {
+                    let r = compiled.relocs[ri]
+                    relocs.push(CompileRelocReport {
+                        offset: r.offset,
+                        kind: std.text.show(r.kind),
+                        target: std.text.show(r.target),
+                        addend: r.addend,
+                    })
+                }
+                let traps: Vec<CompileTrapReport> = Vec.with_capacity<CompileTrapReport>(compiled.traps.len())
+                for ti in 0u64..compiled.traps.len() {
+                    let t = compiled.traps[ti]
+                    traps.push(CompileTrapReport {
+                        offset: t.offset,
+                        code: t.code.name(),
+                    })
+                }
+                let code_len = compiled.bytes.len()
+                let code_hex = bytes_to_hex(compiled.bytes.view_of())
+                compiled_fns.push(CompileFunctionReport {
+                    name: move fname,
+                    code_hex: move code_hex,
+                    code_len,
+                    reloc_count: relocs.len(),
+                    relocs: move relocs,
+                    trap_count: traps.len(),
+                    traps: move traps,
+                    stack_frame_size: compiled.stack_frame_size,
+                })
+            }
+            .Aarch64 => {
+                let compiled = try {
+                    branelift_codegen_aarch64.compile_function(func, flags)?
+                } catch {
+                    err => {
+                        errors.push("$fname: aarch64 codegen failed: ${std.text.show(err)}")
+                        continue
+                    }
+                }
+                let relocs: Vec<CompileRelocReport> = Vec.with_capacity<CompileRelocReport>(compiled.relocs.len())
+                for ri in 0u64..compiled.relocs.len() {
+                    let r = compiled.relocs[ri]
+                    let target_name = resolve_aarch64_symbol_name(func, r.symbol)
+                    relocs.push(CompileRelocReport {
+                        offset: r.offset,
+                        kind: std.text.show(r.kind),
+                        target: move target_name,
+                        addend: r.addend,
+                    })
+                }
+                let traps: Vec<CompileTrapReport> = Vec.with_capacity<CompileTrapReport>(compiled.traps.len())
+                for ti in 0u64..compiled.traps.len() {
+                    let t = compiled.traps[ti]
+                    traps.push(CompileTrapReport {
+                        offset: t.offset,
+                        code: t.code.name(),
+                    })
+                }
+                let code_len = compiled.bytes.len()
+                let code_hex = bytes_to_hex(compiled.bytes.view_of())
+                compiled_fns.push(CompileFunctionReport {
+                    name: move fname,
+                    code_hex: move code_hex,
+                    code_len,
+                    reloc_count: relocs.len(),
+                    relocs: move relocs,
+                    trap_count: traps.len(),
+                    traps: move traps,
+                    stack_frame_size: compiled.frame_size,
+                })
+            }
+        }
+    }
+
+    CompileJsonReport {
+        ok: errors.is_empty(),
+        target: target.name(),
+        opt_level: opt_level.name(),
+        functions: move compiled_fns,
+        errors: move errors,
+    }
+}
+
+/// Looks up an existing symbol by `name` in `sym_map`, or defines a new undefined external import.
+priv fn intern_object_symbol(
+    mut obj: branelift_objfmt.ObjectFile,
+    mut sym_map: Map<str, branelift_objfmt.SymbolId>,
+    name: str,
+) -> branelift_objfmt.SymbolId {
+    if sym_map.lookup(name) is .Some(existing) {
+        return existing
+    }
+    let sid = obj.add_symbol(branelift_objfmt.Symbol {
+        name: name.clone(),
+        kind: branelift_objfmt.SymbolKind.Text,
+        scope: branelift_objfmt.SymbolScope.Global,
+        section: .None,
+        offset: 0u64,
+        size: 0u64,
+    })
+    sym_map.insert(name.clone(), sid)
+    sid
+}
+
+/// Compiles all functions in `source` and emits a relocatable ELF64 / PE-COFF / Mach-O 64 object file.
+pub fn emit_object_bytes(
+    source: str,
+    target_triple_str: str,
+    opt_level: branelift_ir.OptLevel,
+) -> (Vec<u8>, ObjectEmitSummary) fails { CliError } {
+    let triple = try {
+        branelift_native.parse_triple(target_triple_str)?
+    } catch {
+        e => fail CliError.new("invalid target triple: ${std.text.show(e)}")
+    }
+    let flags = branelift_ir.Flags.default().with_opt_level(opt_level)
+    let cfg = try {
+        branelift_native.config_for_triple(triple, flags)?
+    } catch {
+        e => fail CliError.new("unsupported target configuration: ${std.text.show(e)}")
+    }
+
+    let tf = try {
+        branelift_reader.parse_test(source)?
+    } catch {
+        e => fail CliError.new("parse error: ${std.text.show(e)}")
+    }
+
+    let obj = branelift_objfmt.ObjectFile.new(cfg.object_format, cfg.object_arch)
+    let text_sec = obj.standard_section(branelift_objfmt.SectionKind.Text)
+    let sym_map: Map<str, branelift_objfmt.SymbolId> = Map.new<str, branelift_objfmt.SymbolId>()
+    let pending_relocs: Vec<(u64, branelift_objfmt.RelocKind, str, i64)> =
+        Vec.new<(u64, branelift_objfmt.RelocKind, str, i64)>()
+    let fn_count: u64 = 0u64
+
+    for entry in move tf.functions {
+        let func = move entry.function
+        let raw_name = std.text.show(func.name)
+        let sym_name = strip_leading_percent(raw_name)
+        func.signature.call_conv = cfg.call_conv
+
+        try {
+            branelift_opt.verify_function(func, cfg.flags)?
+        } catch {
+            verrs => fail CliError.new("verify failed for $raw_name: ${std.text.show(verrs)}")
+        }
+        if opt_level != branelift_ir.OptLevel.None {
+            try {
+                let _ = branelift_opt.optimize_function(mut func, cfg.flags)?
+            } catch {
+                verrs => fail CliError.new("optimize failed for $raw_name: ${std.text.show(verrs)}")
+            }
+        }
+
+        match cfg.object_arch {
+            .X86_64 => {
+                let compiled = try {
+                    branelift_codegen_x64.compile_function(func, cfg.flags)?
+                } catch {
+                    err => fail CliError.new("x86_64 codegen failed for $raw_name: ${std.text.show(err)}")
+                }
+                let code_len = compiled.bytes.len()
+                let offset = obj.append_section_data(text_sec, compiled.bytes.view_of(), 16u64)
+                let sid = obj.add_symbol(branelift_objfmt.Symbol {
+                    name: sym_name.clone(),
+                    kind: branelift_objfmt.SymbolKind.Text,
+                    scope: branelift_objfmt.SymbolScope.Global,
+                    section: .Some(text_sec),
+                    offset,
+                    size: code_len,
+                })
+                sym_map.insert(sym_name.clone(), sid)
+                for ri in 0u64..compiled.relocs.len() {
+                    let r = compiled.relocs[ri]
+                    let kind = match r.kind {
+                        .CallRel32 => branelift_objfmt.RelocKind.X86_64CallRel32
+                        .PcRel32 => branelift_objfmt.RelocKind.X86_64PcRel32
+                        .Abs64 => branelift_objfmt.RelocKind.Abs64
+                    }
+                    let tgt = strip_leading_percent(std.text.show(r.target))
+                    pending_relocs.push((offset + r.offset.to_u64(), kind, move tgt, r.addend))
+                }
+            }
+            .Aarch64 => {
+                let compiled = try {
+                    branelift_codegen_aarch64.compile_function(func, cfg.flags)?
+                } catch {
+                    err => fail CliError.new("aarch64 codegen failed for $raw_name: ${std.text.show(err)}")
+                }
+                let code_len = compiled.bytes.len()
+                let offset = obj.append_section_data(text_sec, compiled.bytes.view_of(), 16u64)
+                let sid = obj.add_symbol(branelift_objfmt.Symbol {
+                    name: sym_name.clone(),
+                    kind: branelift_objfmt.SymbolKind.Text,
+                    scope: branelift_objfmt.SymbolScope.Global,
+                    section: .Some(text_sec),
+                    offset,
+                    size: code_len,
+                })
+                sym_map.insert(sym_name.clone(), sid)
+                for ri in 0u64..compiled.relocs.len() {
+                    let r = compiled.relocs[ri]
+                    let kind = match r.kind {
+                        .Call26 => branelift_objfmt.RelocKind.Aarch64Call26
+                        .Adrp21 => branelift_objfmt.RelocKind.Aarch64Adrp21
+                        .AddLo12 => branelift_objfmt.RelocKind.Aarch64AddLo12
+                        .Abs64 => branelift_objfmt.RelocKind.Abs64
+                    }
+                    let tgt = strip_leading_percent(resolve_aarch64_symbol_name(func, r.symbol))
+                    pending_relocs.push((offset + r.offset.to_u64(), kind, move tgt, r.addend))
+                }
+            }
+        }
+        fn_count += 1u64
+    }
+
+    for pi in 0u64..pending_relocs.len() {
+        let rel_offset = pending_relocs[pi].0
+        let rel_kind = pending_relocs[pi].1
+        let tgt_name = pending_relocs[pi].2
+        let rel_addend = pending_relocs[pi].3
+        let sid = intern_object_symbol(mut obj, mut sym_map, tgt_name)
+        try {
+            obj.add_relocation(
+                text_sec,
+                branelift_objfmt.Relocation {
+                    offset: rel_offset,
+                    symbol: sid,
+                    kind: rel_kind,
+                    addend: rel_addend,
+                },
+            )?
+        } catch {
+            e => fail CliError.new("object relocation error: ${std.text.show(e)}")
+        }
+    }
+
+    let bytes = try {
+        obj.emit()?
+    } catch {
+        e => fail CliError.new("object emit failed: ${std.text.show(e)}")
+    }
+    let summary = ObjectEmitSummary {
+        format: cfg.object_format,
+        arch: cfg.object_arch,
+        functions: fn_count,
+        byte_size: bytes.len(),
+    }
+    (move bytes, summary)
+}
+
+/// Compiles the named function in `source` to host x86-64 machine code and executes it live on the CPU.
+pub fn run_native_source(
+    source: str,
+    fn_name: str,
+    args_raw: Option<str>,
+) -> str needs { branelift_jit_mem.JitSys } fails { CliError } {
+    let tf = try {
+        branelift_reader.parse_test(source)?
+    } catch {
+        e => fail CliError.new("parse error: ${std.text.show(e)}")
+    }
+
+    let want = strip_leading_percent(fn_name)
+    let found: Option<branelift_ir.Function> = .None
+    for entry in move tf.functions {
+        let fname = strip_leading_percent(std.text.show(entry.function.name))
+        if fname == want && found.is_none() {
+            found = .Some(move entry.function)
+        }
+    }
+    let .Some(func) = found else {
+        fail CliError.new("function '%$want' not found")
+    }
+
+    let flags = tf.flags.with_opt_level(branelift_ir.OptLevel.Speed)
+    try {
+        branelift_opt.verify_function(func, flags)?
+        let _ = branelift_opt.optimize_function(mut func, flags)?
+        branelift_opt.verify_function(func, flags)?
+    } catch {
+        verrs => fail CliError.new("verification/optimization failed for %$want: ${std.text.show(verrs)}")
+    }
+
+    let .Some(shape) = classify_native_shape(func.signature) else {
+        fail CliError.new("function '%$want' signature is not supported for direct live x86-64 invocation")
+    }
+    let args = parse_cli_run_args(args_raw, func.signature)?
+    func.signature.call_conv = branelift_codegen_x64.host_call_conv()
+
+    let compiled = try {
+        branelift_codegen_x64.compile_function(func, flags)?
+    } catch {
+        err => fail CliError.new("x86_64 codegen failed for %$want: ${std.text.show(err)}")
+    }
+    if !compiled.relocs.is_empty() {
+        fail CliError.new("function '%$want' has unresolved external call relocations")
+    }
+
+    let result = invoke_compiled_x64(compiled.bytes.view_of(), shape, args.view_of())?
+    match result {
+        .Some(dv) => format_data_value(dv)
+        .None => "()"
+    }
+}

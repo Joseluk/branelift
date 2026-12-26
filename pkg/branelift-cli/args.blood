@@ -1,0 +1,426 @@
+/// Command-line argument types, option parsers, and help text for `branelift-cli`.
+namespace branelift_cli
+
+/// Semantic version reported by `--version`.
+pub const CLI_VERSION: str = "0.1.0"
+
+/// Structured CLI error reported to stderr with a non-zero exit code.
+@derive(Eq)
+pub struct CliError {
+    pub message: str
+}
+
+/// Constructs a `CliError` from `message`.
+pub fn CliError.new(move message: str) -> CliError {
+    CliError { message: move message }
+}
+
+impl Show for CliError {
+    fn show(x: Self, mut s: str) {
+        s.push(x.message)
+    }
+}
+
+/// Target ISA architecture selectable via `--target`.
+@derive(Copy, Eq, Hash, Ord)
+pub enum TargetArch {
+    X86_64,
+    Aarch64,
+}
+
+/// Returns the canonical architecture name for `arch`.
+pub fn TargetArch.name(arch: TargetArch) -> str {
+    match arch {
+        .X86_64 => "x86_64",
+        .Aarch64 => "aarch64",
+    }
+}
+
+impl Show for TargetArch {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+/// Parsed `branelift-cli` subcommand and its validated options.
+@derive(Eq)
+pub enum Command {
+    Verify { pub file: str },
+    Cat { pub file: str },
+    Opt { pub file: str, pub opt_level: branelift_ir.OptLevel },
+    PrintCfg { pub file: str },
+    Interpret { pub file: str, pub json: bool },
+    Test { pub path: str },
+    Compile {
+        pub file: str
+        pub target: TargetArch
+        pub opt_level: branelift_ir.OptLevel
+        pub json: bool
+    },
+    Run {
+        pub file: str
+        pub fn_name: str
+        pub args_raw: Option<str>
+    },
+    EmitObj {
+        pub file: str
+        pub target: str
+        pub output: str
+        pub opt_level: branelift_ir.OptLevel
+    },
+    Isle { pub file: str },
+    ParityCorpus { pub dir: str, pub opt_level: branelift_ir.OptLevel },
+    Help,
+    Version,
+}
+
+/// Parses an optimization level string (`none`, `speed`, or `speed_and_size`).
+pub fn parse_opt_level(raw: str) -> branelift_ir.OptLevel fails { CliError } {
+    if raw == "none" {
+        branelift_ir.OptLevel.None
+    } else if raw == "speed" {
+        branelift_ir.OptLevel.Speed
+    } else if raw == "speed_and_size" {
+        branelift_ir.OptLevel.SpeedAndSize
+    } else {
+        fail CliError.new("invalid --opt value '$raw' (expected none, speed, or speed_and_size)")
+    }
+}
+
+/// Parses a `--target` architecture string (`x86_64`, `x64`, `aarch64`, `arm64`, or triple prefix).
+pub fn parse_target_arch(raw: str) -> TargetArch fails { CliError } {
+    if raw == "x86_64" || raw == "x64" || raw == "amd64" || raw.starts_with("x86_64-") {
+        TargetArch.X86_64
+    } else if raw == "aarch64" || raw == "arm64" || raw.starts_with("aarch64-") {
+        TargetArch.Aarch64
+    } else {
+        fail CliError.new("unsupported --target '$raw' (expected x86_64 or aarch64)")
+    }
+}
+
+/// Reads the next argument value for `flag` at index `idx + 1`, failing if missing.
+priv fn require_flag_value(args: [str], idx: u64, flag: str) -> str fails { CliError } {
+    if idx + 1u64 >= args.len {
+        fail CliError.new("missing value after '$flag'")
+    }
+    args[idx + 1u64].clone()
+}
+
+/// Parses a single positional path argument for simple subcommands like `verify` or `cat`.
+priv fn parse_single_file_arg(cmd_name: str, rest: [str]) -> str fails { CliError } {
+    let file: Option<str> = .None
+    for i in 0u64..rest.len {
+        let arg = rest[i]
+        if arg == "-h" || arg == "--help" {
+            fail CliError.new(usage_text())
+        }
+        if arg.starts_with("-") {
+            fail CliError.new("$cmd_name: unknown option '$arg'")
+        }
+        if file.is_some() {
+            fail CliError.new("$cmd_name: unexpected extra argument '$arg'")
+        }
+        file = .Some(arg.clone())
+    }
+    let .Some(path) = file else {
+        fail CliError.new("$cmd_name: missing required input path")
+    }
+    path
+}
+
+/// Parses `opt <file.clif> [--opt none|speed|speed_and_size]`.
+priv fn parse_opt_cmd(rest: [str]) -> Command fails { CliError } {
+    let file: Option<str> = .None
+    let opt_level = branelift_ir.OptLevel.Speed
+    let i: u64 = 0u64
+    while i < rest.len {
+        let arg = rest[i]
+        if arg == "--opt" {
+            let val = require_flag_value(rest, i, "--opt")?
+            opt_level = parse_opt_level(val)?
+            i += 2u64
+        } else if arg.starts_with("--opt=") {
+            let tail: view str = arg[6u64..arg.len()]
+            opt_level = parse_opt_level(tail.to_owned())?
+            i += 1u64
+        } else if arg.starts_with("-") {
+            fail CliError.new("opt: unknown option '$arg'")
+        } else {
+            if file.is_some() {
+                fail CliError.new("opt: unexpected extra argument '$arg'")
+            }
+            file = .Some(arg.clone())
+            i += 1u64
+        }
+    }
+    let .Some(path) = file else {
+        fail CliError.new("opt: missing required <file.clif>")
+    }
+    Command.Opt { file: move path, opt_level }
+}
+
+/// Parses `interpret <file.clif> [--json]`.
+priv fn parse_interpret_cmd(rest: [str]) -> Command fails { CliError } {
+    let file: Option<str> = .None
+    let json = false
+    for i in 0u64..rest.len {
+        let arg = rest[i]
+        if arg == "--json" {
+            json = true
+        } else if arg.starts_with("-") {
+            fail CliError.new("interpret: unknown option '$arg'")
+        } else {
+            if file.is_some() {
+                fail CliError.new("interpret: unexpected extra argument '$arg'")
+            }
+            file = .Some(arg.clone())
+        }
+    }
+    let .Some(path) = file else {
+        fail CliError.new("interpret: missing required <file.clif>")
+    }
+    Command.Interpret { file: move path, json }
+}
+
+/// Parses `compile <file.clif> [--target x86_64|aarch64] [--opt none|speed|speed_and_size] [--json]`.
+priv fn parse_compile_cmd(rest: [str]) -> Command fails { CliError } {
+    let file: Option<str> = .None
+    let target = TargetArch.X86_64
+    let opt_level = branelift_ir.OptLevel.Speed
+    let json = false
+    let i: u64 = 0u64
+    while i < rest.len {
+        let arg = rest[i]
+        if arg == "--target" {
+            let val = require_flag_value(rest, i, "--target")?
+            target = parse_target_arch(val)?
+            i += 2u64
+        } else if arg.starts_with("--target=") {
+            let tail: view str = arg[9u64..arg.len()]
+            target = parse_target_arch(tail.to_owned())?
+            i += 1u64
+        } else if arg == "--opt" {
+            let val = require_flag_value(rest, i, "--opt")?
+            opt_level = parse_opt_level(val)?
+            i += 2u64
+        } else if arg.starts_with("--opt=") {
+            let tail: view str = arg[6u64..arg.len()]
+            opt_level = parse_opt_level(tail.to_owned())?
+            i += 1u64
+        } else if arg == "--json" {
+            json = true
+            i += 1u64
+        } else if arg.starts_with("-") {
+            fail CliError.new("compile: unknown option '$arg'")
+        } else {
+            if file.is_some() {
+                fail CliError.new("compile: unexpected extra argument '$arg'")
+            }
+            file = .Some(arg.clone())
+            i += 1u64
+        }
+    }
+    let .Some(path) = file else {
+        fail CliError.new("compile: missing required <file.clif>")
+    }
+    Command.Compile { file: move path, target, opt_level, json }
+}
+
+/// Parses `run <file.clif> --fn <name> [--args "10,20"]`.
+priv fn parse_run_cmd(rest: [str]) -> Command fails { CliError } {
+    let file: Option<str> = .None
+    let fn_name: Option<str> = .None
+    let args_raw: Option<str> = .None
+    let i: u64 = 0u64
+    while i < rest.len {
+        let arg = rest[i]
+        if arg == "--fn" {
+            fn_name = .Some(require_flag_value(rest, i, "--fn")?)
+            i += 2u64
+        } else if arg.starts_with("--fn=") {
+            let tail: view str = arg[5u64..arg.len()]
+            fn_name = .Some(tail.to_owned())
+            i += 1u64
+        } else if arg == "--args" {
+            args_raw = .Some(require_flag_value(rest, i, "--args")?)
+            i += 2u64
+        } else if arg.starts_with("--args=") {
+            let tail: view str = arg[7u64..arg.len()]
+            args_raw = .Some(tail.to_owned())
+            i += 1u64
+        } else if arg.starts_with("-") {
+            fail CliError.new("run: unknown option '$arg'")
+        } else {
+            if file.is_some() {
+                fail CliError.new("run: unexpected extra argument '$arg'")
+            }
+            file = .Some(arg.clone())
+            i += 1u64
+        }
+    }
+    let .Some(path) = file else {
+        fail CliError.new("run: missing required <file.clif>")
+    }
+    let .Some(name) = fn_name else {
+        fail CliError.new("run: missing required --fn <name>")
+    }
+    Command.Run { file: move path, fn_name: move name, args_raw: move args_raw }
+}
+
+/// Parses `emit-obj <file.clif> --target <triple> -o <out.o> [--opt none|speed|speed_and_size]`.
+priv fn parse_emit_obj_cmd(rest: [str]) -> Command fails { CliError } {
+    let file: Option<str> = .None
+    let target: Option<str> = .None
+    let output: Option<str> = .None
+    let opt_level = branelift_ir.OptLevel.Speed
+    let i: u64 = 0u64
+    while i < rest.len {
+        let arg = rest[i]
+        if arg == "--target" {
+            target = .Some(require_flag_value(rest, i, "--target")?)
+            i += 2u64
+        } else if arg.starts_with("--target=") {
+            let tail: view str = arg[9u64..arg.len()]
+            target = .Some(tail.to_owned())
+            i += 1u64
+        } else if arg == "-o" || arg == "--output" {
+            output = .Some(require_flag_value(rest, i, arg)?)
+            i += 2u64
+        } else if arg.starts_with("--output=") {
+            let tail: view str = arg[9u64..arg.len()]
+            output = .Some(tail.to_owned())
+            i += 1u64
+        } else if arg == "--opt" {
+            let val = require_flag_value(rest, i, "--opt")?
+            opt_level = parse_opt_level(val)?
+            i += 2u64
+        } else if arg.starts_with("--opt=") {
+            let tail: view str = arg[6u64..arg.len()]
+            opt_level = parse_opt_level(tail.to_owned())?
+            i += 1u64
+        } else if arg.starts_with("-") {
+            fail CliError.new("emit-obj: unknown option '$arg'")
+        } else {
+            if file.is_some() {
+                fail CliError.new("emit-obj: unexpected extra argument '$arg'")
+            }
+            file = .Some(arg.clone())
+            i += 1u64
+        }
+    }
+    let .Some(path) = file else {
+        fail CliError.new("emit-obj: missing required <file.clif>")
+    }
+    let .Some(triple) = target else {
+        fail CliError.new("emit-obj: missing required --target <triple>")
+    }
+    let .Some(out_path) = output else {
+        fail CliError.new("emit-obj: missing required -o <out.o>")
+    }
+    Command.EmitObj {
+        file: move path,
+        target: move triple,
+        output: move out_path,
+        opt_level,
+    }
+}
+
+/// Parses `parity-corpus <dir> [--opt none|speed|speed_and_size]`.
+priv fn parse_parity_corpus_cmd(rest: [str]) -> Command fails { CliError } {
+    let dir: Option<str> = .None
+    let opt_level = branelift_ir.OptLevel.Speed
+    let i: u64 = 0u64
+    while i < rest.len {
+        let arg = rest[i]
+        if arg == "--opt" {
+            let val = require_flag_value(rest, i, "--opt")?
+            opt_level = parse_opt_level(val)?
+            i += 2u64
+        } else if arg.starts_with("--opt=") {
+            let tail: view str = arg[6u64..arg.len()]
+            opt_level = parse_opt_level(tail.to_owned())?
+            i += 1u64
+        } else if arg.starts_with("-") {
+            fail CliError.new("parity-corpus: unknown option '$arg'")
+        } else {
+            if dir.is_some() {
+                fail CliError.new("parity-corpus: unexpected extra argument '$arg'")
+            }
+            dir = .Some(arg.clone())
+            i += 1u64
+        }
+    }
+    let .Some(path) = dir else {
+        fail CliError.new("parity-corpus: missing required <dir>")
+    }
+    Command.ParityCorpus { dir: move path, opt_level }
+}
+
+/// Parses argv slice (excluding program name) into a validated `Command`.
+pub fn parse_args(args: [str]) -> Command fails { CliError } {
+    if args.len == 0u64 {
+        return Command.Help
+    }
+    let sub = args[0]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        return Command.Help
+    }
+    if sub == "-V" || sub == "--version" || sub == "version" {
+        return Command.Version
+    }
+
+    let rest = args[1u64..args.len]
+    if sub == "verify" {
+        Command.Verify { file: parse_single_file_arg("verify", rest)? }
+    } else if sub == "cat" || sub == "print" {
+        Command.Cat { file: parse_single_file_arg(sub, rest)? }
+    } else if sub == "opt" {
+        parse_opt_cmd(rest)?
+    } else if sub == "print-cfg" {
+        Command.PrintCfg { file: parse_single_file_arg("print-cfg", rest)? }
+    } else if sub == "interpret" {
+        parse_interpret_cmd(rest)?
+    } else if sub == "test" {
+        Command.Test { path: parse_single_file_arg("test", rest)? }
+    } else if sub == "compile" {
+        parse_compile_cmd(rest)?
+    } else if sub == "run" {
+        parse_run_cmd(rest)?
+    } else if sub == "emit-obj" {
+        parse_emit_obj_cmd(rest)?
+    } else if sub == "isle" {
+        Command.Isle { file: parse_single_file_arg("isle", rest)? }
+    } else if sub == "parity-corpus" {
+        parse_parity_corpus_cmd(rest)?
+    } else {
+        fail CliError.new("unknown subcommand '$sub' (run with --help for usage)")
+    }
+}
+
+/// Returns human-readable usage documentation for `branelift-cli`.
+pub fn usage_text() -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("branelift-cli ")
+    out.push_str(CLI_VERSION)
+    out.push_str(" - Cranelift-compatible CLIF IR compiler, interpreter, and parity tool\n\n")
+    out.push_str("USAGE:\n")
+    out.push_str("  branelift-cli <COMMAND> [OPTIONS]\n\n")
+    out.push_str("COMMANDS:\n")
+    out.push_str("  verify <file.clif>                               Parse and verify all functions\n")
+    out.push_str("  cat | print <file.clif>                          Parse and print canonical CLIF IR\n")
+    out.push_str("  opt <file.clif> [--opt none|speed|speed_and_size]\n")
+    out.push_str("                                                   Verify, optimize, re-verify, and print CLIF\n")
+    out.push_str("  print-cfg <file.clif>                            Print Graphviz DOT CFG for every function\n")
+    out.push_str("  interpret <file.clif> [--json]                   Execute all ; run:/; trap: directives\n")
+    out.push_str("  test <file.clif | dir>                           Run full branelift_filetests suite\n")
+    out.push_str("  compile <file.clif> [--target x86_64|aarch64] [--opt none|speed] [--json]\n")
+    out.push_str("                                                   Compile functions to native machine code\n")
+    out.push_str("  run <file.clif> --fn <name> [--args \"10,20\"]    Compile to host x86-64 and execute live\n")
+    out.push_str("  emit-obj <file.clif> --target <triple> -o <out.o>\n")
+    out.push_str("                                                   Emit an ELF64 / PE-COFF / Mach-O 64 object\n")
+    out.push_str("  isle <file.isle>                                 Compile an .isle file to Blood source\n")
+    out.push_str("  parity-corpus <dir>                              Run full Cranelift parity corpus report\n")
+    out.push_str("  --help, -h                                       Show this help text\n")
+    out.push_str("  --version, -V                                    Show version information\n")
+    out.into_str_lossy()
+}

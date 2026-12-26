@@ -1,0 +1,157 @@
+/// Unit tests for `branelift-cli` argument parsing and core command handlers.
+namespace branelift_cli
+
+priv const SAMPLE_ADD_CLIF: str = "function %add_i64(i64, i64) -> i64 {\nblock0(v0: i64, v1: i64):\n    v2 = iadd v0, v1\n    return v2\n}\n; run: %add_i64(17, 25) == 42\n; run: %add_i64(-10, 4) == -6\n"
+
+priv const SAMPLE_FOLD_CLIF: str = "function %fold_const(i64) -> i64 {\nblock0(v0: i64):\n    v1 = iconst.i64 20\n    v2 = iconst.i64 22\n    v3 = iadd v1, v2\n    v4 = iadd v0, v3\n    return v4\n}\n; run: %fold_const(8) == 50\n"
+
+priv const SAMPLE_TRAP_CLIF: str = "function %nonzero(i64) -> i64 {\nblock0(v0: i64):\n    trapz v0, user1\n    v1 = iconst.i64 1\n    v2 = iadd v0, v1\n    return v2\n}\n; run: %nonzero(41) == 42\n; trap: %nonzero(0)\n"
+
+priv const SAMPLE_INVALID_CLIF: str = "function %bad(i32, i64) -> i32 {\nblock0(v0: i32, v1: i64):\n    v2 = iadd v0, v1\n    return v2\n}\n"
+
+priv const SAMPLE_ISLE: str = "(type Expr (enum (Const (val i64)) (Add (a Expr) (b Expr))))\n(decl simplify (Expr) Expr)\n(rule (simplify (Expr.Const v)) (Expr.Const v))\n"
+
+test "cli arg parser handles all clif-util subcommands and options" {
+    assert parse_args([])? == Command.Help
+    assert parse_args(["--help"])? == Command.Help
+    assert parse_args(["-V"])? == Command.Version
+    assert parse_args(["verify", "a.clif"])? == Command.Verify { file: "a.clif" }
+    assert parse_args(["cat", "a.clif"])? == Command.Cat { file: "a.clif" }
+    assert parse_args(["print", "a.clif"])? == Command.Cat { file: "a.clif" }
+    assert parse_args(["opt", "a.clif", "--opt", "speed_and_size"])?
+        == Command.Opt { file: "a.clif", opt_level: branelift_ir.OptLevel.SpeedAndSize }
+    assert parse_args(["print-cfg", "a.clif"])? == Command.PrintCfg { file: "a.clif" }
+    assert parse_args(["interpret", "a.clif", "--json"])?
+        == Command.Interpret { file: "a.clif", json: true }
+    assert parse_args(["test", "fixtures"])? == Command.Test { path: "fixtures" }
+    assert parse_args(["compile", "a.clif", "--target", "aarch64", "--opt", "none", "--json"])?
+        == Command.Compile {
+            file: "a.clif",
+            target: TargetArch.Aarch64,
+            opt_level: branelift_ir.OptLevel.None,
+            json: true,
+        }
+    assert parse_args(["run", "a.clif", "--fn", "add_i64", "--args", "10,20"])?
+        == Command.Run { file: "a.clif", fn_name: "add_i64", args_raw: .Some("10,20") }
+    assert parse_args(["emit-obj", "a.clif", "--target", "x86_64-unknown-linux-gnu", "-o", "out.o"])?
+        == Command.EmitObj {
+            file: "a.clif",
+            target: "x86_64-unknown-linux-gnu",
+            output: "out.o",
+            opt_level: branelift_ir.OptLevel.Speed,
+        }
+    assert parse_args(["isle", "rules.isle"])? == Command.Isle { file: "rules.isle" }
+    assert parse_args(["parity-corpus", "tools/cranelift-oracle/fixtures"])?
+        == Command.ParityCorpus {
+            dir: "tools/cranelift-oracle/fixtures",
+            opt_level: branelift_ir.OptLevel.Speed,
+        }
+}
+
+test "cli arg parser rejects unknown subcommands and missing required flags" {
+    let bad_sub: Result<Command, CliError> = try { parse_args(["bogus"])? }
+    assert bad_sub.is_err()
+
+    let missing_file: Result<Command, CliError> = try { parse_args(["verify"])? }
+    assert missing_file.is_err()
+
+    let missing_fn: Result<Command, CliError> = try { parse_args(["run", "a.clif"])? }
+    assert missing_fn.is_err()
+
+    let missing_out: Result<Command, CliError> = try {
+        parse_args(["emit-obj", "a.clif", "--target", "x86_64-unknown-linux-gnu"])?
+    }
+    assert missing_out.is_err()
+
+    let bad_opt: Result<Command, CliError> = try {
+        parse_args(["opt", "a.clif", "--opt", "ludicrous"])?
+    }
+    assert bad_opt.is_err()
+
+    let bad_target: Result<Command, CliError> = try {
+        parse_args(["compile", "a.clif", "--target", "mips64"])?
+    }
+    assert bad_target.is_err()
+}
+
+test "cli verify cat opt and print-cfg handlers succeed on valid CLIF and reject invalid IR" {
+    assert verify_source(SAMPLE_ADD_CLIF)? == 1u64
+
+    let bad: Result<u64, CliError> = try { verify_source(SAMPLE_INVALID_CLIF)? }
+    assert bad.is_err()
+
+    let printed = cat_source(SAMPLE_ADD_CLIF)?
+    assert printed.contains("function %add_i64")
+    assert printed.contains("iadd")
+
+    let optimized = opt_source(SAMPLE_FOLD_CLIF, branelift_ir.OptLevel.Speed)?
+    assert optimized.contains("iconst.i64 42")
+
+    let cfg = print_cfg_source(SAMPLE_ADD_CLIF)?
+    assert cfg.starts_with("digraph \"")
+    assert cfg.contains("shape=record")
+}
+
+test "cli interpret handler evaluates run and trap directives and encodes JSON" {
+    let report = interpret_source("sample.clif", SAMPLE_TRAP_CLIF)
+    assert report.ok
+    assert report.functions == 1u64
+    assert report.checks_passed == 2u64
+    assert report.checks_failed == 0u64
+    assert report.results.len() == 2u64
+    assert report.results[0].func == "nonzero"
+    assert report.results[0].values == ["i64:42"]
+    assert report.results[0].trap.is_none()
+    assert report.results[1].trap == .Some("user1")
+    assert report.results[1].expected_trap == .Some(true)
+    assert report.results[1].matched == .Some(true)
+
+    let json = encode_json_pretty(report)
+    assert json.contains("\"checks_passed\": 2")
+    assert json.contains("\"trap\": \"user1\"")
+}
+
+test "cli compile and emit-obj handlers produce machine code and valid ELF COFF MachO headers" {
+    let x64_rep = compile_source(SAMPLE_ADD_CLIF, TargetArch.X86_64, branelift_ir.OptLevel.Speed)
+    assert x64_rep.ok
+    assert x64_rep.functions.len() == 1u64
+    assert x64_rep.functions[0].code_len > 0u64
+
+    let arm_rep = compile_source(SAMPLE_ADD_CLIF, TargetArch.Aarch64, branelift_ir.OptLevel.Speed)
+    assert arm_rep.ok
+    assert arm_rep.functions.len() == 1u64
+    assert arm_rep.functions[0].code_len > 0u64
+
+    let elf = emit_object_bytes(SAMPLE_ADD_CLIF, "x86_64-unknown-linux-gnu", branelift_ir.OptLevel.Speed)?
+    assert elf.1.format == branelift_objfmt.BinaryFormat.Elf64
+    assert elf.0.len() >= 64u64
+    assert elf.0[0] == 0x7Fu8 && elf.0[1] == 'E' && elf.0[2] == 'L' && elf.0[3] == 'F'
+
+    let coff = emit_object_bytes(SAMPLE_ADD_CLIF, "x86_64-pc-windows-msvc", branelift_ir.OptLevel.Speed)?
+    assert coff.1.format == branelift_objfmt.BinaryFormat.Coff
+    assert coff.0.len() >= 20u64
+
+    let macho = emit_object_bytes(SAMPLE_ADD_CLIF, "aarch64-apple-darwin", branelift_ir.OptLevel.Speed)?
+    assert macho.1.format == branelift_objfmt.BinaryFormat.MachO64
+    assert macho.0.len() >= 32u64
+}
+
+test "cli isle handler compiles ISLE source to Blood code" {
+    let blood_code = compile_isle_source("sample.isle", SAMPLE_ISLE)?
+    assert blood_code.contains("namespace isle_generated")
+    assert blood_code.contains("simplify")
+}
+
+test "cli run handler executes compiled x86-64 function live on host CPU" {
+    if !host_supports_live_x64() {
+        return
+    }
+    provide { std.Unsafe } {
+        provide { branelift_jit_mem.JitSys } {
+            let got = run_native_source(SAMPLE_ADD_CLIF, "add_i64", .Some("17,25"))?
+            assert got == "i64:42"
+            let got_neg = run_native_source(SAMPLE_ADD_CLIF, "%add_i64", .Some("i64:-10,i64:4"))?
+            assert got_neg == "i64:-6"
+        }
+    }
+}

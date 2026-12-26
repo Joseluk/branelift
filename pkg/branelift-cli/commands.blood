@@ -1,0 +1,395 @@
+/// Core IR inspection and interpretation command handlers (`verify`, `cat`, `opt`, `print-cfg`, `interpret`, `isle`).
+namespace branelift_cli
+
+/// Single evaluated `; run:` / `; trap:` / `; print:` directive result matching `cranelift-oracle`.
+@derive(Eq, std.Json)
+pub struct InterpretResultEntry {
+    pub func: str
+    pub args: Vec<str>
+    pub values: Vec<str>
+    pub value_bits: Vec<str>
+    pub trap: Option<str>
+    pub expected: Option<Vec<str>>
+    pub expected_trap: Option<bool>
+    pub matched: Option<bool>
+}
+
+/// Machine-readable report emitted by `branelift-cli interpret --json`.
+@derive(Eq, std.Json)
+pub struct InterpretJsonReport {
+    pub ok: bool
+    pub file: str
+    pub functions: u64
+    pub checks_passed: u64
+    pub checks_failed: u64
+    pub results: Vec<InterpretResultEntry>
+    pub errors: Vec<str>
+}
+
+/// Parses and verifies every function in `source`, returning the verified function count.
+pub fn verify_source(source: str) -> u64 fails { CliError } {
+    let tf = try {
+        branelift_reader.parse_test(source)?
+    } catch {
+        e => fail CliError.new("parse error: ${std.text.show(e)}")
+    }
+    let errors: Vec<str> = Vec.new<str>()
+    for i in 0u64..tf.functions.len() {
+        let func = tf.functions[i].function
+        let fname = std.text.show(func.name)
+        try {
+            branelift_opt.verify_function(func, tf.flags)?
+        } catch {
+            verrs => errors.push("$fname: ${std.text.show(verrs)}")
+        }
+    }
+    if !errors.is_empty() {
+        fail CliError.new(std.text.join(errors, "\n"))
+    }
+    tf.functions.len()
+}
+
+/// Parses `source` and prints canonical CLIF IR for every function.
+pub fn cat_source(source: str) -> str fails { CliError } {
+    let funcs = try {
+        branelift_reader.parse_functions(source)?
+    } catch {
+        e => fail CliError.new("parse error: ${std.text.show(e)}")
+    }
+    let out = std.bytes.Bytes.with_capacity(source.len() + 64u64)
+    for i in 0u64..funcs.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        branelift_ir.write_function_into(funcs[i], mut out)
+    }
+    out.into_str_lossy()
+}
+
+/// Parses, verifies, optimizes with `opt_level`, re-verifies, and prints optimized CLIF IR.
+pub fn opt_source(source: str, opt_level: branelift_ir.OptLevel) -> str fails { CliError } {
+    let tf = try {
+        branelift_reader.parse_test(source)?
+    } catch {
+        e => fail CliError.new("parse error: ${std.text.show(e)}")
+    }
+    let flags = tf.flags.with_opt_level(opt_level)
+    let out = std.bytes.Bytes.with_capacity(source.len() + 64u64)
+    let idx: u64 = 0u64
+    for entry in move tf.functions {
+        let func = move entry.function
+        let fname = std.text.show(func.name)
+        try {
+            branelift_opt.verify_function(func, flags)?
+        } catch {
+            verrs => fail CliError.new("pre-opt verification failed for $fname: ${std.text.show(verrs)}")
+        }
+        if opt_level != branelift_ir.OptLevel.None {
+            try {
+                let _ = branelift_opt.optimize_function(mut func, flags)?
+            } catch {
+                verrs => fail CliError.new("optimization failed for $fname: ${std.text.show(verrs)}")
+            }
+            try {
+                branelift_opt.verify_function(func, flags)?
+            } catch {
+                verrs => fail CliError.new("post-opt verification failed for $fname: ${std.text.show(verrs)}")
+            }
+        }
+        if idx > 0u64 {
+            out.push_byte('\n')
+        }
+        branelift_ir.write_function_into(func, mut out)
+        idx += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Parses `source` and returns concatenated Graphviz DOT CFGs for every function.
+pub fn print_cfg_source(source: str) -> str fails { CliError } {
+    let dots = try {
+        branelift_filetests.render_cfg_dot(source)?
+    } catch {
+        e => fail CliError.new("parse error: ${std.text.show(e)}")
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    for i in 0u64..dots.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        out.push_str(dots[i])
+    }
+    out.into_str_lossy()
+}
+
+/// Evaluates one `RunDirective` against `interp`, appending its result and any error diagnostics.
+priv fn evaluate_one_directive(
+    mut interp: branelift_interpreter.Interpreter,
+    target_raw: str,
+    rd: branelift_reader.RunDirective,
+    mut results: Vec<InterpretResultEntry>,
+    mut errors: Vec<str>,
+    mut checks_passed: u64,
+    mut checks_failed: u64,
+) {
+    let display_fn = strip_leading_percent(target_raw)
+    let arg_vals: Vec<branelift_interpreter.DataValue> =
+        Vec.with_capacity<branelift_interpreter.DataValue>(rd.args.len())
+    let formatted_args: Vec<str> = Vec.with_capacity<str>(rd.args.len())
+    for ai in 0u64..rd.args.len() {
+        let dv = branelift_filetests.run_value_to_data_value(rd.args[ai])
+        formatted_args.push(format_data_value(dv))
+        arg_vals.push(dv)
+    }
+
+    let cf = try {
+        interp.call_by_name(target_raw, arg_vals.view_of())?
+    } catch {
+        e => {
+            checks_failed += 1u64
+            errors.push("interpreter error in %$display_fn: ${std.text.show(e)}")
+            return
+        }
+    }
+
+    match rd.expected {
+        .Print => match cf {
+            .Return(vals) => {
+                checks_passed += 1u64
+                let fvals = [format_data_value(v) for v in vals]
+                let fbits = [format_data_value_bits(v) for v in vals]
+                results.push(InterpretResultEntry {
+                    func: move display_fn,
+                    args: move formatted_args,
+                    values: move fvals,
+                    value_bits: move fbits,
+                    trap: .None,
+                    expected: .None,
+                    expected_trap: .None,
+                    matched: .None,
+                })
+            }
+            .Trap(code) => {
+                checks_failed += 1u64
+                let tname = code.name()
+                errors.push("unexpected trap '$tname' in %$display_fn")
+                results.push(InterpretResultEntry {
+                    func: move display_fn,
+                    args: move formatted_args,
+                    values: Vec.new<str>(),
+                    value_bits: Vec.new<str>(),
+                    trap: .Some(move tname),
+                    expected: .None,
+                    expected_trap: .None,
+                    matched: .Some(false),
+                })
+            }
+        }
+        .Trap(exp_code) => match cf {
+            .Trap(actual_code) => {
+                let code_matches = match exp_code {
+                    .None => true,
+                    .Some(ec) => actual_code == ec,
+                }
+                let matched = match rd.comparison {
+                    .Equals => code_matches,
+                    .NotEquals => !code_matches,
+                }
+                let tname = actual_code.name()
+                if matched {
+                    checks_passed += 1u64
+                } else {
+                    checks_failed += 1u64
+                    errors.push("trap mismatch in %$display_fn: got '$tname'")
+                }
+                results.push(InterpretResultEntry {
+                    func: move display_fn,
+                    args: move formatted_args,
+                    values: Vec.new<str>(),
+                    value_bits: Vec.new<str>(),
+                    trap: .Some(move tname),
+                    expected: .None,
+                    expected_trap: .Some(true),
+                    matched: .Some(matched),
+                })
+            }
+            .Return(vals) => {
+                let fvals = [format_data_value(v) for v in vals]
+                let fbits = [format_data_value_bits(v) for v in vals]
+                let matched = rd.comparison == branelift_reader.RunComparison.NotEquals
+                if matched {
+                    checks_passed += 1u64
+                } else {
+                    checks_failed += 1u64
+                    errors.push("expected trap in %$display_fn, got return values")
+                }
+                results.push(InterpretResultEntry {
+                    func: move display_fn,
+                    args: move formatted_args,
+                    values: move fvals,
+                    value_bits: move fbits,
+                    trap: .None,
+                    expected: .None,
+                    expected_trap: .Some(true),
+                    matched: .Some(matched),
+                })
+            }
+        }
+        .Values(exp_rvs) => {
+            let exp_dvs = [branelift_filetests.run_value_to_data_value(rv) for rv in exp_rvs]
+            let fexp = [format_data_value(v) for v in exp_dvs]
+            match cf {
+                .Return(vals) => {
+                    let eq = vals == exp_dvs
+                    let matched = match rd.comparison {
+                        .Equals => eq,
+                        .NotEquals => !eq,
+                    }
+                    let fvals = [format_data_value(v) for v in vals]
+                    let fbits = [format_data_value_bits(v) for v in vals]
+                    if matched {
+                        checks_passed += 1u64
+                    } else {
+                        checks_failed += 1u64
+                        errors.push(
+                            "mismatch in %$display_fn(${std.text.join(formatted_args, ", ")}): expected [${std.text.join(fexp, ", ")}], got [${std.text.join(fvals, ", ")}]",
+                        )
+                    }
+                    results.push(InterpretResultEntry {
+                        func: move display_fn,
+                        args: move formatted_args,
+                        values: move fvals,
+                        value_bits: move fbits,
+                        trap: .None,
+                        expected: .Some(move fexp),
+                        expected_trap: .None,
+                        matched: .Some(matched),
+                    })
+                }
+                .Trap(code) => {
+                    checks_failed += 1u64
+                    let tname = code.name()
+                    errors.push("unexpected trap '$tname' in %$display_fn")
+                    results.push(InterpretResultEntry {
+                        func: move display_fn,
+                        args: move formatted_args,
+                        values: Vec.new<str>(),
+                        value_bits: Vec.new<str>(),
+                        trap: .Some(move tname),
+                        expected: .Some(move fexp),
+                        expected_trap: .None,
+                        matched: .Some(false),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates all `; run:`, `; trap:`, and `; print:` directives in `source` (optionally optimizing first).
+pub fn evaluate_interpret_source(
+    file_label: str,
+    source: str,
+    opt_level: branelift_ir.OptLevel,
+) -> InterpretJsonReport {
+    let tf = try {
+        branelift_reader.parse_test(source)?
+    } catch {
+        e => {
+            return InterpretJsonReport {
+                ok: false,
+                file: file_label.clone(),
+                functions: 0u64,
+                checks_passed: 0u64,
+                checks_failed: 0u64,
+                results: Vec.new<InterpretResultEntry>(),
+                errors: ["parse error: ${std.text.show(e)}"],
+            }
+        }
+    }
+
+    let fn_count = tf.functions.len()
+    let flags = tf.flags.with_opt_level(opt_level)
+    let errors: Vec<str> = Vec.new<str>()
+    let directives_by_fn: Vec<(str, Vec<branelift_reader.RunDirective>)> =
+        Vec.with_capacity<(str, Vec<branelift_reader.RunDirective>)>(fn_count)
+    let store = branelift_interpreter.FunctionStore.new()
+
+    for entry in move tf.functions {
+        let func = move entry.function
+        let fname = std.text.show(func.name)
+        try {
+            branelift_opt.verify_function(func, flags)?
+        } catch {
+            verrs => errors.push("verify $fname: ${std.text.show(verrs)}")
+        }
+        if opt_level != branelift_ir.OptLevel.None {
+            try {
+                let _ = branelift_opt.optimize_function(mut func, flags)?
+                branelift_opt.verify_function(func, flags)?
+            } catch {
+                verrs => errors.push("optimize $fname: ${std.text.show(verrs)}")
+            }
+        }
+        store.add(move func)
+        directives_by_fn.push((move fname, move entry.run_directives))
+    }
+
+    let interp = branelift_interpreter.Interpreter.new(move store)
+    let results: Vec<InterpretResultEntry> = Vec.new<InterpretResultEntry>()
+    let checks_passed: u64 = 0u64
+    let checks_failed: u64 = 0u64
+
+    for gi in 0u64..directives_by_fn.len() {
+        let rds = directives_by_fn[gi].1.view_of()
+        for di in 0u64..rds.len {
+            let rd = rds[di]
+            if rd.func_name == "default" {
+                evaluate_one_directive(
+                    mut interp,
+                    directives_by_fn[gi].0,
+                    rd,
+                    mut results,
+                    mut errors,
+                    mut checks_passed,
+                    mut checks_failed,
+                )
+            } else {
+                evaluate_one_directive(
+                    mut interp,
+                    rd.func_name,
+                    rd,
+                    mut results,
+                    mut errors,
+                    mut checks_passed,
+                    mut checks_failed,
+                )
+            }
+        }
+    }
+
+    InterpretJsonReport {
+        ok: errors.is_empty() && checks_failed == 0u64,
+        file: file_label.clone(),
+        functions: fn_count,
+        checks_passed,
+        checks_failed,
+        results: move results,
+        errors: move errors,
+    }
+}
+
+/// Runs all `; run:` / `; trap:` / `; print:` directives in `source` without optimization.
+pub fn interpret_source(file_label: str, source: str) -> InterpretJsonReport {
+    evaluate_interpret_source(file_label, source, branelift_ir.OptLevel.None)
+}
+
+/// Compiles a single `.isle` source string into generated Blood source code via `branelift_isle`.
+pub fn compile_isle_source(file_name: str, source: str) -> str fails { CliError } {
+    let inputs: Vec<(str, str)> = [(file_name.clone(), source.clone())]
+    try {
+        branelift_isle.compile_sources(inputs, branelift_isle.CodegenOptions.default())?
+    } catch {
+        e => fail CliError.new("ISLE compilation error: ${std.text.show(e)}")
+    }
+}
