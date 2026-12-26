@@ -1,0 +1,361 @@
+/// Spec-compliant Windows x64 and ARM64 PE/COFF relocatable `.obj` emitter.
+namespace branelift_objfmt
+
+// COFF machine types.
+priv const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+priv const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64u16
+
+// COFF structure sizes.
+priv const COFF_HDR_SIZE: u64 = 20u64
+priv const COFF_SHDR_SIZE: u64 = 40u64
+priv const COFF_RELOC_SIZE: u64 = 10u64
+priv const COFF_SYM_SIZE: u64 = 18u64
+
+// COFF section characteristics.
+priv const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020u32
+priv const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040u32
+priv const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080u32
+priv const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000u32
+priv const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000u32
+priv const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000u32
+
+// COFF symbol constants.
+priv const IMAGE_SYM_UNDEFINED: u16 = 0u16
+priv const IMAGE_SYM_DTYPE_FUNCTION: u16 = 0x0020u16
+priv const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2u8
+priv const IMAGE_SYM_CLASS_STATIC: u8 = 3u8
+
+// COFF AMD64 relocation types.
+priv const IMAGE_REL_AMD64_ADDR64: u16 = 0x0001u16
+priv const IMAGE_REL_AMD64_REL32: u16 = 0x0004u16
+
+// COFF ARM64 relocation types.
+priv const IMAGE_REL_ARM64_BRANCH26: u16 = 0x0003u16
+priv const IMAGE_REL_ARM64_PAGEBASE_REL21: u16 = 0x0004u16
+priv const IMAGE_REL_ARM64_PAGEOFFSET_12A: u16 = 0x0006u16
+priv const IMAGE_REL_ARM64_ADDR64: u16 = 0x000Eu16
+
+/// Precomputed layout metadata for a single COFF section.
+@derive(Copy)
+priv struct CoffSecLayout {
+    priv name_strtab_off: u32
+    priv raw_size: u32
+    priv raw_ptr: u32
+    priv reloc_ptr: u32
+    priv reloc_count: u16
+    priv characteristics: u32
+}
+
+/// Map `Architecture` to COFF `Machine`.
+priv fn coff_machine(arch: Architecture) -> u16 {
+    match arch {
+        .X86_64 => IMAGE_FILE_MACHINE_AMD64
+        .Aarch64 => IMAGE_FILE_MACHINE_ARM64
+    }
+}
+
+/// Compute COFF `IMAGE_SECTION_HEADER.Characteristics` from `kind` and `align`.
+priv fn coff_section_characteristics(kind: SectionKind, align: u64) -> u32 {
+    let base = match kind {
+        .Text => IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ
+        .Data => IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE
+        .ReadOnlyData => IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+        .UninitializedData => IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE
+    }
+    let pow = log2_align(align)
+    let clamped = if pow > 13u32 { 13u32 } else { pow }
+    let align_bits = (clamped + 1u32) << 20u32
+    base | align_bits
+}
+
+/// Map `(arch, RelocKind)` to the COFF relocation type constant.
+priv fn coff_reloc_type(arch: Architecture, kind: RelocKind) -> u16 fails { ObjError } {
+    match arch {
+        .X86_64 => match kind {
+            .X86_64CallRel32 => IMAGE_REL_AMD64_REL32
+            .X86_64PcRel32 => IMAGE_REL_AMD64_REL32
+            .Abs64 => IMAGE_REL_AMD64_ADDR64
+            .Aarch64Call26 => fail ObjError.UnsupportedReloc
+            .Aarch64Adrp21 => fail ObjError.UnsupportedReloc
+            .Aarch64AddLo12 => fail ObjError.UnsupportedReloc
+        }
+        .Aarch64 => match kind {
+            .Abs64 => IMAGE_REL_ARM64_ADDR64
+            .Aarch64Call26 => IMAGE_REL_ARM64_BRANCH26
+            .Aarch64Adrp21 => IMAGE_REL_ARM64_PAGEBASE_REL21
+            .Aarch64AddLo12 => IMAGE_REL_ARM64_PAGEOFFSET_12A
+            .X86_64CallRel32 => fail ObjError.UnsupportedReloc
+            .X86_64PcRel32 => fail ObjError.UnsupportedReloc
+        }
+    }
+}
+
+/// Append a NUL-terminated string to the COFF string table (which starts with a 4-byte size prefix)
+/// and return its offset (always >= 4).
+priv fn coff_strtab_add(mut strtab: std.bytes.Bytes, s: str) -> u32 fails { ObjError } {
+    let off = checked_u32(strtab.len())?
+    strtab.push_str(s)
+    strtab.push_byte(0u8)
+    off
+}
+
+/// Encode an 8-byte COFF section name field: inline if `<= 8` bytes, or `/<decimal_offset>` otherwise.
+priv fn push_coff_section_name(
+    mut out: std.bytes.Bytes,
+    name: str,
+    strtab_off: u32,
+) fails { ObjError } {
+    if name.len() <= 8u64 {
+        push_fixed_name(mut out, name, 8u64)
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    buf.push_byte(0x2Fu8) // '/'
+    buf.push_u64(strtab_off.to_u64())
+    if buf.len() > 8u64 {
+        fail ObjError.Overflow
+    }
+    out.push_bytes(buf)
+    if buf.len() < 8u64 {
+        push_zeros(mut out, 8u64 - buf.len())
+    }
+}
+
+/// Add a signed 32-bit delta to the little-endian `u32` at `at` inside `out` with two's-complement wrap.
+@overflow(wrap)
+priv fn patch_add_u32_le(mut out: std.bytes.Bytes, at: u64, delta: i32) {
+    let cur = std.bytes.load_u32_le(out.view_of(), at)
+    let next = cur + delta.to_u32()
+    out.put_u32_le(at, next)
+}
+
+/// Add a signed 64-bit delta to the little-endian `u64` at `at` inside `out` with two's-complement wrap.
+@overflow(wrap)
+priv fn patch_add_u64_le(mut out: std.bytes.Bytes, at: u64, delta: i64) {
+    let cur = std.bytes.load_u64_le(out.view_of(), at)
+    let next = cur + delta.to_u64()
+    out.put_u64_le(at, next)
+}
+
+/// Apply COFF implicit addend patching into the already-written section bytes starting at `sec_file_pos`.
+priv fn coff_apply_implicit_addend(
+    mut out: std.bytes.Bytes,
+    sec_file_pos: u64,
+    sec_len: u64,
+    reloc: Relocation,
+) fails { ObjError } {
+    match reloc.kind {
+        .X86_64CallRel32 => {
+            // ELF/Cranelift convention uses -4 for 4-byte RIP-relative call; COFF REL32 uses 0.
+            let adj = checked_i32(reloc.addend + 4i64)?
+            if adj != 0i32 && reloc.offset + 4u64 <= sec_len {
+                patch_add_u32_le(mut out, sec_file_pos + reloc.offset, adj)
+            }
+        }
+        .X86_64PcRel32 => {
+            let adj = checked_i32(reloc.addend + 4i64)?
+            if adj != 0i32 && reloc.offset + 4u64 <= sec_len {
+                patch_add_u32_le(mut out, sec_file_pos + reloc.offset, adj)
+            }
+        }
+        .Abs64 => {
+            if reloc.addend != 0i64 && reloc.offset + 8u64 <= sec_len {
+                patch_add_u64_le(mut out, sec_file_pos + reloc.offset, reloc.addend)
+            }
+        }
+        .Aarch64Call26 => {}
+        .Aarch64Adrp21 => {}
+        .Aarch64AddLo12 => {}
+    }
+}
+
+/// Emit `obj` as a Windows PE/COFF relocatable `.obj` file directly into `out`.
+priv fn emit_coff(obj: ObjectFile, mut out: std.bytes.Bytes) fails { ObjError } {
+    let base = out.len()
+    let sec_count = obj.sections.len()
+    let sym_count = obj.symbols.len()
+
+    // Validate section count (1-based i16 in COFF symbol table) and relocations.
+    if sec_count > 0x7FFEu64 {
+        fail ObjError.Overflow
+    }
+    let num_sections_u16 = checked_u16(sec_count)?
+    let num_symbols_u32 = checked_u32(sym_count)?
+
+    for i in 0..sec_count {
+        let rcount = obj.sections[i].relocs.len()
+        if rcount > 0u64 && obj.sections[i].kind == .UninitializedData {
+            fail ObjError.UnsupportedReloc
+        }
+        if rcount >= 0xFFFFu64 {
+            fail ObjError.Overflow
+        }
+        for j in 0..rcount {
+            let _ = coff_reloc_type(obj.arch, obj.sections[i].relocs[j].kind)?
+            let _ = checked_u32(obj.sections[i].relocs[j].offset)?
+        }
+    }
+
+    // Build COFF string table (starts with 4-byte total size placeholder).
+    let strtab = std.bytes.Bytes.with_capacity(64u64)
+    strtab.push_u32_le(4u32)
+
+    let sec_layouts = Vec.new<CoffSecLayout>()
+    for i in 0..sec_count {
+        let name_off = if obj.sections[i].name.len() > 8u64 {
+            coff_strtab_add(mut strtab, obj.sections[i].name)?
+        } else {
+            0u32
+        }
+        let raw_size_u64 = match obj.sections[i].kind {
+            .UninitializedData => obj.sections[i].bss_size
+            .Text => obj.sections[i].data.len()
+            .Data => obj.sections[i].data.len()
+            .ReadOnlyData => obj.sections[i].data.len()
+        }
+        let raw_size = checked_u32(raw_size_u64)?
+        let rcount_u16 = checked_u16(obj.sections[i].relocs.len())?
+        let chars = coff_section_characteristics(obj.sections[i].kind, obj.sections[i].align)
+        sec_layouts.push(CoffSecLayout {
+            name_strtab_off: name_off,
+            raw_size,
+            raw_ptr: 0u32,
+            reloc_ptr: 0u32,
+            reloc_count: rcount_u16,
+            characteristics: chars,
+        })
+    }
+
+    let sym_strtab_offs = Vec.new<u32>()
+    for i in 0..sym_count {
+        let soff = if obj.symbols[i].name.len() > 8u64 {
+            coff_strtab_add(mut strtab, obj.symbols[i].name)?
+        } else {
+            0u32
+        }
+        sym_strtab_offs.push(soff)
+    }
+
+    // Patch final COFF string table size in its 4-byte prefix.
+    let strtab_size = checked_u32(strtab.len())?
+    strtab.put_u32_le(0u64, strtab_size)
+
+    // Reserve space for COFF file header (20 bytes) + section headers (40 * sec_count bytes).
+    let headers_size = COFF_HDR_SIZE + sec_count * COFF_SHDR_SIZE
+    push_zeros(mut out, headers_size)
+
+    // Emit raw section data and per-section relocation tables.
+    for i in 0..sec_count {
+        let cur = sec_layouts[i]
+        let raw_ptr: u32 = 0u32
+        let reloc_ptr: u32 = 0u32
+
+        if obj.sections[i].kind != .UninitializedData && cur.raw_size > 0u32 {
+            let align = if obj.sections[i].align < 4u64 { 4u64 } else { obj.sections[i].align }
+            let off = pad_to_align(mut out, base, align)
+            raw_ptr = checked_u32(off)?
+            let sec_pos = base + off
+            let sec_len = obj.sections[i].data.len()
+            out.push_bytes(obj.sections[i].data)
+            let rcount = obj.sections[i].relocs.len()
+            for j in 0..rcount {
+                coff_apply_implicit_addend(mut out, sec_pos, sec_len, obj.sections[i].relocs[j])?
+            }
+        }
+
+        let rcount = obj.sections[i].relocs.len()
+        if rcount > 0u64 {
+            let roff = pad_to_align(mut out, base, 4u64)
+            reloc_ptr = checked_u32(roff)?
+            for j in 0..rcount {
+                let reloc = obj.sections[i].relocs[j]
+                let r_type = coff_reloc_type(obj.arch, reloc.kind)?
+                let vaddr = checked_u32(reloc.offset)?
+                out.push_u32_le(vaddr)
+                out.push_u32_le(reloc.symbol.raw)
+                out.push_u16_le(r_type)
+            }
+        }
+
+        sec_layouts[i] = CoffSecLayout {
+            name_strtab_off: cur.name_strtab_off,
+            raw_size: cur.raw_size,
+            raw_ptr,
+            reloc_ptr,
+            reloc_count: cur.reloc_count,
+            characteristics: cur.characteristics,
+        }
+    }
+
+    // Emit COFF symbol table (18 bytes per symbol) and string table.
+    let symtab_off_u64 = pad_to_align(mut out, base, 4u64)
+    let ptr_to_symtab = if sym_count > 0u64 || strtab.len() > 4u64 {
+        checked_u32(symtab_off_u64)?
+    } else {
+        0u32
+    }
+
+    for i in 0..sym_count {
+        let name = obj.symbols[i].name
+        if name.len() <= 8u64 {
+            push_fixed_name(mut out, name, 8u64)
+        } else {
+            out.push_u32_le(0u32)
+            out.push_u32_le(sym_strtab_offs[i])
+        }
+        let val = match obj.symbols[i].section {
+            .None => 0u32
+            .Some(_) => checked_u32(obj.symbols[i].offset)?
+        }
+        let sec_num = match obj.symbols[i].section {
+            .None => IMAGE_SYM_UNDEFINED
+            .Some(sid) => (sid.raw.to_u64() + 1u64).to_u16()
+        }
+        let sym_type = match obj.symbols[i].kind {
+            .Text => IMAGE_SYM_DTYPE_FUNCTION
+            .Data => 0u16
+            .Section => 0u16
+            .Unknown => 0u16
+        }
+        let storage_class = match obj.symbols[i].scope {
+            .Local => IMAGE_SYM_CLASS_STATIC
+            .Global => IMAGE_SYM_CLASS_EXTERNAL
+            .Weak => IMAGE_SYM_CLASS_EXTERNAL
+        }
+        out.push_u32_le(val)
+        out.push_u16_le(sec_num)
+        out.push_u16_le(sym_type)
+        out.push_byte(storage_class)
+        out.push_byte(0u8)
+    }
+
+    if sym_count > 0u64 || strtab.len() > 4u64 {
+        out.push_bytes(strtab)
+    }
+
+    // Build and patch COFF file header + section headers at `base`.
+    let hdrs = std.bytes.Bytes.with_capacity(headers_size)
+    hdrs.push_u16_le(coff_machine(obj.arch))
+    hdrs.push_u16_le(num_sections_u16)
+    hdrs.push_u32_le(0u32)
+    hdrs.push_u32_le(ptr_to_symtab)
+    hdrs.push_u32_le(num_symbols_u32)
+    hdrs.push_u16_le(0u16)
+    hdrs.push_u16_le(0u16)
+
+    for i in 0..sec_count {
+        let lay = sec_layouts[i]
+        push_coff_section_name(mut hdrs, obj.sections[i].name, lay.name_strtab_off)?
+        hdrs.push_u32_le(0u32)
+        hdrs.push_u32_le(0u32)
+        hdrs.push_u32_le(lay.raw_size)
+        hdrs.push_u32_le(lay.raw_ptr)
+        hdrs.push_u32_le(lay.reloc_ptr)
+        hdrs.push_u32_le(0u32)
+        hdrs.push_u16_le(lay.reloc_count)
+        hdrs.push_u16_le(0u16)
+        hdrs.push_u32_le(lay.characteristics)
+    }
+
+    out.copy_from_slice(base, hdrs.view_of(), 0u64, headers_size)
+}

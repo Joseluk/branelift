@@ -1,0 +1,8 @@
+/// `branelift-objfmt`: pure-Blood ELF64, PE/COFF, and Mach-O 64-bit relocatable object file writer for Branelift AOT.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_objfmt"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

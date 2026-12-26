@@ -1,0 +1,531 @@
+/// Structural parser and verifier unit tests for ELF64, PE/COFF, and Mach-O 64-bit emission.
+namespace branelift_objfmt
+
+/// Read a NUL-terminated UTF-8 string starting at `off` within `bytes[tbl_start..tbl_end]`.
+priv fn read_cstr(bytes: [u8], tbl_start: u64, tbl_end: u64, off: u64) -> str {
+    let start = tbl_start + off
+    assert start < tbl_end
+    let end = start
+    while end < tbl_end && bytes[end] != 0u8 {
+        end = end + 1u64
+    }
+    assert end < tbl_end
+    assert bytes[end] == 0u8
+    std.text.from_utf8_lossy(bytes[start..end])
+}
+
+/// Read a fixed-width NUL-padded ASCII field at `bytes[at..at + width]`.
+priv fn read_fixed_str(bytes: [u8], at: u64, width: u64) -> str {
+    let end = at
+    let limit = at + width
+    while end < limit && bytes[end] != 0u8 {
+        end = end + 1u64
+    }
+    std.text.from_utf8_lossy(bytes[at..end])
+}
+
+/// Check if an `ObjectFile.emit` call fails with `want`.
+priv fn assert_emit_fails(obj: ObjectFile, want: ObjError) {
+    let res = try obj.emit()
+    match res {
+        .Ok(_) => assert false
+        .Err(err) => assert err == want
+    }
+}
+
+/// Build a realistic multi-function x86-64 object with `.text`, `.rodata`, `.data`, `.bss`,
+/// local/global/weak/external symbols, and call/PC-relative/absolute relocations.
+priv fn build_sample_x86_64(format: BinaryFormat) -> ObjectFile {
+    let obj = ObjectFile.new(format, .X86_64)
+    let text = obj.standard_section(.Text)
+    let rodata = obj.standard_section(.ReadOnlyData)
+    let data = obj.standard_section(.Data)
+    let bss = obj.standard_section(.UninitializedData)
+
+    // Local helper function at offset 0: mov eax, 42; ret
+    let helper_off = obj.append_section_data(text, [
+        0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8,
+        0xC3u8,
+    ], 16u64)
+    assert helper_off == 0u64
+
+    // Global `main` aligned to 16 bytes:
+    //   lea rdi, [rip + disp32]  (48 8D 3D 00 00 00 00) -> reloc at +3
+    //   call puts                (E8 00 00 00 00)       -> reloc at +8
+    //   call helper              (E8 00 00 00 00)       -> reloc at +13
+    //   ret                      (C3)
+    let main_off = obj.append_section_data(text, [
+        0x48u8, 0x8Du8, 0x3Du8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xC3u8,
+    ], 16u64)
+    assert main_off == 16u64
+
+    // Weak fallback function aligned to 16 bytes: xor eax, eax; ret
+    let weak_off = obj.append_section_data(text, [
+        0x31u8, 0xC0u8, 0xC3u8,
+    ], 16u64)
+    assert weak_off == 48u64
+
+    // Read-only greeting string: "hello\0"
+    let msg_off = obj.append_section_data(rodata, [
+        0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8, 0x00u8,
+    ], 8u64)
+    assert msg_off == 0u64
+
+    // Writable 8-byte pointer table in `.data` (patched by Abs64 reloc).
+    let ptr_off = obj.append_section_data(data, [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ], 8u64)
+    assert ptr_off == 0u64
+
+    // 64-byte uninitialized buffer in `.bss` aligned to 16 bytes.
+    let buf_off = obj.append_section_bss(bss, 64u64, 16u64)
+    assert buf_off == 0u64
+
+    // Intentionally interleave Global, Local, Weak, and External symbols to test ELF reordering!
+    let sym_main = obj.add_symbol(Symbol {
+        name: "main",
+        kind: .Text,
+        scope: .Global,
+        section: .Some(text),
+        offset: main_off,
+        size: 18u64,
+    })
+    let sym_helper = obj.add_symbol(Symbol {
+        name: "helper",
+        kind: .Text,
+        scope: .Local,
+        section: .Some(text),
+        offset: helper_off,
+        size: 6u64,
+    })
+    let sym_puts = obj.add_symbol(Symbol {
+        name: "puts",
+        kind: .Unknown,
+        scope: .Global,
+        section: .None,
+        offset: 0u64,
+        size: 0u64,
+    })
+    let sym_msg = obj.add_symbol(Symbol {
+        name: "greeting_str",
+        kind: .Data,
+        scope: .Local,
+        section: .Some(rodata),
+        offset: msg_off,
+        size: 6u64,
+    })
+    let sym_weak = obj.add_symbol(Symbol {
+        name: "fallback_fn",
+        kind: .Text,
+        scope: .Weak,
+        section: .Some(text),
+        offset: weak_off,
+        size: 3u64,
+    })
+    let _sym_ptr = obj.add_symbol(Symbol {
+        name: "msg_ptr",
+        kind: .Data,
+        scope: .Global,
+        section: .Some(data),
+        offset: ptr_off,
+        size: 8u64,
+    })
+    let _sym_buf = obj.add_symbol(Symbol {
+        name: "scratch_buf",
+        kind: .Data,
+        scope: .Local,
+        section: .Some(bss),
+        offset: buf_off,
+        size: 64u64,
+    })
+    let _ = sym_main
+    let _ = sym_weak
+
+    assert (try obj.add_relocation(text, Relocation {
+        offset: main_off + 3u64,
+        symbol: sym_msg,
+        kind: .X86_64PcRel32,
+        addend: -4i64,
+    })) is .Ok(_)
+    assert (try obj.add_relocation(text, Relocation {
+        offset: main_off + 8u64,
+        symbol: sym_puts,
+        kind: .X86_64CallRel32,
+        addend: -4i64,
+    })) is .Ok(_)
+    assert (try obj.add_relocation(text, Relocation {
+        offset: main_off + 13u64,
+        symbol: sym_helper,
+        kind: .X86_64CallRel32,
+        addend: -4i64,
+    })) is .Ok(_)
+    assert (try obj.add_relocation(data, Relocation {
+        offset: ptr_off,
+        symbol: sym_msg,
+        kind: .Abs64,
+        addend: 2i64,
+    })) is .Ok(_)
+
+    obj
+}
+
+test "builder standard sections alignment padding bss and error validation" {
+    let elf_obj = ObjectFile.new(.Elf64, .X86_64)
+    let t1 = elf_obj.standard_section(.Text)
+    let t2 = elf_obj.standard_section(.Text)
+    assert t1 == t2
+    assert elf_obj.sections[t1.raw.to_u64()].name == ".text"
+    let r = elf_obj.standard_section(.ReadOnlyData)
+    assert elf_obj.sections[r.raw.to_u64()].name == ".rodata"
+    let d = elf_obj.standard_section(.Data)
+    assert elf_obj.sections[d.raw.to_u64()].name == ".data"
+    let b = elf_obj.standard_section(.UninitializedData)
+    assert elf_obj.sections[b.raw.to_u64()].name == ".bss"
+
+    let o0 = elf_obj.append_section_data(d, [1u8, 2u8, 3u8], 1u64)
+    let o1 = elf_obj.append_section_data(d, [4u8, 5u8], 16u64)
+    assert o0 == 0u64
+    assert o1 == 16u64
+    assert elf_obj.sections[d.raw.to_u64()].align == 16u64
+    assert elf_obj.sections[d.raw.to_u64()].data.len() == 18u64
+
+    let b0 = elf_obj.append_section_bss(b, 5u64, 4u64)
+    let b1 = elf_obj.append_section_bss(b, 12u64, 32u64)
+    assert b0 == 0u64
+    assert b1 == 32u64
+    assert elf_obj.sections[b.raw.to_u64()].bss_size == 44u64
+    assert elf_obj.sections[b.raw.to_u64()].align == 32u64
+
+    let coff_obj = ObjectFile.new(.Coff, .X86_64)
+    let cr = coff_obj.standard_section(.ReadOnlyData)
+    assert coff_obj.sections[cr.raw.to_u64()].name == ".rdata"
+
+    let macho_obj = ObjectFile.new(.MachO64, .Aarch64)
+    assert macho_obj.sections[macho_obj.standard_section(.Text).raw.to_u64()].name == "__text"
+    assert macho_obj.sections[macho_obj.standard_section(.Data).raw.to_u64()].name == "__data"
+    assert macho_obj.sections[macho_obj.standard_section(.ReadOnlyData).raw.to_u64()].name == "__const"
+    assert macho_obj.sections[macho_obj.standard_section(.UninitializedData).raw.to_u64()].name == "__bss"
+
+    // Validation errors on add_relocation and emit.
+    let bad = ObjectFile.new(.Elf64, .X86_64)
+    let sec = bad.standard_section(.Text)
+    let sym = bad.add_symbol(Symbol {
+        name: "ext",
+        kind: .Unknown,
+        scope: .Global,
+        section: .None,
+        offset: 0u64,
+        size: 0u64,
+    })
+    match (try bad.add_relocation(SectionId { raw: 99u32 }, Relocation {
+        offset: 0u64,
+        symbol: sym,
+        kind: .Abs64,
+        addend: 0i64,
+    })) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == .InvalidSection
+    }
+    match (try bad.add_relocation(sec, Relocation {
+        offset: 0u64,
+        symbol: SymbolId { raw: 99u32 },
+        kind: .Abs64,
+        addend: 0i64,
+    })) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == .InvalidSymbol
+    }
+
+    // Cross-arch relocation rejection across all three formats.
+    for fmt in [BinaryFormat.Elf64, BinaryFormat.Coff, BinaryFormat.MachO64] {
+        let wrong = ObjectFile.new(fmt, .X86_64)
+        let ws = wrong.standard_section(.Text)
+        let _ = wrong.append_section_data(ws, [0u8, 0u8, 0u8, 0u8], 4u64)
+        let wsym = wrong.add_symbol(Symbol {
+            name: "target",
+            kind: .Unknown,
+            scope: .Global,
+            section: .None,
+            offset: 0u64,
+            size: 0u64,
+        })
+        assert (try wrong.add_relocation(ws, Relocation {
+            offset: 0u64,
+            symbol: wsym,
+            kind: .Aarch64Call26,
+            addend: 0i64,
+        })) is .Ok(_)
+        assert_emit_fails(wrong, .UnsupportedReloc)
+    }
+}
+
+test "elf64 x86_64 full structure headers symtab local-global split and relocations" {
+    let obj = build_sample_x86_64(.Elf64)
+    let .Ok(bytes) = (try obj.emit()) else {
+        assert false
+        return
+    }
+    let view = bytes.view_of()
+
+    // Verify 64-byte ELF64 header.
+    assert view.len() >= 64u64
+    assert view[0u64] == 0x7Fu8
+    assert view[1u64] == 0x45u8
+    assert view[2u64] == 0x4Cu8
+    assert view[3u64] == 0x46u8
+    assert view[4u64] == 2u8 // ELFCLASS64
+    assert view[5u64] == 1u8 // ELFDATA2LSB
+    assert view[6u64] == 1u8 // EV_CURRENT
+    assert std.bytes.load_u16_le(view, 16u64) == 1u16 // ET_REL
+    assert std.bytes.load_u16_le(view, 18u64) == 62u16 // EM_X86_64
+    assert std.bytes.load_u32_le(view, 20u64) == 1u32 // EV_CURRENT
+    let shoff = std.bytes.load_u64_le(view, 40u64)
+    assert shoff % 8u64 == 0u64
+    assert std.bytes.load_u16_le(view, 52u64) == 64u16 // e_ehsize
+    assert std.bytes.load_u16_le(view, 58u64) == 64u16 // e_shentsize
+    let shnum = std.bytes.load_u16_le(view, 60u64).to_u64()
+    let shstrndx = std.bytes.load_u16_le(view, 62u64).to_u64()
+    // 1 NULL + 4 user (.text, .rodata, .data, .bss) + 2 rela (.rela.text, .rela.data) + 3 (.symtab, .strtab, .shstrtab) = 10
+    assert shnum == 10u64
+    assert shstrndx == 9u64
+    assert shoff + shnum * 64u64 == view.len()
+
+    // Locate .shstrtab.
+    let shstr_hdr = shoff + shstrndx * 64u64
+    assert std.bytes.load_u32_le(view, shstr_hdr + 4u64) == 3u32 // SHT_STRTAB
+    let shstr_off = std.bytes.load_u64_le(view, shstr_hdr + 24u64)
+    let shstr_size = std.bytes.load_u64_le(view, shstr_hdr + 32u64)
+    let shstr_end = shstr_off + shstr_size
+    assert view[shstr_off] == 0u8
+    assert view[shstr_end - 1u64] == 0u8
+
+    // Check section header 0 is SHT_NULL.
+    assert std.bytes.load_u32_le(view, shoff + 4u64) == 0u32
+
+    // Check user section headers 1..=4.
+    let expected_names = [".text", ".rodata", ".data", ".bss"]
+    let expected_types = [1u32, 1u32, 1u32, 8u32]
+    let expected_flags = [6u64, 2u64, 3u64, 3u64]
+    let expected_sizes = [51u64, 6u64, 8u64, 64u64]
+    for i in 0..4u64 {
+        let h = shoff + (1u64 + i) * 64u64
+        let name_off = std.bytes.load_u32_le(view, h).to_u64()
+        assert read_cstr(view, shstr_off, shstr_end, name_off) == expected_names[i]
+        assert std.bytes.load_u32_le(view, h + 4u64) == expected_types[i]
+        assert std.bytes.load_u64_le(view, h + 8u64) == expected_flags[i]
+        let sec_off = std.bytes.load_u64_le(view, h + 24u64)
+        let sec_size = std.bytes.load_u64_le(view, h + 32u64)
+        let sec_align = std.bytes.load_u64_le(view, h + 48u64)
+        assert sec_size == expected_sizes[i]
+        if expected_types[i] == 1u32 {
+            assert sec_off % sec_align == 0u64
+        }
+    }
+
+    // Check .symtab (index 7) and .strtab (index 8).
+    let symtab_hdr = shoff + 7u64 * 64u64
+    let strtab_hdr = shoff + 8u64 * 64u64
+    assert read_cstr(view, shstr_off, shstr_end, std.bytes.load_u32_le(view, symtab_hdr).to_u64()) == ".symtab"
+    assert read_cstr(view, shstr_off, shstr_end, std.bytes.load_u32_le(view, strtab_hdr).to_u64()) == ".strtab"
+    assert std.bytes.load_u32_le(view, symtab_hdr + 4u64) == 2u32 // SHT_SYMTAB
+    assert std.bytes.load_u32_le(view, symtab_hdr + 40u64) == 8u32 // sh_link -> .strtab
+    // 1 null + 3 local (helper, greeting_str, scratch_buf) = 4 -> first non-local index = 4!
+    let first_non_local = std.bytes.load_u32_le(view, symtab_hdr + 44u64)
+    assert first_non_local == 4u32
+
+    let symtab_off = std.bytes.load_u64_le(view, symtab_hdr + 24u64)
+    let symtab_size = std.bytes.load_u64_le(view, symtab_hdr + 32u64)
+    assert symtab_size == 8u64 * 24u64 // 1 null + 7 symbols
+
+    let strtab_off = std.bytes.load_u64_le(view, strtab_hdr + 24u64)
+    let strtab_end = strtab_off + std.bytes.load_u64_le(view, strtab_hdr + 32u64)
+    assert view[strtab_off] == 0u8
+    assert view[strtab_end - 1u64] == 0u8
+
+    // Verify symbol ordering: 0 = null, 1..3 = STB_LOCAL, 4..7 = STB_GLOBAL/STB_WEAK.
+    for idx in 0..8u64 {
+        let s = symtab_off + idx * 24u64
+        let st_info = view[s + 4u64]
+        let bind = st_info >> 4u8
+        if idx < first_non_local.to_u64() {
+            assert bind == 0u8 // STB_LOCAL
+        } else {
+            assert bind == 1u8 || bind == 2u8 // STB_GLOBAL or STB_WEAK
+        }
+    }
+    // Check specific reordered symbols:
+    //   1: helper (Local, STT_FUNC, .text=1, off=0, size=6)
+    //   2: greeting_str (Local, STT_OBJECT, .rodata=2, off=0, size=6)
+    //   3: scratch_buf (Local, STT_OBJECT, .bss=4, off=0, size=64)
+    //   4: main (Global, STT_FUNC, .text=1, off=16, size=18)
+    //   5: puts (Global, STT_NOTYPE, SHN_UNDEF=0, off=0, size=0)
+    //   6: fallback_fn (Weak, STT_FUNC, .text=1, off=48, size=3)
+    //   7: msg_ptr (Global, STT_OBJECT, .data=3, off=0, size=8)
+    let sym_names = ["", "helper", "greeting_str", "scratch_buf", "main", "puts", "fallback_fn", "msg_ptr"]
+    for idx in 1..8u64 {
+        let s = symtab_off + idx * 24u64
+        let name_off = std.bytes.load_u32_le(view, s).to_u64()
+        assert read_cstr(view, strtab_off, strtab_end, name_off) == sym_names[idx]
+    }
+    assert view[symtab_off + 6u64 * 24u64 + 4u64] == ((2u8 << 4u8) | 2u8) // STB_WEAK | STT_FUNC
+    assert std.bytes.load_u16_le(view, symtab_off + 5u64 * 24u64 + 6u64) == 0u16 // puts SHN_UNDEF
+
+    // Verify .rela.text (index 5) and .rela.data (index 6) use remapped symbol indices!
+    let rela_text_hdr = shoff + 5u64 * 64u64
+    assert read_cstr(view, shstr_off, shstr_end, std.bytes.load_u32_le(view, rela_text_hdr).to_u64()) == ".rela.text"
+    assert std.bytes.load_u32_le(view, rela_text_hdr + 4u64) == 4u32 // SHT_RELA
+    assert std.bytes.load_u32_le(view, rela_text_hdr + 40u64) == 7u32 // sh_link -> .symtab
+    assert std.bytes.load_u32_le(view, rela_text_hdr + 44u64) == 1u32 // sh_info -> .text
+    let rt_off = std.bytes.load_u64_le(view, rela_text_hdr + 24u64)
+    assert std.bytes.load_u64_le(view, rela_text_hdr + 32u64) == 3u64 * 24u64
+
+    // Reloc 0: offset 19, sym=greeting_str(2), R_X86_64_PC32(2), addend=-4
+    assert std.bytes.load_u64_le(view, rt_off) == 19u64
+    let r0_info = std.bytes.load_u64_le(view, rt_off + 8u64)
+    assert (r0_info >> 32u64) == 2u64
+    assert (r0_info & 0xFFFF_FFFFu64) == 2u64
+    assert std.bytes.load_i64_le(view, rt_off + 16u64) == -4i64
+
+    // Reloc 1: offset 24, sym=puts(5), R_X86_64_PLT32(4), addend=-4
+    assert std.bytes.load_u64_le(view, rt_off + 24u64) == 24u64
+    let r1_info = std.bytes.load_u64_le(view, rt_off + 32u64)
+    assert (r1_info >> 32u64) == 5u64
+    assert (r1_info & 0xFFFF_FFFFu64) == 4u64
+    assert std.bytes.load_i64_le(view, rt_off + 40u64) == -4i64
+
+    // Reloc 2: offset 29, sym=helper(1), R_X86_64_PLT32(4), addend=-4
+    assert std.bytes.load_u64_le(view, rt_off + 48u64) == 29u64
+    let r2_info = std.bytes.load_u64_le(view, rt_off + 56u64)
+    assert (r2_info >> 32u64) == 1u64
+    assert (r2_info & 0xFFFF_FFFFu64) == 4u64
+
+    // .rela.data: offset 0, sym=greeting_str(2), R_X86_64_64(1), addend=+2
+    let rela_data_hdr = shoff + 6u64 * 64u64
+    assert read_cstr(view, shstr_off, shstr_end, std.bytes.load_u32_le(view, rela_data_hdr).to_u64()) == ".rela.data"
+    assert std.bytes.load_u32_le(view, rela_data_hdr + 44u64) == 3u32 // sh_info -> .data
+    let rd_off = std.bytes.load_u64_le(view, rela_data_hdr + 24u64)
+    let rd_info = std.bytes.load_u64_le(view, rd_off + 8u64)
+    assert (rd_info >> 32u64) == 2u64
+    assert (rd_info & 0xFFFF_FFFFu64) == 1u64
+    assert std.bytes.load_i64_le(view, rd_off + 16u64) == 2i64
+}
+
+test "elf64 aarch64 machine type and arm64 relocations" {
+    let obj = ObjectFile.new(.Elf64, .Aarch64)
+    let text = obj.standard_section(.Text)
+    let data = obj.standard_section(.Data)
+    // adrp x0, 0; add x0, x0, #0; bl 0; ret (4 AArch64 instructions = 16 bytes)
+    let _ = obj.append_section_data(text, [
+        0x00u8, 0x00u8, 0x00u8, 0x90u8,
+        0x00u8, 0x00u8, 0x00u8, 0x91u8,
+        0x00u8, 0x00u8, 0x00u8, 0x94u8,
+        0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8,
+    ], 4u64)
+    let _ = obj.append_section_data(data, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 8u64)
+
+    let sym_entry = obj.add_symbol(Symbol {
+        name: "entry",
+        kind: .Text,
+        scope: .Global,
+        section: .Some(text),
+        offset: 0u64,
+        size: 16u64,
+    })
+    let sym_ext = obj.add_symbol(Symbol {
+        name: "ext_fn",
+        kind: .Unknown,
+        scope: .Global,
+        section: .None,
+        offset: 0u64,
+        size: 0u64,
+    })
+    let sym_tbl = obj.add_symbol(Symbol {
+        name: "global_tbl",
+        kind: .Data,
+        scope: .Global,
+        section: .Some(data),
+        offset: 0u64,
+        size: 8u64,
+    })
+    let _ = sym_entry
+
+    assert (try obj.add_relocation(text, Relocation {
+        offset: 0u64, symbol: sym_tbl, kind: .Aarch64Adrp21, addend: 0i64,
+    })) is .Ok(_)
+    assert (try obj.add_relocation(text, Relocation {
+        offset: 4u64, symbol: sym_tbl, kind: .Aarch64AddLo12, addend: 0i64,
+    })) is .Ok(_)
+    assert (try obj.add_relocation(text, Relocation {
+        offset: 8u64, symbol: sym_ext, kind: .Aarch64Call26, addend: 0i64,
+    })) is .Ok(_)
+    assert (try obj.add_relocation(data, Relocation {
+        offset: 0u64, symbol: sym_ext, kind: .Abs64, addend: 4i64,
+    })) is .Ok(_)
+
+    let .Ok(bytes) = (try obj.emit()) else {
+        assert false
+        return
+    }
+    let view = bytes.view_of()
+    assert std.bytes.load_u16_le(view, 18u64) == 183u16 // EM_AARCH64
+
+    let shoff = std.bytes.load_u64_le(view, 40u64)
+    // Sections: 0=NULL, 1=.text, 2=.data, 3=.rela.text, 4=.rela.data, 5=.symtab, 6=.strtab, 7=.shstrtab
+    let rt_off = std.bytes.load_u64_le(view, shoff + 3u64 * 64u64 + 24u64)
+    assert (std.bytes.load_u64_le(view, rt_off + 8u64) & 0xFFFF_FFFFu64) == 275u64 // ADR_PREL_PG_HI21
+    assert (std.bytes.load_u64_le(view, rt_off + 32u64) & 0xFFFF_FFFFu64) == 277u64 // ADD_ABS_LO12_NC
+    assert (std.bytes.load_u64_le(view, rt_off + 56u64) & 0xFFFF_FFFFu64) == 283u64 // CALL26
+
+    let rd_off = std.bytes.load_u64_le(view, shoff + 4u64 * 64u64 + 24u64)
+    assert (std.bytes.load_u64_le(view, rd_off + 8u64) & 0xFFFF_FFFFu64) == 257u64 // ABS64
+    assert std.bytes.load_i64_le(view, rd_off + 16u64) == 4i64
+}
+
+test "emit_into preserves existing prefix bytes across all formats" {
+    for fmt in [BinaryFormat.Elf64, BinaryFormat.Coff, BinaryFormat.MachO64] {
+        let obj = build_sample_x86_64(fmt)
+        let .Ok(direct) = (try obj.emit()) else {
+            assert false
+            return
+        }
+        let buf = std.bytes.Bytes.with_capacity(512u64)
+        buf.push_bytes([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0xAAu8])
+        assert (try obj.emit_into(mut buf)) is .Ok(_)
+        let full = buf.view_of()
+        assert full.len() == 5u64 + direct.len()
+        assert full[0u64] == 0xDEu8
+        assert full[4u64] == 0xAAu8
+        for i in 0..direct.len() {
+            assert full[5u64 + i] == direct[i]
+        }
+    }
+}
+
+test "empty object files emit valid minimal headers across all formats" {
+    let elf_empty = ObjectFile.new(.Elf64, .X86_64)
+    let .Ok(elf_bytes) = (try elf_empty.emit()) else {
+        assert false
+        return
+    }
+    assert elf_bytes.len() >= 64u64
+    assert std.bytes.load_u16_le(elf_bytes.view_of(), 60u64) == 4u16 // NULL + symtab + strtab + shstrtab
+
+    let coff_empty = ObjectFile.new(.Coff, .X86_64)
+    let .Ok(coff_bytes) = (try coff_empty.emit()) else {
+        assert false
+        return
+    }
+    assert coff_bytes.len() == 20u64
+    assert std.bytes.load_u16_le(coff_bytes.view_of(), 2u64) == 0u16
+
+    let macho_empty = ObjectFile.new(.MachO64, .Aarch64)
+    let .Ok(macho_bytes) = (try macho_empty.emit()) else {
+        assert false
+        return
+    }
+    assert std.bytes.load_u32_le(macho_bytes.view_of(), 0u64) == 0xFEED_FACFu32
+    assert std.bytes.load_u32_le(macho_bytes.view_of(), 16u64) == 2u32
+}

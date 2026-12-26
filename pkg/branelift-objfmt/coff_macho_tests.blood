@@ -1,0 +1,334 @@
+/// Structural parser and verifier unit tests for Windows PE/COFF and Mach-O 64-bit emission.
+namespace branelift_objfmt
+
+test "coff x86_64 headers long names alignment flags implicit addends and symtab" {
+    let obj = build_sample_x86_64(.Coff)
+    // Add a section with >8 byte name to verify COFF `/offset` long section name encoding.
+    let long_sec = obj.add_section(".text.long_cold", .Text, 32u64)
+    let _ = obj.append_section_data(long_sec, [0x90u8, 0xC3u8], 32u64)
+    let _ = obj.add_symbol(Symbol {
+        name: "very_long_cold_symbol_name",
+        kind: .Text,
+        scope: .Global,
+        section: .Some(long_sec),
+        offset: 0u64,
+        size: 2u64,
+    })
+    // Also test a non-zero implicit addend on X86_64PcRel32 (ELF -5 -> COFF -1).
+    let text_id = SectionId { raw: 0u32 }
+    let _ = obj.append_section_data(text_id, [0xC7u8, 0x05u8, 0u8, 0u8, 0u8, 0u8, 0x01u8], 1u64)
+    let extra_off = obj.sections[0u64].data.len() - 5u64
+    assert (try obj.add_relocation(text_id, Relocation {
+        offset: extra_off,
+        symbol: SymbolId { raw: 3u32 }, // greeting_str
+        kind: .X86_64PcRel32,
+        addend: -5i64,
+    })) is .Ok(_)
+
+    let .Ok(bytes) = (try obj.emit()) else {
+        assert false
+        return
+    }
+    let view = bytes.view_of()
+
+    // 20-byte COFF file header.
+    assert std.bytes.load_u16_le(view, 0u64) == 0x8664u16 // IMAGE_FILE_MACHINE_AMD64
+    let nsecs = std.bytes.load_u16_le(view, 2u64).to_u64()
+    assert nsecs == 5u64
+    let sym_ptr = std.bytes.load_u32_le(view, 8u64).to_u64()
+    let nsyms = std.bytes.load_u32_le(view, 12u64).to_u64()
+    assert nsyms == 8u64
+    assert std.bytes.load_u16_le(view, 16u64) == 0u16 // SizeOfOptionalHeader
+
+    // Locate COFF string table immediately after symbol table.
+    let strtab_start = sym_ptr + nsyms * 18u64
+    let strtab_size = std.bytes.load_u32_le(view, strtab_start).to_u64()
+    assert strtab_start + strtab_size == view.len()
+
+    // Verify 40-byte section headers.
+    let s0 = 20u64
+    assert read_fixed_str(view, s0, 8u64) == ".text"
+    assert std.bytes.load_u32_le(view, s0 + 8u64) == 0u32 // VirtualSize == 0 in .obj
+    let text_raw_ptr = std.bytes.load_u32_le(view, s0 + 20u64).to_u64()
+    let text_rel_ptr = std.bytes.load_u32_le(view, s0 + 24u64).to_u64()
+    let text_nrel = std.bytes.load_u16_le(view, s0 + 32u64)
+    let text_chars = std.bytes.load_u32_le(view, s0 + 36u64)
+    assert text_nrel == 4u16
+    assert text_chars == (0x6000_0020u32 | (5u32 << 20u32)) // align 16 = (4+1)<<20
+
+    // Verify COFF implicit addend patching inside `.text`:
+    //   reloc 0 (main_off+3, addend -4) -> implicit 0
+    //   reloc 3 (extra_off, addend -5)  -> implicit -1 (0xFFFF_FFFF)
+    assert std.bytes.load_i32_le(view, text_raw_ptr + 19u64) == 0i32
+    assert std.bytes.load_i32_le(view, text_raw_ptr + extra_off) == -1i32
+
+    // Verify COFF relocation entries for `.text`.
+    assert std.bytes.load_u32_le(view, text_rel_ptr) == 19u32
+    assert std.bytes.load_u32_le(view, text_rel_ptr + 4u64) == 3u32 // greeting_str
+    assert std.bytes.load_u16_le(view, text_rel_ptr + 8u64) == 4u16 // IMAGE_REL_AMD64_REL32
+
+    // Verify `.data` (index 2) implicit Abs64 addend (+2) and relocation type (ADDR64 = 1).
+    let s2 = 20u64 + 2u64 * 40u64
+    assert read_fixed_str(view, s2, 8u64) == ".data"
+    let data_raw_ptr = std.bytes.load_u32_le(view, s2 + 20u64).to_u64()
+    let data_rel_ptr = std.bytes.load_u32_le(view, s2 + 24u64).to_u64()
+    assert std.bytes.load_i64_le(view, data_raw_ptr) == 2i64
+    assert std.bytes.load_u16_le(view, data_rel_ptr + 8u64) == 1u16 // IMAGE_REL_AMD64_ADDR64
+
+    // Verify `.bss` (index 3) has PointerToRawData == 0, SizeOfRawData == 64.
+    let s3 = 20u64 + 3u64 * 40u64
+    assert read_fixed_str(view, s3, 8u64) == ".bss"
+    assert std.bytes.load_u32_le(view, s3 + 16u64) == 64u32
+    assert std.bytes.load_u32_le(view, s3 + 20u64) == 0u32
+
+    // Verify long section name (index 4): "/4" pointing to ".text.long_cold".
+    let s4 = 20u64 + 4u64 * 40u64
+    assert read_fixed_str(view, s4, 8u64) == "/4"
+    assert read_cstr(view, strtab_start, view.len(), 4u64) == ".text.long_cold"
+    assert std.bytes.load_u32_le(view, s4 + 36u64) == (0x6000_0020u32 | (6u32 << 20u32)) // align 32
+
+    // Verify short symbol ("main") and long symbol ("very_long_cold_symbol_name").
+    assert read_fixed_str(view, sym_ptr, 8u64) == "main"
+    assert std.bytes.load_u32_le(view, sym_ptr + 8u64) == 16u32
+    assert std.bytes.load_u16_le(view, sym_ptr + 12u64) == 1u16 // 1-based .text
+    assert std.bytes.load_u16_le(view, sym_ptr + 14u64) == 0x20u16 // function type
+    assert view[sym_ptr + 16u64] == 2u8 // IMAGE_SYM_CLASS_EXTERNAL
+
+    let sym_helper_pos = sym_ptr + 18u64
+    assert view[sym_helper_pos + 16u64] == 3u8 // IMAGE_SYM_CLASS_STATIC
+
+    let long_sym_pos = sym_ptr + 7u64 * 18u64
+    assert std.bytes.load_u32_le(view, long_sym_pos) == 0u32
+    let long_sym_off = std.bytes.load_u32_le(view, long_sym_pos + 4u64).to_u64()
+    assert read_cstr(view, strtab_start, view.len(), long_sym_off) == "very_long_cold_symbol_name"
+}
+
+test "coff aarch64 machine type and arm64 relocations" {
+    let obj = ObjectFile.new(.Coff, .Aarch64)
+    let text = obj.standard_section(.Text)
+    let data = obj.standard_section(.Data)
+    let _ = obj.append_section_data(text, [
+        0x00u8, 0x00u8, 0x00u8, 0x90u8,
+        0x00u8, 0x00u8, 0x00u8, 0x91u8,
+        0x00u8, 0x00u8, 0x00u8, 0x94u8,
+    ], 4u64)
+    let _ = obj.append_section_data(data, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 8u64)
+    let sym = obj.add_symbol(Symbol {
+        name: "arm64_target",
+        kind: .Unknown,
+        scope: .Global,
+        section: .None,
+        offset: 0u64,
+        size: 0u64,
+    })
+    assert (try obj.add_relocation(text, Relocation {
+        offset: 0u64, symbol: sym, kind: .Aarch64Adrp21, addend: 0i64,
+    })) is .Ok(_)
+    assert (try obj.add_relocation(text, Relocation {
+        offset: 4u64, symbol: sym, kind: .Aarch64AddLo12, addend: 0i64,
+    })) is .Ok(_)
+    assert (try obj.add_relocation(text, Relocation {
+        offset: 8u64, symbol: sym, kind: .Aarch64Call26, addend: 0i64,
+    })) is .Ok(_)
+    assert (try obj.add_relocation(data, Relocation {
+        offset: 0u64, symbol: sym, kind: .Abs64, addend: 8i64,
+    })) is .Ok(_)
+
+    let .Ok(bytes) = (try obj.emit()) else {
+        assert false
+        return
+    }
+    let view = bytes.view_of()
+    assert std.bytes.load_u16_le(view, 0u64) == 0xAA64u16 // IMAGE_FILE_MACHINE_ARM64
+    let text_rel_ptr = std.bytes.load_u32_le(view, 20u64 + 24u64).to_u64()
+    assert std.bytes.load_u16_le(view, text_rel_ptr + 8u64) == 0x0004u16 // PAGEBASE_REL21
+    assert std.bytes.load_u16_le(view, text_rel_ptr + 18u64) == 0x0006u16 // PAGEOFFSET_12A
+    assert std.bytes.load_u16_le(view, text_rel_ptr + 28u64) == 0x0003u16 // BRANCH26
+    let data_rel_ptr = std.bytes.load_u32_le(view, 60u64 + 24u64).to_u64()
+    assert std.bytes.load_u16_le(view, data_rel_ptr + 8u64) == 0x000Eu16 // ADDR64
+}
+
+test "macho64 x86_64 headers segment sections nlist_64 underscore prefix and relocs" {
+    let obj = build_sample_x86_64(.MachO64)
+    let .Ok(bytes) = (try obj.emit()) else {
+        assert false
+        return
+    }
+    let view = bytes.view_of()
+
+    // 32-byte mach_header_64.
+    assert std.bytes.load_u32_le(view, 0u64) == 0xFEED_FACFu32 // MH_MAGIC_64
+    assert std.bytes.load_u32_le(view, 4u64) == 0x0100_0007u32 // CPU_TYPE_X86_64
+    assert std.bytes.load_u32_le(view, 8u64) == 3u32 // CPU_SUBTYPE_X86_64_ALL
+    assert std.bytes.load_u32_le(view, 12u64) == 1u32 // MH_OBJECT
+    assert std.bytes.load_u32_le(view, 16u64) == 2u32 // ncmds
+    let expected_seg_size = 72u32 + 4u32 * 80u32
+    assert std.bytes.load_u32_le(view, 20u64) == expected_seg_size + 24u32
+
+    // LC_SEGMENT_64 at offset 32.
+    assert std.bytes.load_u32_le(view, 32u64) == 0x19u32 // LC_SEGMENT_64
+    assert std.bytes.load_u32_le(view, 36u64) == expected_seg_size
+    let seg_vmsize = std.bytes.load_u64_le(view, 32u64 + 32u64)
+    let seg_fileoff = std.bytes.load_u64_le(view, 32u64 + 40u64)
+    let seg_filesize = std.bytes.load_u64_le(view, 32u64 + 48u64)
+    assert std.bytes.load_u32_le(view, 32u64 + 64u64) == 4u32 // nsects
+    assert seg_vmsize >= seg_filesize + 64u64
+
+    // Inspect the four 80-byte section_64 headers starting at offset 104.
+    let sect_names = ["__text", "__const", "__data", "__bss"]
+    let seg_names = ["__TEXT", "__TEXT", "__DATA", "__DATA"]
+    let sec_addrs = Vec.new<u64>()
+    for i in 0..4u64 {
+        let s = 104u64 + i * 80u64
+        assert read_fixed_str(view, s, 16u64) == sect_names[i]
+        assert read_fixed_str(view, s + 16u64, 16u64) == seg_names[i]
+        let addr = std.bytes.load_u64_le(view, s + 32u64)
+        let size = std.bytes.load_u64_le(view, s + 40u64)
+        let off = std.bytes.load_u32_le(view, s + 48u64).to_u64()
+        let align_log2 = std.bytes.load_u32_le(view, s + 52u64)
+        let flags = std.bytes.load_u32_le(view, s + 64u64)
+        sec_addrs.push(addr)
+        assert size > 0u64
+        if i == 3u64 {
+            assert off == 0u64 // S_ZEROFILL
+            assert flags == 1u32
+            assert align_log2 == 4u32 // log2(16)
+        } else {
+            assert addr == off - seg_fileoff
+            assert off % (1u64 << align_log2.to_u64()) == 0u64
+        }
+    }
+
+    // Verify __text relocations (3 entries) and __data relocation (1 entry + implicit addend 2).
+    let text_reloff = std.bytes.load_u32_le(view, 104u64 + 56u64).to_u64()
+    let text_nreloc = std.bytes.load_u32_le(view, 104u64 + 60u64)
+    assert text_nreloc == 3u32
+    // Reloc 0: offset 19, sym=3 (greeting_str), pcrel=1, len=2, extern=1, X86_64_RELOC_SIGNED(1)
+    assert std.bytes.load_u32_le(view, text_reloff) == 19u32
+    let r0 = std.bytes.load_u32_le(view, text_reloff + 4u64)
+    assert (r0 & 0x00FF_FFFFu32) == 3u32
+    assert ((r0 >> 24u32) & 1u32) == 1u32
+    assert ((r0 >> 25u32) & 3u32) == 2u32
+    assert ((r0 >> 27u32) & 1u32) == 1u32
+    assert ((r0 >> 28u32) & 0xFu32) == 1u32
+    // Reloc 1: offset 24, sym=2 (puts), X86_64_RELOC_BRANCH(2)
+    let r1 = std.bytes.load_u32_le(view, text_reloff + 12u64)
+    assert (r1 & 0x00FF_FFFFu32) == 2u32
+    assert ((r1 >> 28u32) & 0xFu32) == 2u32
+
+    let data_off = std.bytes.load_u32_le(view, 104u64 + 2u64 * 80u64 + 48u64).to_u64()
+    assert std.bytes.load_i64_le(view, data_off) == 2i64
+
+    // LC_SYMTAB at offset 32 + expected_seg_size.
+    let symcmd = 32u64 + expected_seg_size.to_u64()
+    assert std.bytes.load_u32_le(view, symcmd) == 0x02u32 // LC_SYMTAB
+    let symoff = std.bytes.load_u32_le(view, symcmd + 8u64).to_u64()
+    let nsyms = std.bytes.load_u32_le(view, symcmd + 12u64).to_u64()
+    let stroff = std.bytes.load_u32_le(view, symcmd + 16u64).to_u64()
+    let strsize = std.bytes.load_u32_le(view, symcmd + 20u64).to_u64()
+    assert nsyms == 7u64
+    assert stroff + strsize == view.len()
+    assert view[stroff] == 0u8
+
+    // Check nlist_64 entries: `_main`, `_helper`, `_puts`, `_greeting_str`, `_fallback_fn`, `_msg_ptr`, `_scratch_buf`.
+    let want_names = ["_main", "_helper", "_puts", "_greeting_str", "_fallback_fn", "_msg_ptr", "_scratch_buf"]
+    for i in 0..7u64 {
+        let nl = symoff + i * 16u64
+        let n_strx = std.bytes.load_u32_le(view, nl).to_u64()
+        assert read_cstr(view, stroff, view.len(), n_strx) == want_names[i]
+    }
+    // Check n_value = sec.addr + sym.offset for `_msg_ptr` (index 5, __data = section 3) and `_scratch_buf` (index 6, __bss = section 4).
+    assert std.bytes.load_u64_le(view, symoff + 5u64 * 16u64 + 8u64) == sec_addrs[2u64]
+    assert std.bytes.load_u64_le(view, symoff + 6u64 * 16u64 + 8u64) == sec_addrs[3u64]
+    // Check `_fallback_fn` (index 4) has N_WEAK_DEF (0x0080) and `_puts` (index 2) is N_UNDF|N_EXT.
+    assert std.bytes.load_u16_le(view, symoff + 4u64 * 16u64 + 6u64) == 0x0080u16
+    assert view[symoff + 2u64 * 16u64 + 4u64] == 0x01u8
+    assert view[symoff + 2u64 * 16u64 + 5u64] == 0u8
+}
+
+test "macho64 aarch64 cpu type relocations high alignment and arm64 addend pairs" {
+    let obj = ObjectFile.new(.MachO64, .Aarch64)
+    let text = obj.standard_section(.Text)
+    let data = obj.add_section("__aligned", .Data, 64u64)
+    let _ = obj.append_section_data(text, [
+        0x00u8, 0x00u8, 0x00u8, 0x90u8,
+        0x00u8, 0x00u8, 0x00u8, 0x91u8,
+        0x00u8, 0x00u8, 0x00u8, 0x94u8,
+        0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8,
+    ], 4u64)
+    let _ = obj.append_section_data(data, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 64u64)
+
+    let sym_data = obj.add_symbol(Symbol {
+        name: "my_data",
+        kind: .Data,
+        scope: .Global,
+        section: .Some(data),
+        offset: 0u64,
+        size: 8u64,
+    })
+    let sym_fn = obj.add_symbol(Symbol {
+        name: "callee",
+        kind: .Unknown,
+        scope: .Global,
+        section: .None,
+        offset: 0u64,
+        size: 0u64,
+    })
+
+    // Non-zero addend (+16) on PAGE21 and PAGEOFF12 triggers ARM64_RELOC_ADDEND pairs!
+    assert (try obj.add_relocation(text, Relocation {
+        offset: 0u64, symbol: sym_data, kind: .Aarch64Adrp21, addend: 16i64,
+    })) is .Ok(_)
+    assert (try obj.add_relocation(text, Relocation {
+        offset: 4u64, symbol: sym_data, kind: .Aarch64AddLo12, addend: 16i64,
+    })) is .Ok(_)
+    assert (try obj.add_relocation(text, Relocation {
+        offset: 8u64, symbol: sym_fn, kind: .Aarch64Call26, addend: 0i64,
+    })) is .Ok(_)
+    assert (try obj.add_relocation(data, Relocation {
+        offset: 0u64, symbol: sym_fn, kind: .Abs64, addend: 0i64,
+    })) is .Ok(_)
+
+    let .Ok(bytes) = (try obj.emit()) else {
+        assert false
+        return
+    }
+    let view = bytes.view_of()
+    assert std.bytes.load_u32_le(view, 4u64) == 0x0100_000Cu32 // CPU_TYPE_ARM64
+    assert std.bytes.load_u32_le(view, 8u64) == 0u32 // CPU_SUBTYPE_ARM64_ALL
+
+    // Verify 64-byte alignment holds for BOTH file offset and segment-relative addr!
+    let seg_fileoff = std.bytes.load_u64_le(view, 32u64 + 40u64)
+    assert seg_fileoff % 64u64 == 0u64
+    let data_addr = std.bytes.load_u64_le(view, 104u64 + 80u64 + 32u64)
+    let data_off = std.bytes.load_u32_le(view, 104u64 + 80u64 + 48u64).to_u64()
+    assert data_addr % 64u64 == 0u64
+    assert data_off % 64u64 == 0u64
+    assert data_addr == data_off - seg_fileoff
+
+    let text_reloff = std.bytes.load_u32_le(view, 104u64 + 56u64).to_u64()
+    let text_nreloc = std.bytes.load_u32_le(view, 104u64 + 60u64)
+    // 2 paired addends + 3 primary relocs = 5 Mach-O relocation entries!
+    assert text_nreloc == 5u32
+
+    // Entry 0: ARM64_RELOC_ADDEND (10), r_extern=0, addend=16
+    let e0 = std.bytes.load_u32_le(view, text_reloff + 4u64)
+    assert ((e0 >> 28u32) & 0xFu32) == 10u32
+    assert ((e0 >> 27u32) & 1u32) == 0u32
+    assert (e0 & 0x00FF_FFFFu32) == 16u32
+    // Entry 1: ARM64_RELOC_PAGE21 (3), pcrel=1, extern=1, sym=0
+    let e1 = std.bytes.load_u32_le(view, text_reloff + 12u64)
+    assert ((e1 >> 28u32) & 0xFu32) == 3u32
+    assert ((e1 >> 24u32) & 1u32) == 1u32
+    // Entry 2: ARM64_RELOC_ADDEND (10)
+    let e2 = std.bytes.load_u32_le(view, text_reloff + 20u64)
+    assert ((e2 >> 28u32) & 0xFu32) == 10u32
+    // Entry 3: ARM64_RELOC_PAGEOFF12 (4), pcrel=0, extern=1
+    let e3 = std.bytes.load_u32_le(view, text_reloff + 28u64)
+    assert ((e3 >> 28u32) & 0xFu32) == 4u32
+    assert ((e3 >> 24u32) & 1u32) == 0u32
+    // Entry 4: ARM64_RELOC_BRANCH26 (2), pcrel=1, extern=1, sym=1
+    let e4 = std.bytes.load_u32_le(view, text_reloff + 36u64)
+    assert ((e4 >> 28u32) & 0xFu32) == 2u32
+    assert (e4 & 0x00FF_FFFFu32) == 1u32
+}

@@ -1,0 +1,484 @@
+/// Spec-compliant 64-bit little-endian Mach-O relocatable object (`MH_OBJECT`) emitter.
+namespace branelift_objfmt
+
+// Mach-O header constants.
+priv const MH_MAGIC_64: u32 = 0xFEED_FACFu32
+priv const CPU_TYPE_X86_64: u32 = 0x0100_0007u32
+priv const CPU_SUBTYPE_X86_64_ALL: u32 = 3u32
+priv const CPU_TYPE_ARM64: u32 = 0x0100_000Cu32
+priv const CPU_SUBTYPE_ARM64_ALL: u32 = 0u32
+priv const MH_OBJECT: u32 = 1u32
+
+// Mach-O load command types and structure sizes.
+priv const LC_SYMTAB: u32 = 0x02u32
+priv const LC_SEGMENT_64: u32 = 0x19u32
+priv const MACHO_HDR_SIZE: u64 = 32u64
+priv const MACHO_SEG_CMD_BASE_SIZE: u64 = 72u64
+priv const MACHO_SECT_SIZE: u64 = 80u64
+priv const MACHO_SYMTAB_CMD_SIZE: u64 = 24u64
+priv const MACHO_RELOC_SIZE: u64 = 8u64
+priv const MACHO_NLIST_SIZE: u64 = 16u64
+
+// Segment protection flags (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE).
+priv const VM_PROT_ALL: u32 = 7u32
+
+// Section type and attribute flags.
+priv const S_REGULAR: u32 = 0x0u32
+priv const S_ZEROFILL: u32 = 0x1u32
+priv const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000u32
+priv const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400u32
+
+// Symbol table nlist_64 constants.
+priv const N_UNDF: u8 = 0x00u8
+priv const N_EXT: u8 = 0x01u8
+priv const N_SECT: u8 = 0x0Eu8
+priv const NO_SECT: u8 = 0u8
+priv const N_WEAK_REF: u16 = 0x0040u16
+priv const N_WEAK_DEF: u16 = 0x0080u16
+
+// Mach-O x86-64 relocation types.
+priv const X86_64_RELOC_UNSIGNED: u32 = 0u32
+priv const X86_64_RELOC_SIGNED: u32 = 1u32
+priv const X86_64_RELOC_BRANCH: u32 = 2u32
+
+// Mach-O ARM64 relocation types.
+priv const ARM64_RELOC_UNSIGNED: u32 = 0u32
+priv const ARM64_RELOC_BRANCH26: u32 = 2u32
+priv const ARM64_RELOC_PAGE21: u32 = 3u32
+priv const ARM64_RELOC_PAGEOFF12: u32 = 4u32
+priv const ARM64_RELOC_ADDEND: u32 = 10u32
+
+/// Encoded Mach-O relocation descriptor.
+@derive(Copy)
+priv struct MachoRelocDesc {
+    priv r_type: u32
+    priv pcrel: u32
+    priv r_length: u32
+    priv needs_arm64_addend: bool
+}
+
+/// Precomputed Mach-O section layout metadata.
+@derive(Copy)
+priv struct MachoSecLayout {
+    priv addr: u64
+    priv size: u64
+    priv offset: u32
+    priv align_log2: u32
+    priv reloff: u32
+    priv nreloc: u32
+    priv flags: u32
+}
+
+/// Return the Mach-O segment name for `kind`.
+priv fn macho_segname(kind: SectionKind) -> str {
+    match kind {
+        .Text => "__TEXT"
+        .ReadOnlyData => "__TEXT"
+        .Data => "__DATA"
+        .UninitializedData => "__DATA"
+    }
+}
+
+/// Return the Mach-O section flags for `kind`.
+priv fn macho_section_flags(kind: SectionKind) -> u32 {
+    match kind {
+        .Text => S_REGULAR | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+        .Data => S_REGULAR
+        .ReadOnlyData => S_REGULAR
+        .UninitializedData => S_ZEROFILL
+    }
+}
+
+/// Map `(arch, RelocKind)` to Mach-O relocation encoding fields.
+priv fn macho_reloc_desc(arch: Architecture, kind: RelocKind) -> MachoRelocDesc fails { ObjError } {
+    match arch {
+        .X86_64 => match kind {
+            .X86_64CallRel32 => MachoRelocDesc {
+                r_type: X86_64_RELOC_BRANCH,
+                pcrel: 1u32,
+                r_length: 2u32,
+                needs_arm64_addend: false,
+            }
+            .X86_64PcRel32 => MachoRelocDesc {
+                r_type: X86_64_RELOC_SIGNED,
+                pcrel: 1u32,
+                r_length: 2u32,
+                needs_arm64_addend: false,
+            }
+            .Abs64 => MachoRelocDesc {
+                r_type: X86_64_RELOC_UNSIGNED,
+                pcrel: 0u32,
+                r_length: 3u32,
+                needs_arm64_addend: false,
+            }
+            .Aarch64Call26 => fail ObjError.UnsupportedReloc
+            .Aarch64Adrp21 => fail ObjError.UnsupportedReloc
+            .Aarch64AddLo12 => fail ObjError.UnsupportedReloc
+        }
+        .Aarch64 => match kind {
+            .Abs64 => MachoRelocDesc {
+                r_type: ARM64_RELOC_UNSIGNED,
+                pcrel: 0u32,
+                r_length: 3u32,
+                needs_arm64_addend: false,
+            }
+            .Aarch64Call26 => MachoRelocDesc {
+                r_type: ARM64_RELOC_BRANCH26,
+                pcrel: 1u32,
+                r_length: 2u32,
+                needs_arm64_addend: false,
+            }
+            .Aarch64Adrp21 => MachoRelocDesc {
+                r_type: ARM64_RELOC_PAGE21,
+                pcrel: 1u32,
+                r_length: 2u32,
+                needs_arm64_addend: true,
+            }
+            .Aarch64AddLo12 => MachoRelocDesc {
+                r_type: ARM64_RELOC_PAGEOFF12,
+                pcrel: 0u32,
+                r_length: 2u32,
+                needs_arm64_addend: true,
+            }
+            .X86_64CallRel32 => fail ObjError.UnsupportedReloc
+            .X86_64PcRel32 => fail ObjError.UnsupportedReloc
+        }
+    }
+}
+
+/// Append a Mach-O symbol name with leading `_` prefix to the string table and return its offset.
+priv fn macho_strtab_add_symbol(mut strtab: std.bytes.Bytes, name: str) -> u32 fails { ObjError } {
+    if name.len() == 0u64 {
+        return 0u32
+    }
+    let off = checked_u32(strtab.len())?
+    strtab.push_byte(0x5Fu8) // '_'
+    strtab.push_str(name)
+    strtab.push_byte(0u8)
+    off
+}
+
+/// Pack a Mach-O `relocation_info` second 32-bit word.
+priv fn pack_macho_reloc_info(
+    sym_num: u32,
+    pcrel: u32,
+    r_length: u32,
+    r_extern: u32,
+    r_type: u32,
+) -> u32 {
+    (sym_num & 0x00FF_FFFFu32)
+        | ((pcrel & 1u32) << 24u32)
+        | ((r_length & 3u32) << 25u32)
+        | ((r_extern & 1u32) << 27u32)
+        | ((r_type & 0x0Fu32) << 28u32)
+}
+
+/// Apply Mach-O implicit addend patching into the already-written section bytes starting at `sec_file_pos`.
+priv fn macho_apply_implicit_addend(
+    mut out: std.bytes.Bytes,
+    sec_file_pos: u64,
+    sec_len: u64,
+    reloc: Relocation,
+) fails { ObjError } {
+    match reloc.kind {
+        .X86_64CallRel32 => {
+            let adj = checked_i32(reloc.addend + 4i64)?
+            if adj != 0i32 && reloc.offset + 4u64 <= sec_len {
+                patch_add_u32_le(mut out, sec_file_pos + reloc.offset, adj)
+            }
+        }
+        .X86_64PcRel32 => {
+            let adj = checked_i32(reloc.addend + 4i64)?
+            if adj != 0i32 && reloc.offset + 4u64 <= sec_len {
+                patch_add_u32_le(mut out, sec_file_pos + reloc.offset, adj)
+            }
+        }
+        .Abs64 => {
+            if reloc.addend != 0i64 && reloc.offset + 8u64 <= sec_len {
+                patch_add_u64_le(mut out, sec_file_pos + reloc.offset, reloc.addend)
+            }
+        }
+        .Aarch64Call26 => {}
+        .Aarch64Adrp21 => {}
+        .Aarch64AddLo12 => {}
+    }
+}
+
+/// Emit `obj` as a 64-bit little-endian Mach-O relocatable object file directly into `out`.
+priv fn emit_macho64(obj: ObjectFile, mut out: std.bytes.Bytes) fails { ObjError } {
+    let base = out.len()
+    let sec_count = obj.sections.len()
+    let sym_count = obj.symbols.len()
+
+    // Mach-O n_sect is u8 (1..=255) and r_symbolnum is 24-bit.
+    if sec_count > 255u64 || sym_count > 0x00FF_FFFFu64 {
+        fail ObjError.Overflow
+    }
+
+    // Validate relocations up front.
+    for i in 0..sec_count {
+        let rcount = obj.sections[i].relocs.len()
+        if rcount > 0u64 && obj.sections[i].kind == .UninitializedData {
+            fail ObjError.UnsupportedReloc
+        }
+        for j in 0..rcount {
+            let reloc = obj.sections[i].relocs[j]
+            let desc = macho_reloc_desc(obj.arch, reloc.kind)?
+            let _ = checked_u32(reloc.offset)?
+            if desc.needs_arm64_addend && reloc.addend != 0i64 {
+                if reloc.addend < -8388608i64 || reloc.addend > 8388607i64 {
+                    fail ObjError.Overflow
+                }
+            }
+        }
+    }
+
+    // Load command sizes: LC_SEGMENT_64 + LC_SYMTAB.
+    let seg_cmd_size = MACHO_SEG_CMD_BASE_SIZE + sec_count * MACHO_SECT_SIZE
+    let sizeofcmds = seg_cmd_size + MACHO_SYMTAB_CMD_SIZE
+    let header_and_cmds_size = MACHO_HDR_SIZE + sizeofcmds
+    let seg_cmd_size_u32 = checked_u32(seg_cmd_size)?
+    let sizeofcmds_u32 = checked_u32(sizeofcmds)?
+    let nsects_u32 = checked_u32(sec_count)?
+    let nsyms_u32 = checked_u32(sym_count)?
+
+    // Reserve space for mach_header_64 + load commands (patched at the end).
+    push_zeros(mut out, header_and_cmds_size)
+
+    // Initialize section layout slots.
+    let sec_layouts = Vec.new<MachoSecLayout>()
+    for i in 0..sec_count {
+        let sz = match obj.sections[i].kind {
+            .UninitializedData => obj.sections[i].bss_size
+            .Text => obj.sections[i].data.len()
+            .Data => obj.sections[i].data.len()
+            .ReadOnlyData => obj.sections[i].data.len()
+        }
+        sec_layouts.push(MachoSecLayout {
+            addr: 0u64,
+            size: sz,
+            offset: 0u32,
+            align_log2: log2_align(obj.sections[i].align),
+            reloff: 0u32,
+            nreloc: 0u32,
+            flags: macho_section_flags(obj.sections[i].kind),
+        })
+    }
+
+    // Emit non-BSS section data sequentially starting at seg_fileoff.
+    // Align seg_fileoff to the max power-of-two alignment of all non-BSS sections so that
+    // both file offset and segment-relative addr (= offset - seg_fileoff) satisfy every section's alignment.
+    let max_non_bss_align: u64 = 1u64
+    for i in 0..sec_count {
+        if obj.sections[i].kind != .UninitializedData {
+            let p = log2_align(obj.sections[i].align)
+            let pow_align = 1u64 << p.to_u64()
+            if pow_align > max_non_bss_align {
+                max_non_bss_align = pow_align
+            }
+        }
+    }
+    let seg_fileoff = pad_to_align(mut out, base, max_non_bss_align)
+    for i in 0..sec_count {
+        if obj.sections[i].kind != .UninitializedData {
+            let align = if obj.sections[i].align == 0u64 { 1u64 } else { obj.sections[i].align }
+            let off = pad_to_align(mut out, base, align)
+            let sec_pos = base + off
+            let sec_len = obj.sections[i].data.len()
+            out.push_bytes(obj.sections[i].data)
+            let rcount = obj.sections[i].relocs.len()
+            for j in 0..rcount {
+                macho_apply_implicit_addend(mut out, sec_pos, sec_len, obj.sections[i].relocs[j])?
+            }
+            let cur = sec_layouts[i]
+            let file_off_u32 = if sec_len > 0u64 { checked_u32(off)? } else { 0u32 }
+            sec_layouts[i] = MachoSecLayout {
+                addr: off - seg_fileoff,
+                size: cur.size,
+                offset: file_off_u32,
+                align_log2: cur.align_log2,
+                reloff: 0u32,
+                nreloc: 0u32,
+                flags: cur.flags,
+            }
+        }
+    }
+    let seg_filesize = (out.len() - base) - seg_fileoff
+
+    // Assign virtual addresses to BSS (S_ZEROFILL) sections after all file-backed section data.
+    let cur_vm = seg_filesize
+    for i in 0..sec_count {
+        if obj.sections[i].kind == .UninitializedData {
+            let align = if obj.sections[i].align == 0u64 { 1u64 } else { obj.sections[i].align }
+            let aligned_vm = align_up(cur_vm, align)
+            let cur = sec_layouts[i]
+            sec_layouts[i] = MachoSecLayout {
+                addr: aligned_vm,
+                size: cur.size,
+                offset: 0u32,
+                align_log2: cur.align_log2,
+                reloff: 0u32,
+                nreloc: 0u32,
+                flags: cur.flags,
+            }
+            cur_vm = aligned_vm + cur.size
+        }
+    }
+    let seg_vmsize = cur_vm
+
+    // Emit per-section Mach-O relocation tables (4-byte aligned, 8 bytes per entry).
+    for i in 0..sec_count {
+        let rcount = obj.sections[i].relocs.len()
+        if rcount > 0u64 {
+            let roff = pad_to_align(mut out, base, 4u64)
+            let reloff_u32 = checked_u32(roff)?
+            let emitted_relocs: u64 = 0u64
+            for j in 0..rcount {
+                let reloc = obj.sections[i].relocs[j]
+                let desc = macho_reloc_desc(obj.arch, reloc.kind)?
+                let r_addr = checked_u32(reloc.offset)?
+                if desc.needs_arm64_addend && reloc.addend != 0i64 {
+                    let addend_bits = reloc.addend.to_u32() & 0x00FF_FFFFu32
+                    let addend_info = pack_macho_reloc_info(
+                        addend_bits,
+                        0u32,
+                        2u32,
+                        0u32,
+                        ARM64_RELOC_ADDEND,
+                    )
+                    out.push_u32_le(r_addr)
+                    out.push_u32_le(addend_info)
+                    emitted_relocs = emitted_relocs + 1u64
+                }
+                let info = pack_macho_reloc_info(
+                    reloc.symbol.raw,
+                    desc.pcrel,
+                    desc.r_length,
+                    1u32,
+                    desc.r_type,
+                )
+                out.push_u32_le(r_addr)
+                out.push_u32_le(info)
+                emitted_relocs = emitted_relocs + 1u64
+            }
+            let cur = sec_layouts[i]
+            sec_layouts[i] = MachoSecLayout {
+                addr: cur.addr,
+                size: cur.size,
+                offset: cur.offset,
+                align_log2: cur.align_log2,
+                reloff: reloff_u32,
+                nreloc: checked_u32(emitted_relocs)?,
+                flags: cur.flags,
+            }
+        }
+    }
+
+    // Build Mach-O string table (starts with "\0").
+    let strtab = std.bytes.Bytes.with_capacity(128u64)
+    strtab.push_byte(0u8)
+    let sym_strx = Vec.new<u32>()
+    for i in 0..sym_count {
+        sym_strx.push(macho_strtab_add_symbol(mut strtab, obj.symbols[i].name)?)
+    }
+
+    // Emit nlist_64 symbol table (8-byte aligned, 16 bytes per symbol).
+    let symoff_u64 = pad_to_align(mut out, base, 8u64)
+    let symoff_u32 = checked_u32(symoff_u64)?
+    for i in 0..sym_count {
+        let n_strx = sym_strx[i]
+        let is_defined = obj.symbols[i].section is .Some(_)
+        let n_type = if is_defined {
+            match obj.symbols[i].scope {
+                .Local => N_SECT
+                .Global => N_SECT | N_EXT
+                .Weak => N_SECT | N_EXT
+            }
+        } else {
+            N_UNDF | N_EXT
+        }
+        let n_sect = match obj.symbols[i].section {
+            .None => NO_SECT
+            .Some(sid) => (sid.raw.to_u64() + 1u64).to_u8()
+        }
+        let n_desc = match obj.symbols[i].scope {
+            .Weak => if is_defined { N_WEAK_DEF } else { N_WEAK_REF }
+            .Local => 0u16
+            .Global => 0u16
+        }
+        let n_value = match obj.symbols[i].section {
+            .None => 0u64
+            .Some(sid) => sec_layouts[sid.raw.to_u64()].addr + obj.symbols[i].offset
+        }
+        out.push_u32_le(n_strx)
+        out.push_byte(n_type)
+        out.push_byte(n_sect)
+        out.push_u16_le(n_desc)
+        out.push_u64_le(n_value)
+    }
+
+    // Emit string table.
+    let stroff_u32 = checked_u32(out.len() - base)?
+    let strsize_u32 = checked_u32(strtab.len())?
+    out.push_bytes(strtab)
+
+    // Assemble mach_header_64 + LC_SEGMENT_64 + section_64 headers + LC_SYMTAB and patch at `base`.
+    let hdr = std.bytes.Bytes.with_capacity(header_and_cmds_size)
+    let cputype = match obj.arch {
+        .X86_64 => CPU_TYPE_X86_64
+        .Aarch64 => CPU_TYPE_ARM64
+    }
+    let cpusubtype = match obj.arch {
+        .X86_64 => CPU_SUBTYPE_X86_64_ALL
+        .Aarch64 => CPU_SUBTYPE_ARM64_ALL
+    }
+
+    // mach_header_64 (32 bytes).
+    hdr.push_u32_le(MH_MAGIC_64)
+    hdr.push_u32_le(cputype)
+    hdr.push_u32_le(cpusubtype)
+    hdr.push_u32_le(MH_OBJECT)
+    hdr.push_u32_le(2u32) // ncmds: LC_SEGMENT_64 + LC_SYMTAB
+    hdr.push_u32_le(sizeofcmds_u32)
+    hdr.push_u32_le(0u32) // flags
+    hdr.push_u32_le(0u32) // reserved
+
+    // LC_SEGMENT_64 (72 bytes + 80 * sec_count bytes).
+    hdr.push_u32_le(LC_SEGMENT_64)
+    hdr.push_u32_le(seg_cmd_size_u32)
+    push_zeros(mut hdr, 16u64) // unnamed segname for MH_OBJECT
+    hdr.push_u64_le(0u64) // vmaddr
+    hdr.push_u64_le(seg_vmsize)
+    hdr.push_u64_le(seg_fileoff)
+    hdr.push_u64_le(seg_filesize)
+    hdr.push_u32_le(VM_PROT_ALL)
+    hdr.push_u32_le(VM_PROT_ALL)
+    hdr.push_u32_le(nsects_u32)
+    hdr.push_u32_le(0u32) // flags
+
+    for i in 0..sec_count {
+        let lay = sec_layouts[i]
+        push_fixed_name(mut hdr, obj.sections[i].name, 16u64)
+        push_fixed_name(mut hdr, macho_segname(obj.sections[i].kind), 16u64)
+        hdr.push_u64_le(lay.addr)
+        hdr.push_u64_le(lay.size)
+        hdr.push_u32_le(lay.offset)
+        hdr.push_u32_le(lay.align_log2)
+        hdr.push_u32_le(lay.reloff)
+        hdr.push_u32_le(lay.nreloc)
+        hdr.push_u32_le(lay.flags)
+        hdr.push_u32_le(0u32)
+        hdr.push_u32_le(0u32)
+        hdr.push_u32_le(0u32)
+    }
+
+    // LC_SYMTAB (24 bytes).
+    hdr.push_u32_le(LC_SYMTAB)
+    hdr.push_u32_le(MACHO_SYMTAB_CMD_SIZE.to_u32())
+    hdr.push_u32_le(symoff_u32)
+    hdr.push_u32_le(nsyms_u32)
+    hdr.push_u32_le(stroff_u32)
+    hdr.push_u32_le(strsize_u32)
+
+    out.copy_from_slice(base, hdr.view_of(), 0u64, header_and_cmds_size)
+}

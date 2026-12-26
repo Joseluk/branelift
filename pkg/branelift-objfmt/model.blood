@@ -1,0 +1,366 @@
+/// Core object-file model, builder API, and shared binary encoding helpers for ELF64, COFF, and Mach-O 64-bit.
+namespace branelift_objfmt
+
+/// Target relocatable object file container format.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum BinaryFormat {
+    Elf64,
+    Coff,
+    MachO64,
+}
+
+/// Target CPU architecture for emitted machine code and relocations.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Architecture {
+    X86_64,
+    Aarch64,
+}
+
+/// Semantic kind of an object file section.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SectionKind {
+    Text,
+    Data,
+    ReadOnlyData,
+    UninitializedData,
+}
+
+/// Linkage visibility scope of a symbol.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SymbolScope {
+    Local,
+    Global,
+    Weak,
+}
+
+/// Semantic category of a symbol.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SymbolKind {
+    Text,
+    Data,
+    Section,
+    Unknown,
+}
+
+/// Architecture- and format-neutral relocation kind.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RelocKind {
+    X86_64CallRel32,
+    X86_64PcRel32,
+    Abs64,
+    Aarch64Call26,
+    Aarch64Adrp21,
+    Aarch64AddLo12,
+}
+
+/// Handle identifying a section within an `ObjectFile`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SectionId {
+    pub raw: u32
+}
+
+/// Handle identifying a symbol within an `ObjectFile`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SymbolId {
+    pub raw: u32
+}
+
+/// A relocation applied at `offset` within a section, referencing `symbol` with `addend`.
+///
+/// For x86-64 PC-relative relocations (`X86_64CallRel32` and `X86_64PcRel32`), `addend` follows
+/// the ELF/Cranelift convention (relative to `offset`, so a standard 4-byte `call rel32` uses `-4`).
+/// COFF and Mach-O emitters automatically adjust implicit addends by `+4` for those relocations.
+@derive(Copy, Eq, Show)
+pub struct Relocation {
+    pub offset: u64
+    pub symbol: SymbolId
+    pub kind: RelocKind
+    pub addend: i64
+}
+
+/// A single section in an `ObjectFile`.
+pub struct Section {
+    pub name: str
+    pub kind: SectionKind
+    pub align: u64
+    pub data: Vec<u8>
+    pub bss_size: u64
+    pub relocs: Vec<Relocation>
+}
+
+/// A symbol table entry in an `ObjectFile`.
+pub struct Symbol {
+    pub name: str
+    pub kind: SymbolKind
+    pub scope: SymbolScope
+    pub section: Option<SectionId>
+    pub offset: u64
+    pub size: u64
+}
+
+/// Errors produced while building or emitting an `ObjectFile`.
+@derive(Copy, Eq, Show)
+pub enum ObjError {
+    InvalidSection,
+    InvalidSymbol,
+    UnsupportedReloc,
+    Overflow,
+}
+
+/// Mutable relocatable object file builder supporting ELF64, PE/COFF, and Mach-O 64-bit output.
+pub struct ObjectFile {
+    pub format: BinaryFormat
+    pub arch: Architecture
+    pub sections: Vec<Section>
+    pub symbols: Vec<Symbol>
+}
+
+/// Create an empty `ObjectFile` targeting `format` and `arch`.
+pub fn ObjectFile.new(format: BinaryFormat, arch: Architecture) -> ObjectFile {
+    ObjectFile {
+        format,
+        arch,
+        sections: Vec.new<Section>(),
+        symbols: Vec.new<Symbol>(),
+    }
+}
+
+/// Add a new section with `name`, `kind`, and minimum alignment `align` (clamped to at least 1).
+pub fn ObjectFile.add_section(
+    mut obj: ObjectFile,
+    name: str,
+    kind: SectionKind,
+    align: u64,
+) -> SectionId {
+    let id = obj.sections.len().to_u32()
+    let eff_align = if align == 0u64 { 1u64 } else { align }
+    obj.sections.push(Section {
+        name: name.clone(),
+        kind,
+        align: eff_align,
+        data: Vec.new<u8>(),
+        bss_size: 0u64,
+        relocs: Vec.new<Relocation>(),
+    })
+    SectionId { raw: id }
+}
+
+/// Return the canonical name and default alignment for a standard section kind in `format`.
+priv fn standard_section_spec(format: BinaryFormat, kind: SectionKind) -> (str, u64) {
+    match format {
+        .Elf64 => match kind {
+            .Text => (".text", 16u64)
+            .Data => (".data", 8u64)
+            .ReadOnlyData => (".rodata", 8u64)
+            .UninitializedData => (".bss", 8u64)
+        }
+        .Coff => match kind {
+            .Text => (".text", 16u64)
+            .Data => (".data", 8u64)
+            .ReadOnlyData => (".rdata", 8u64)
+            .UninitializedData => (".bss", 8u64)
+        }
+        .MachO64 => match kind {
+            .Text => ("__text", 16u64)
+            .Data => ("__data", 8u64)
+            .ReadOnlyData => ("__const", 8u64)
+            .UninitializedData => ("__bss", 8u64)
+        }
+    }
+}
+
+/// Return the canonical section for `kind`, creating it if it does not yet exist.
+pub fn ObjectFile.standard_section(mut obj: ObjectFile, kind: SectionKind) -> SectionId {
+    let spec = standard_section_spec(obj.format, kind)
+    let want_name = spec.0
+    let default_align = spec.1
+    let count = obj.sections.len()
+    for i in 0..count {
+        if obj.sections[i].kind == kind && obj.sections[i].name == want_name {
+            return SectionId { raw: i.to_u32() }
+        }
+    }
+    obj.add_section(want_name, kind, default_align)
+}
+
+/// Append `data` to `sec` after zero-padding to `align`, returning the aligned start offset.
+pub fn ObjectFile.append_section_data(
+    mut obj: ObjectFile,
+    sec: SectionId,
+    data: [u8],
+    align: u64,
+) -> u64 {
+    let idx = sec.raw.to_u64()
+    let eff_align = if align == 0u64 { 1u64 } else { align }
+    let cur = obj.sections[idx].data.len()
+    let offset = align_up(cur, eff_align)
+    let pad = offset - cur
+    for _ in 0..pad {
+        obj.sections[idx].data.push(0u8)
+    }
+    if eff_align > obj.sections[idx].align {
+        obj.sections[idx].align = eff_align
+    }
+    let n = data.len()
+    for i in 0..n {
+        obj.sections[idx].data.push(data[i])
+    }
+    offset
+}
+
+/// Reserve `size` zero-initialized bytes in BSS section `sec` aligned to `align`, returning the aligned offset.
+pub fn ObjectFile.append_section_bss(
+    mut obj: ObjectFile,
+    sec: SectionId,
+    size: u64,
+    align: u64,
+) -> u64 {
+    let idx = sec.raw.to_u64()
+    let eff_align = if align == 0u64 { 1u64 } else { align }
+    let cur = obj.sections[idx].bss_size
+    let offset = align_up(cur, eff_align)
+    obj.sections[idx].bss_size = offset + size
+    if eff_align > obj.sections[idx].align {
+        obj.sections[idx].align = eff_align
+    }
+    offset
+}
+
+/// Add `sym` to the object file's symbol table and return its `SymbolId`.
+pub fn ObjectFile.add_symbol(mut obj: ObjectFile, move sym: Symbol) -> SymbolId {
+    let id = obj.symbols.len().to_u32()
+    obj.symbols.push(move sym)
+    SymbolId { raw: id }
+}
+
+/// Attach `reloc` to section `sec`, validating both section and symbol handles.
+pub fn ObjectFile.add_relocation(
+    mut obj: ObjectFile,
+    sec: SectionId,
+    reloc: Relocation,
+) fails { ObjError } {
+    let sec_idx = sec.raw.to_u64()
+    if sec_idx >= obj.sections.len() {
+        fail ObjError.InvalidSection
+    }
+    if reloc.symbol.raw.to_u64() >= obj.symbols.len() {
+        fail ObjError.InvalidSymbol
+    }
+    obj.sections[sec_idx].relocs.push(reloc)
+}
+
+/// Validate all section and symbol references prior to emission.
+priv fn validate_object(obj: ObjectFile) fails { ObjError } {
+    let sec_count = obj.sections.len()
+    let sym_count = obj.symbols.len()
+    for i in 0..sym_count {
+        if obj.symbols[i].section is .Some(sid) {
+            if sid.raw.to_u64() >= sec_count {
+                fail ObjError.InvalidSection
+            }
+        }
+    }
+    for i in 0..sec_count {
+        let reloc_count = obj.sections[i].relocs.len()
+        for j in 0..reloc_count {
+            if obj.sections[i].relocs[j].symbol.raw.to_u64() >= sym_count {
+                fail ObjError.InvalidSymbol
+            }
+        }
+    }
+}
+
+/// Emit the serialized object file bytes directly into `out`.
+pub fn ObjectFile.emit_into(obj: ObjectFile, mut out: std.bytes.Bytes) fails { ObjError } {
+    validate_object(obj)?
+    match obj.format {
+        .Elf64 => emit_elf64(obj, mut out)?
+        .Coff => emit_coff(obj, mut out)?
+        .MachO64 => emit_macho64(obj, mut out)?
+    }
+}
+
+/// Emit the serialized object file into a freshly allocated `Vec<u8>`.
+pub fn ObjectFile.emit(obj: ObjectFile) -> Vec<u8> fails { ObjError } {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    obj.emit_into(mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Round `val` up to the next multiple of `align` (treating `align <= 1` as 1).
+priv fn align_up(val: u64, align: u64) -> u64 {
+    if align <= 1u64 {
+        return val
+    }
+    let rem = val % align
+    if rem == 0u64 {
+        val
+    } else {
+        val + (align - rem)
+    }
+}
+
+/// Pad `out` with zero bytes so `out.len() - base` is a multiple of `align`, returning the aligned relative offset.
+priv fn pad_to_align(mut out: std.bytes.Bytes, base: u64, align: u64) -> u64 {
+    let cur = out.len() - base
+    let target = align_up(cur, align)
+    push_zeros(mut out, target - cur)
+    target
+}
+
+/// Append `count` zero bytes to `out`.
+priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count {
+        out.push_byte(0u8)
+    }
+}
+
+/// Return the smallest power-of-two exponent `p` such that `(1 << p) >= align` (clamped to 63).
+priv fn log2_align(align: u64) -> u32 {
+    if align <= 1u64 {
+        return 0u32
+    }
+    let p: u32 = 0u32
+    let v: u64 = 1u64
+    while v < align && p < 63u32 {
+        v = v << 1u64
+        p = p + 1u32
+    }
+    p
+}
+
+/// Convert `v` to `u16`, failing with `ObjError.Overflow` if out of range.
+priv fn checked_u16(v: u64) -> u16 fails { ObjError } {
+    if v > 0xFFFFu64 {
+        fail ObjError.Overflow
+    }
+    v.to_u16()
+}
+
+/// Convert `v` to `u32`, failing with `ObjError.Overflow` if out of range.
+priv fn checked_u32(v: u64) -> u32 fails { ObjError } {
+    if v > 0xFFFF_FFFFu64 {
+        fail ObjError.Overflow
+    }
+    v.to_u32()
+}
+
+/// Convert signed `v` to `i32`, failing with `ObjError.Overflow` if out of range.
+priv fn checked_i32(v: i64) -> i32 fails { ObjError } {
+    if v < -2147483648i64 || v > 2147483647i64 {
+        fail ObjError.Overflow
+    }
+    v.to_i32()
+}
+
+/// Write up to `width` bytes of `name` into `out`, zero-padding any remaining bytes to `width`.
+priv fn push_fixed_name(mut out: std.bytes.Bytes, name: str, width: u64) {
+    let n = name.len()
+    let copy_len = if n < width { n } else { width }
+    for i in 0..copy_len {
+        out.push_byte(name.byte(i))
+    }
+    if copy_len < width {
+        push_zeros(mut out, width - copy_len)
+    }
+}
