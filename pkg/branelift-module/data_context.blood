@@ -1,0 +1,101 @@
+/// Data object initialization (`Init`), relocations (`DataReloc`), and `DataDescription`.
+namespace branelift_module
+
+/// Specifies how a module data object's bytes are initialized.
+@derive(Eq, Show)
+pub enum Init {
+    /// No initialization has been specified yet.
+    Uninitialized,
+    /// Zero-initialized data of the given byte size.
+    Zeros(u64),
+    /// Initialized with explicit byte contents.
+    Bytes(Vec<u8>),
+}
+
+/// Returns the initialized byte size of `init` (`0` when `Uninitialized`).
+@inline
+pub fn Init.size(init: Init) -> u64 {
+    match init {
+        .Uninitialized => 0u64,
+        .Zeros(n) => n,
+        .Bytes(bytes) => bytes.len(),
+    }
+}
+
+/// A pointer relocation embedded inside a `DataDescription`.
+@derive(Copy, Eq, Hash, Show)
+pub enum DataReloc {
+    /// Address of a module function written at byte `offset`.
+    Func { offset: u32, func: FuncId },
+    /// Address of a module data object plus `addend` written at byte `offset`.
+    Data { offset: u32, data: DataId, addend: i64 },
+}
+
+/// Description of a data object's initial contents, embedded relocations, alignment, and flags.
+@derive(Eq)
+pub struct DataDescription {
+    pub init: Init
+    pub relocs: Vec<DataReloc>
+    pub align: Option<u64>
+    pub writable: bool
+    pub tls: bool
+}
+
+/// Allocates a new empty, uninitialized `DataDescription`.
+pub fn DataDescription.new() -> DataDescription {
+    DataDescription {
+        init: Init.Uninitialized,
+        relocs: Vec.new<DataReloc>(),
+        align: Option<u64>.None,
+        writable: false,
+        tls: false,
+    }
+}
+
+/// Resets `d` back to an uninitialized state while retaining relocation buffer capacity.
+pub fn DataDescription.clear(mut d: DataDescription) {
+    d.init = Init.Uninitialized
+    d.relocs.clear()
+    d.align = Option<u64>.None
+    d.writable = false
+    d.tls = false
+}
+
+/// Defines `d` with explicit byte contents `bytes`. Traps if `d` is already initialized.
+pub fn DataDescription.define(mut d: DataDescription, move bytes: Vec<u8>) {
+    assert d.init == Init.Uninitialized
+    d.init = Init.Bytes(move bytes)
+}
+
+/// Defines `d` as zero-initialized data of `size` bytes. Traps if `d` is already initialized.
+pub fn DataDescription.define_zeroinit(mut d: DataDescription, size: u64) {
+    assert d.init == Init.Uninitialized
+    d.init = Init.Zeros(size)
+}
+
+/// Sets the byte alignment for `d`. Traps if `align` is not a non-zero power of two.
+pub fn DataDescription.set_align(mut d: DataDescription, align: u64) {
+    assert align > 0u64 && (align & (align - 1u64)) == 0u64
+    d.align = Option<u64>.Some(align)
+}
+
+/// Records a relocation writing the address of `func` at byte `offset` in `d`.
+pub fn DataDescription.write_function_addr(mut d: DataDescription, offset: u32, func: FuncId) {
+    d.relocs.push(DataReloc.Func { offset, func })
+}
+
+/// Records a relocation writing the address of `data` plus `addend` at byte `offset` in `d`.
+pub fn DataDescription.write_data_addr(
+    mut d: DataDescription,
+    offset: u32,
+    data: DataId,
+    addend: i64,
+) {
+    d.relocs.push(DataReloc.Data { offset, data, addend })
+}
+
+/// Returns the byte size of `d`'s initialized payload (`0` if uninitialized).
+@inline
+pub fn DataDescription.size(d: DataDescription) -> u64 {
+    d.init.size()
+}

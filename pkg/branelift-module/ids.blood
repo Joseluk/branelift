@@ -1,0 +1,288 @@
+/// Module symbol identifiers (`FuncId`, `DataId`, `FuncOrDataId`), symbol `Linkage`, and `ModuleError`.
+namespace branelift_module
+
+/// A function identifier within a `ModuleDeclarations` table.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct FuncId {
+    pub raw: u32
+}
+
+impl branelift_entity.EntityRef for FuncId {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        FuncId { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for FuncId {
+    @inline
+    fn reserved_value() -> Self {
+        FuncId { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+/// Creates a `FuncId` from a non-reserved `u32` index. Traps if `x == RESERVED_U32`.
+@inline
+pub fn FuncId.from_u32(x: u32) -> FuncId {
+    assert x < branelift_entity.RESERVED_U32
+    FuncId { raw: x }
+}
+
+/// Returns the underlying `u32` index of `id`.
+@inline
+pub fn FuncId.as_u32(id: FuncId) -> u32 {
+    id.raw
+}
+
+/// Creates a `FuncId` from raw bit encoding (including the reserved sentinel).
+@inline
+pub fn FuncId.from_bits(x: u32) -> FuncId {
+    FuncId { raw: x }
+}
+
+/// Returns the opaque raw `u32` bit encoding of `id`.
+@inline
+pub fn FuncId.as_bits(id: FuncId) -> u32 {
+    id.raw
+}
+
+/// Converts `id` into its Cranelift convention `ExternalName.User { namespace_: 0, index }`.
+@inline
+pub fn FuncId.to_external_name(id: FuncId) -> branelift_ir.ExternalName {
+    branelift_ir.ExternalName.user(0u32, id.raw)
+}
+
+/// A data object identifier within a `ModuleDeclarations` table.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DataId {
+    pub raw: u32
+}
+
+impl branelift_entity.EntityRef for DataId {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        DataId { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for DataId {
+    @inline
+    fn reserved_value() -> Self {
+        DataId { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+/// Creates a `DataId` from a non-reserved `u32` index. Traps if `x == RESERVED_U32`.
+@inline
+pub fn DataId.from_u32(x: u32) -> DataId {
+    assert x < branelift_entity.RESERVED_U32
+    DataId { raw: x }
+}
+
+/// Returns the underlying `u32` index of `id`.
+@inline
+pub fn DataId.as_u32(id: DataId) -> u32 {
+    id.raw
+}
+
+/// Creates a `DataId` from raw bit encoding (including the reserved sentinel).
+@inline
+pub fn DataId.from_bits(x: u32) -> DataId {
+    DataId { raw: x }
+}
+
+/// Returns the opaque raw `u32` bit encoding of `id`.
+@inline
+pub fn DataId.as_bits(id: DataId) -> u32 {
+    id.raw
+}
+
+/// Converts `id` into its Cranelift convention `ExternalName.User { namespace_: 1, index }`.
+@inline
+pub fn DataId.to_external_name(id: DataId) -> branelift_ir.ExternalName {
+    branelift_ir.ExternalName.user(1u32, id.raw)
+}
+
+/// A declared module symbol referring to either a function or a data object.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FuncOrDataId {
+    Func(FuncId),
+    Data(DataId),
+}
+
+/// Mutability and thread-locality attributes for a module data object.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DataFlags {
+    pub writable: bool = false
+    pub tls: bool = false
+}
+
+/// Returns read-only, non-TLS data flags (`writable: false, tls: false`).
+@inline
+pub fn DataFlags.readonly() -> DataFlags {
+    DataFlags { writable: false, tls: false }
+}
+
+/// Returns writable, non-TLS data flags (`writable: true, tls: false`).
+@inline
+pub fn DataFlags.writable() -> DataFlags {
+    DataFlags { writable: true, tls: false }
+}
+
+/// Returns writable thread-local storage data flags (`writable: true, tls: true`).
+@inline
+pub fn DataFlags.tls() -> DataFlags {
+    DataFlags { writable: true, tls: true }
+}
+
+/// Returns read-only thread-local storage data flags (`writable: false, tls: true`).
+@inline
+pub fn DataFlags.tls_readonly() -> DataFlags {
+    DataFlags { writable: false, tls: true }
+}
+
+/// Returns a copy of `f` with `writable` set to `writable`.
+@inline
+pub fn DataFlags.with_writable(f: DataFlags, writable: bool) -> DataFlags {
+    DataFlags { writable, ..f }
+}
+
+/// Returns a copy of `f` with `tls` set to `tls`.
+@inline
+pub fn DataFlags.with_tls(f: DataFlags, tls: bool) -> DataFlags {
+    DataFlags { tls, ..f }
+}
+
+/// Symbol linkage describing where an entity is defined and who can observe or preempt it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Linkage {
+    /// Defined outside of a module.
+    Import,
+    /// Defined inside the module, and not visible outside it.
+    Local,
+    /// Defined inside the module, visible outside it, and may be preempted.
+    Preemptible,
+    /// Defined inside the module, visible inside the static linkage unit, and not outside.
+    Hidden,
+    /// Defined inside the module, and visible outside it.
+    Export,
+}
+
+/// Returns `true` if `l` has a definition in this linkage unit that cannot be preempted.
+@inline
+pub fn Linkage.is_final(l: Linkage) -> bool {
+    match l {
+        .Import | .Preemptible => false,
+        .Local | .Hidden | .Export => true,
+    }
+}
+
+/// Returns `true` if `l` is allowed to have a definition inside this module.
+@inline
+pub fn Linkage.is_definable(l: Linkage) -> bool {
+    match l {
+        .Import => false,
+        .Local | .Preemptible | .Hidden | .Export => true,
+    }
+}
+
+/// Returns `true` if `l` is `Linkage.Import`.
+@inline
+pub fn Linkage.is_import(l: Linkage) -> bool {
+    l == Linkage.Import
+}
+
+/// Returns `true` if `l` requires a definition inside this module.
+@inline
+pub fn Linkage.requires_definition(l: Linkage) -> bool {
+    match l {
+        .Import | .Preemptible => false,
+        .Local | .Hidden | .Export => true,
+    }
+}
+
+/// Merges a redeclaration's linkage `new` with a previous declaration's linkage `old`.
+///
+/// Identical linkages succeed, and `Import` may be upgraded to (or combined with) any
+/// definable linkage. Conflicting definable linkages fail with `IncompatibleDeclaration`.
+pub fn Linkage.merge(old: Linkage, new: Linkage) -> Linkage fails { ModuleError } {
+    if old == new {
+        return old
+    }
+    if old == Linkage.Import {
+        return new
+    }
+    if new == Linkage.Import {
+        return old
+    }
+    let buf = std.bytes.Bytes.with_capacity(48u64)
+    buf.push_str("incompatible linkage: ")
+    buf.push_str(std.text.show(old))
+    buf.push_str(" vs ")
+    buf.push_str(std.text.show(new))
+    fail ModuleError.IncompatibleDeclaration(buf.into_str_lossy())
+}
+
+/// Recoverable error raised by module declaration, definition, and backend operations.
+@derive(Eq)
+pub enum ModuleError {
+    IncompatibleDeclaration(str),
+    DuplicateDefinition(str),
+    IncompatibleDataDefinition(str),
+    InvalidImportDefinition(str),
+    UndeclaredSymbol(str),
+    Backend(str),
+}
+
+impl Show for ModuleError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .IncompatibleDeclaration(msg) => {
+                s.push("Incompatible declaration: ")
+                s.push(msg)
+            }
+            .DuplicateDefinition(msg) => {
+                s.push("Duplicate definition: ")
+                s.push(msg)
+            }
+            .IncompatibleDataDefinition(msg) => {
+                s.push("Incompatible data definition: ")
+                s.push(msg)
+            }
+            .InvalidImportDefinition(msg) => {
+                s.push("Invalid import definition: ")
+                s.push(msg)
+            }
+            .UndeclaredSymbol(msg) => {
+                s.push("Undeclared symbol: ")
+                s.push(msg)
+            }
+            .Backend(msg) => {
+                s.push("Backend error: ")
+                s.push(msg)
+            }
+        }
+    }
+}

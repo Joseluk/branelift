@@ -1,0 +1,324 @@
+/// Module-level symbol tables (`ModuleDeclarations`), declaration records, IR wiring, and default libcall names.
+namespace branelift_module
+
+/// Synthesizes a local symbol name `<prefix><hex_id>` (e.g. `.Lfn0`, `.Ldata1`).
+priv fn format_symbol_hex(prefix: str, raw: u32) -> str {
+    let buf = std.bytes.Bytes.with_capacity(prefix.len() + 8u64)
+    buf.push_str(prefix)
+    buf.push_hex(raw.to_u64(), 1u64, std.enc.Case.Lower)
+    buf.into_str_lossy()
+}
+
+/// Metadata for a function declared in a `ModuleDeclarations` table.
+@derive(Eq)
+pub struct FuncDeclaration {
+    pub name: str
+    pub linkage: Linkage
+    pub signature: branelift_ir.Signature
+    pub defined: bool
+}
+
+/// Metadata for a data object declared in a `ModuleDeclarations` table.
+@derive(Eq)
+pub struct DataDeclaration {
+    pub name: str
+    pub linkage: Linkage
+    pub writable: bool
+    pub tls: bool
+    pub defined: bool
+}
+
+/// Table tracking all declared functions and data objects in a compilation module.
+pub struct ModuleDeclarations {
+    priv names: Map<str, FuncOrDataId>
+    priv functions: branelift_entity.PrimaryMap<FuncId, FuncDeclaration>
+    priv data_objects: branelift_entity.PrimaryMap<DataId, DataDeclaration>
+}
+
+/// Creates a new empty `ModuleDeclarations` table.
+pub fn ModuleDeclarations.new() -> ModuleDeclarations {
+    ModuleDeclarations {
+        names: Map.new<str, FuncOrDataId>(),
+        functions: branelift_entity.PrimaryMap.new<FuncId, FuncDeclaration>(),
+        data_objects: branelift_entity.PrimaryMap.new<DataId, DataDeclaration>(),
+    }
+}
+
+/// Declares or redeclares a named function with `linkage` and `sig`.
+///
+/// Redeclaring an existing function checks signature equality and merges linkage via
+/// `Linkage.merge`. Colliding with an existing data symbol fails `IncompatibleDeclaration`.
+pub fn ModuleDeclarations.declare_function(
+    mut m: ModuleDeclarations,
+    name: str,
+    linkage: Linkage,
+    move sig: branelift_ir.Signature,
+) -> FuncId fails { ModuleError } {
+    let existing_opt: Option<FuncOrDataId> = m.get_name(name)
+    if existing_opt is .Some(existing_id) {
+        match existing_id {
+            .Func(id) => {
+                let existing = m.functions.at(id)
+                if existing.signature != sig {
+                    fail ModuleError.IncompatibleDeclaration(name.clone())
+                }
+                let merged: Linkage = try {
+                    Linkage.merge(existing.linkage, linkage)?
+                } catch {
+                    _ => fail ModuleError.IncompatibleDeclaration(name.clone())
+                }
+                m.functions.update(id) { mut decl =>
+                    decl.linkage = merged
+                }
+                return id
+            }
+            .Data(_) => {
+                fail ModuleError.IncompatibleDeclaration(name.clone())
+            }
+        }
+    }
+
+    let id: FuncId = m.functions.push(FuncDeclaration {
+        name: name.clone(),
+        linkage,
+        signature: move sig,
+        defined: false,
+    })
+    m.names.insert(name.clone(), FuncOrDataId.Func(id))
+    id
+}
+
+/// Declares an anonymous `Local` function with signature `sig` (not entered in the name table).
+pub fn ModuleDeclarations.declare_anonymous_function(
+    mut m: ModuleDeclarations,
+    move sig: branelift_ir.Signature,
+) -> FuncId {
+    let next_id: FuncId = m.functions.next_key()
+    let anon_name: str = format_symbol_hex(".Lfn", next_id.as_u32())
+    m.functions.push(FuncDeclaration {
+        name: move anon_name,
+        linkage: Linkage.Local,
+        signature: move sig,
+        defined: false,
+    })
+}
+
+/// Declares or redeclares a named data object with `linkage` and `flags` (`writable`, `tls`).
+///
+/// Redeclaring an existing data object merges linkage via `Linkage.merge`, upgrades `writable`
+/// via logical OR (Cranelift rule), and fails `IncompatibleDataDefinition` on `tls` mismatch.
+/// Colliding with an existing function fails `IncompatibleDeclaration`.
+pub fn ModuleDeclarations.declare_data(
+    mut m: ModuleDeclarations,
+    name: str,
+    linkage: Linkage,
+    flags: DataFlags,
+) -> DataId fails { ModuleError } {
+    let existing_opt: Option<FuncOrDataId> = m.get_name(name)
+    if existing_opt is .Some(existing_id) {
+        match existing_id {
+            .Data(id) => {
+                let existing = m.data_objects.at(id)
+                if existing.tls != flags.tls {
+                    fail ModuleError.IncompatibleDataDefinition(name.clone())
+                }
+                let merged: Linkage = try {
+                    Linkage.merge(existing.linkage, linkage)?
+                } catch {
+                    _ => fail ModuleError.IncompatibleDeclaration(name.clone())
+                }
+                m.data_objects.update(id) { mut decl =>
+                    decl.linkage = merged
+                    decl.writable = decl.writable || flags.writable
+                }
+                return id
+            }
+            .Func(_) => {
+                fail ModuleError.IncompatibleDeclaration(name.clone())
+            }
+        }
+    }
+
+    let id: DataId = m.data_objects.push(DataDeclaration {
+        name: name.clone(),
+        linkage,
+        writable: flags.writable,
+        tls: flags.tls,
+        defined: false,
+    })
+    m.names.insert(name.clone(), FuncOrDataId.Data(id))
+    id
+}
+
+/// Declares an anonymous `Local` data object with `flags` (not entered in the name table).
+pub fn ModuleDeclarations.declare_anonymous_data(
+    mut m: ModuleDeclarations,
+    flags: DataFlags,
+) -> DataId {
+    let next_id: DataId = m.data_objects.next_key()
+    let anon_name: str = format_symbol_hex(".Ldata", next_id.as_u32())
+    m.data_objects.push(DataDeclaration {
+        name: move anon_name,
+        linkage: Linkage.Local,
+        writable: flags.writable,
+        tls: flags.tls,
+        defined: false,
+    })
+}
+
+/// Looks up a declared symbol by `name`, returning `.Some(FuncOrDataId)` if declared.
+@inline
+pub fn ModuleDeclarations.get_name(m: ModuleDeclarations, name: str) -> Option<FuncOrDataId> {
+    if m.names.get_view_str(name) is .Some(id_view) {
+        Option<FuncOrDataId>.Some(id_view.to_owned())
+    } else {
+        Option<FuncOrDataId>.None
+    }
+}
+
+/// Borrows the `FuncDeclaration` for `id`. Traps if `id` is out of range.
+@inline
+pub fn ModuleDeclarations.get_function_decl(
+    m: ModuleDeclarations,
+    id: FuncId,
+) -> view FuncDeclaration from { m } {
+    m.functions.at(id)
+}
+
+/// Borrows the `DataDeclaration` for `id`. Traps if `id` is out of range.
+@inline
+pub fn ModuleDeclarations.get_data_decl(
+    m: ModuleDeclarations,
+    id: DataId,
+) -> view DataDeclaration from { m } {
+    m.data_objects.at(id)
+}
+
+/// Marks function `id` as defined.
+///
+/// Fails `UndeclaredSymbol` if `id` is invalid, `InvalidImportDefinition` if its linkage is
+/// `Import`, or `DuplicateDefinition` if it was already marked defined.
+pub fn ModuleDeclarations.mark_function_defined(
+    mut m: ModuleDeclarations,
+    id: FuncId,
+) fails { ModuleError } {
+    if !m.functions.is_valid(id) {
+        fail ModuleError.UndeclaredSymbol(format_symbol_hex("funcid", id.as_u32()))
+    }
+    let decl = m.functions.at(id)
+    if !decl.linkage.is_definable() {
+        fail ModuleError.InvalidImportDefinition(decl.name.clone())
+    }
+    if decl.defined {
+        fail ModuleError.DuplicateDefinition(decl.name.clone())
+    }
+    m.functions.update(id) { mut d =>
+        d.defined = true
+    }
+}
+
+/// Marks data object `id` as defined.
+///
+/// Fails `UndeclaredSymbol` if `id` is invalid, `InvalidImportDefinition` if its linkage is
+/// `Import`, or `DuplicateDefinition` if it was already marked defined.
+pub fn ModuleDeclarations.mark_data_defined(
+    mut m: ModuleDeclarations,
+    id: DataId,
+) fails { ModuleError } {
+    if !m.data_objects.is_valid(id) {
+        fail ModuleError.UndeclaredSymbol(format_symbol_hex("dataid", id.as_u32()))
+    }
+    let decl = m.data_objects.at(id)
+    if !decl.linkage.is_definable() {
+        fail ModuleError.InvalidImportDefinition(decl.name.clone())
+    }
+    if decl.defined {
+        fail ModuleError.DuplicateDefinition(decl.name.clone())
+    }
+    m.data_objects.update(id) { mut d =>
+        d.defined = true
+    }
+}
+
+/// Imports module function `id` into IR `func`, returning its local `FuncRef`.
+///
+/// Uses Cranelift's exact convention: `ExternalName.User { namespace_: 0, index: id.as_u32() }`
+/// and `colocated = decl.linkage.is_final()`.
+pub fn ModuleDeclarations.declare_func_in_func(
+    m: ModuleDeclarations,
+    id: FuncId,
+    mut func: branelift_ir.Function,
+) -> branelift_ir.FuncRef {
+    let decl = m.functions.at(id)
+    let sig_ref: branelift_ir.SigRef = func.dfg.import_signature(decl.signature.clone())
+    let colocated: bool = decl.linkage.is_final()
+    func.dfg.import_function(branelift_ir.ExtFuncData {
+        name: branelift_ir.ExternalName.user(0u32, id.as_u32()),
+        signature: sig_ref,
+        colocated,
+    })
+}
+
+/// Imports module data object `id` into IR `func`, returning its local `GlobalValue`.
+///
+/// Uses Cranelift's exact convention: `ExternalName.User { namespace_: 1, index: id.as_u32() }`,
+/// zero offset, `colocated = decl.linkage.is_final()`, and `tls = decl.tls`.
+pub fn ModuleDeclarations.declare_data_in_func(
+    m: ModuleDeclarations,
+    id: DataId,
+    mut func: branelift_ir.Function,
+) -> branelift_ir.GlobalValue {
+    let decl = m.data_objects.at(id)
+    let colocated: bool = decl.linkage.is_final()
+    let tls: bool = decl.tls
+    func.create_global_value(branelift_ir.GlobalValueData.Symbol {
+        name: branelift_ir.ExternalName.user(1u32, id.as_u32()),
+        offset: branelift_ir.Imm64.new(0i64),
+        colocated,
+        tls,
+    })
+}
+
+/// Returns the total number of declared functions (named and anonymous).
+@inline
+pub fn ModuleDeclarations.num_functions(m: ModuleDeclarations) -> u64 {
+    m.functions.len()
+}
+
+/// Returns the total number of declared data objects (named and anonymous).
+@inline
+pub fn ModuleDeclarations.num_data(m: ModuleDeclarations) -> u64 {
+    m.data_objects.len()
+}
+
+/// Returns all allocated `FuncId` handles in declaration order.
+pub fn ModuleDeclarations.func_ids(m: ModuleDeclarations) -> Vec<FuncId> {
+    m.functions.keys()
+}
+
+/// Returns all allocated `DataId` handles in declaration order.
+pub fn ModuleDeclarations.data_ids(m: ModuleDeclarations) -> Vec<DataId> {
+    m.data_objects.keys()
+}
+
+/// Returns the standard C/linker symbol name for runtime library call `lc`, matching `cranelift-module`.
+pub fn default_libcall_names(lc: branelift_ir.LibCall) -> str {
+    match lc {
+        .Probestack => "__cranelift_probestack",
+        .CeilF32 => "ceilf",
+        .CeilF64 => "ceil",
+        .FloorF32 => "floorf",
+        .FloorF64 => "floor",
+        .TruncF32 => "truncf",
+        .TruncF64 => "trunc",
+        .NearestF32 => "nearbyintf",
+        .NearestF64 => "nearbyint",
+        .FmaF32 => "fmaf",
+        .FmaF64 => "fma",
+        .Memcpy => "memcpy",
+        .Memset => "memset",
+        .Memmove => "memmove",
+        .Memcmp => "memcmp",
+        .ElfTlsGetAddr => "__tls_get_addr",
+    }
+}

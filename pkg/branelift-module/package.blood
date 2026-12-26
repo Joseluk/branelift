@@ -1,0 +1,12 @@
+/// `branelift-module`: multi-function/data module declarations, linkage, and data descriptions, ported from `cranelift-module`.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_module"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "branelift_entity" }
+        Dep { name: "branelift_ir" }
+    ]
+    caps: []
+}

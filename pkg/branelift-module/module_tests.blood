@@ -1,0 +1,427 @@
+/// Comprehensive unit tests for `branelift_module` IDs, linkage, data descriptions, declarations, IR wiring, and libcall names.
+namespace branelift_module
+
+/// Builds a `(i64, i64) -> i64` SystemV signature for tests.
+priv fn binary_i64_sig() -> branelift_ir.Signature {
+    let sig = branelift_ir.Signature.new(branelift_ir.CallConv.SystemV)
+    sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    sig
+}
+
+/// Builds a `(i32) -> i32` SystemV signature for mismatch tests.
+priv fn unary_i32_sig() -> branelift_ir.Signature {
+    let sig = branelift_ir.Signature.new(branelift_ir.CallConv.SystemV)
+    sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I32))
+    sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I32))
+    sig
+}
+
+test "FuncId and DataId implement EntityRef, ReservedValue, PackedOption, and ExternalName mapping" {
+    let f0 = FuncId.from_u32(0u32)
+    let f7 = FuncId.from_u32(7u32)
+    assert f0.as_u32() == 0u32
+    assert f7.as_u32() == 7u32
+    assert f7.raw == 7u32
+    assert branelift_entity.EntityRef.index(f7) == 7u64
+    let f_round: FuncId = branelift_entity.EntityRef.new(7u64)
+    assert f_round == f7
+    assert f0 < f7
+    assert !branelift_entity.ReservedValue.is_reserved_value(f7)
+    let f_res: FuncId = branelift_entity.ReservedValue.reserved_value()
+    assert branelift_entity.ReservedValue.is_reserved_value(f_res)
+    assert FuncId.from_bits(f_res.as_bits()) == f_res
+    let pf = branelift_entity.PackedOption.from<FuncId>(f7)
+    assert pf.is_some() && pf.expand() == .Some(f7)
+    assert branelift_entity.PackedOption.none<FuncId>().is_none()
+    assert f7.to_external_name() == branelift_ir.ExternalName.user(0u32, 7u32)
+
+    let d0 = DataId.from_u32(0u32)
+    let d3 = DataId.from_u32(3u32)
+    assert d0.as_u32() == 0u32
+    assert d3.as_u32() == 3u32
+    assert d3.raw == 3u32
+    assert branelift_entity.EntityRef.index(d3) == 3u64
+    let d_round: DataId = branelift_entity.EntityRef.new(3u64)
+    assert d_round == d3
+    assert d0 < d3
+    assert !branelift_entity.ReservedValue.is_reserved_value(d3)
+    let d_res: DataId = branelift_entity.ReservedValue.reserved_value()
+    assert branelift_entity.ReservedValue.is_reserved_value(d_res)
+    assert DataId.from_bits(d_res.as_bits()) == d_res
+    let pd = branelift_entity.PackedOption.from<DataId>(d3)
+    assert pd.is_some() && pd.expand() == .Some(d3)
+    assert branelift_entity.PackedOption.none<DataId>().is_none()
+    assert d3.to_external_name() == branelift_ir.ExternalName.user(1u32, 3u32)
+
+    assert FuncOrDataId.Func(f7) != FuncOrDataId.Data(d3)
+}
+
+test "Linkage predicates and merge upgrade rules accept Import upgrades and reject conflicts" {
+    assert Linkage.Import.is_import()
+    assert !Linkage.Import.is_definable()
+    assert !Linkage.Import.is_final()
+    assert !Linkage.Import.requires_definition()
+
+    assert !Linkage.Local.is_import()
+    assert Linkage.Local.is_definable()
+    assert Linkage.Local.is_final()
+    assert Linkage.Local.requires_definition()
+
+    assert !Linkage.Preemptible.is_import()
+    assert Linkage.Preemptible.is_definable()
+    assert !Linkage.Preemptible.is_final()
+    assert !Linkage.Preemptible.requires_definition()
+
+    assert !Linkage.Hidden.is_import()
+    assert Linkage.Hidden.is_definable()
+    assert Linkage.Hidden.is_final()
+    assert Linkage.Hidden.requires_definition()
+
+    assert !Linkage.Export.is_import()
+    assert Linkage.Export.is_definable()
+    assert Linkage.Export.is_final()
+    assert Linkage.Export.requires_definition()
+
+    // Identity and Import upgrades succeed.
+    assert Linkage.merge(Linkage.Import, Linkage.Import)? == Linkage.Import
+    assert Linkage.merge(Linkage.Import, Linkage.Export)? == Linkage.Export
+    assert Linkage.merge(Linkage.Import, Linkage.Local)? == Linkage.Local
+    assert Linkage.merge(Linkage.Import, Linkage.Hidden)? == Linkage.Hidden
+    assert Linkage.merge(Linkage.Import, Linkage.Preemptible)? == Linkage.Preemptible
+    assert Linkage.merge(Linkage.Export, Linkage.Import)? == Linkage.Export
+    assert Linkage.merge(Linkage.Local, Linkage.Import)? == Linkage.Local
+    assert Linkage.merge(Linkage.Hidden, Linkage.Hidden)? == Linkage.Hidden
+    assert Linkage.merge(Linkage.Export, Linkage.Export)? == Linkage.Export
+
+    // Conflicting definable linkages fail with IncompatibleDeclaration.
+    let err_le: Option<ModuleError> = try {
+        let _ = Linkage.merge(Linkage.Local, Linkage.Export)?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_le is .Some(.IncompatibleDeclaration(_))
+
+    let err_eh: Option<ModuleError> = try {
+        let _ = Linkage.merge(Linkage.Export, Linkage.Hidden)?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_eh is .Some(.IncompatibleDeclaration(_))
+
+    let err_pl: Option<ModuleError> = try {
+        let _ = Linkage.merge(Linkage.Preemptible, Linkage.Local)?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_pl is .Some(.IncompatibleDeclaration(_))
+}
+
+test "ModuleDeclarations handles function and data declarations, anonymous symbols, and upgrades" {
+    let m = ModuleDeclarations.new()
+    assert m.num_functions() == 0u64
+    assert m.num_data() == 0u64
+    assert m.get_name("add") == .None
+
+    // Declare function as Import, then upgrade to Export.
+    let f_add = m.declare_function("add", Linkage.Import, binary_i64_sig())?
+    assert f_add == FuncId.from_u32(0u32)
+    assert m.get_name("add") == .Some(FuncOrDataId.Func(f_add))
+    assert m.get_function_decl(f_add).linkage == Linkage.Import
+    assert !m.get_function_decl(f_add).defined
+
+    let f_add2 = m.declare_function("add", Linkage.Export, binary_i64_sig())?
+    assert f_add2 == f_add
+    assert m.get_function_decl(f_add).linkage == Linkage.Export
+
+    // Subsequent Import declaration keeps Export linkage.
+    let f_add3 = m.declare_function("add", Linkage.Import, binary_i64_sig())?
+    assert f_add3 == f_add
+    assert m.get_function_decl(f_add).linkage == Linkage.Export
+
+    // Anonymous function is Local and does not populate the name map.
+    let f_anon = m.declare_anonymous_function(unary_i32_sig())
+    assert f_anon == FuncId.from_u32(1u32)
+    assert m.get_function_decl(f_anon).linkage == Linkage.Local
+    assert m.get_function_decl(f_anon).name == ".Lfn1"
+    assert m.get_name(".Lfn1") == .None
+
+    // Data declaration: Import -> Hidden, writable upgrades false -> true.
+    let d_tbl = m.declare_data("table", Linkage.Import, DataFlags.readonly())?
+    assert d_tbl == DataId.from_u32(0u32)
+    assert m.get_name("table") == .Some(FuncOrDataId.Data(d_tbl))
+    assert !m.get_data_decl(d_tbl).writable
+    assert !m.get_data_decl(d_tbl).tls
+
+    let d_tbl2 = m.declare_data("table", Linkage.Hidden, DataFlags.writable())?
+    assert d_tbl2 == d_tbl
+    assert m.get_data_decl(d_tbl).linkage == Linkage.Hidden
+    assert m.get_data_decl(d_tbl).writable
+
+    // Subsequent writable=false keeps writable=true.
+    let d_tbl3 = m.declare_data("table", Linkage.Import, DataFlags.readonly())?
+    assert d_tbl3 == d_tbl
+    assert m.get_data_decl(d_tbl).writable
+
+    // Anonymous TLS data object + DataFlags ergonomic helpers.
+    assert DataFlags {} == DataFlags.readonly()
+    assert DataFlags.readonly().with_writable(true) == DataFlags.writable()
+    assert DataFlags.readonly().with_tls(true) == DataFlags.tls_readonly()
+    assert DataFlags.writable().with_tls(true) == DataFlags.tls()
+    let d_anon = m.declare_anonymous_data(DataFlags.tls())
+    assert d_anon == DataId.from_u32(1u32)
+    assert m.get_data_decl(d_anon).linkage == Linkage.Local
+    assert m.get_data_decl(d_anon).writable
+    assert m.get_data_decl(d_anon).tls
+    assert m.get_data_decl(d_anon).name == ".Ldata1"
+    assert m.get_name(".Ldata1") == .None
+
+    assert m.num_functions() == 2u64
+    assert m.num_data() == 2u64
+    let fids = m.func_ids()
+    assert fids.len() == 2u64 && fids[0] == f_add && fids[1] == f_anon
+    let dids = m.data_ids()
+    assert dids.len() == 2u64 && dids[0] == d_tbl && dids[1] == d_anon
+}
+
+test "ModuleDeclarations rejects linkage mismatch, signature mismatch, kind collision, and bad definitions" {
+    let m = ModuleDeclarations.new()
+
+    // Local vs Export linkage mismatch on function.
+    let f_loc = m.declare_function("helper", Linkage.Local, binary_i64_sig())?
+    let err_link: Option<ModuleError> = try {
+        let _ = m.declare_function("helper", Linkage.Export, binary_i64_sig())?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_link == .Some(ModuleError.IncompatibleDeclaration("helper"))
+    assert m.get_function_decl(f_loc).linkage == Linkage.Local
+
+    // Signature mismatch on function redeclaration.
+    let err_sig: Option<ModuleError> = try {
+        let _ = m.declare_function("helper", Linkage.Local, unary_i32_sig())?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_sig == .Some(ModuleError.IncompatibleDeclaration("helper"))
+
+    // Func vs Data name collision (both directions).
+    let err_fd: Option<ModuleError> = try {
+        let _ = m.declare_data("helper", Linkage.Local, DataFlags.readonly())?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_fd == .Some(ModuleError.IncompatibleDeclaration("helper"))
+
+    let d_glob = m.declare_data("global_x", Linkage.Export, DataFlags.writable())?
+    let err_df: Option<ModuleError> = try {
+        let _ = m.declare_function("global_x", Linkage.Export, binary_i64_sig())?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_df == .Some(ModuleError.IncompatibleDeclaration("global_x"))
+
+    // Data TLS mismatch fails IncompatibleDataDefinition without mutating linkage.
+    let err_tls: Option<ModuleError> = try {
+        let _ = m.declare_data("global_x", Linkage.Export, DataFlags.tls())?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_tls == .Some(ModuleError.IncompatibleDataDefinition("global_x"))
+    assert !m.get_data_decl(d_glob).tls
+
+    // Data Local vs Export linkage mismatch.
+    let _ = m.declare_data("priv_buf", Linkage.Local, DataFlags.readonly())?
+    let err_dlink: Option<ModuleError> = try {
+        let _ = m.declare_data("priv_buf", Linkage.Export, DataFlags.readonly())?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_dlink == .Some(ModuleError.IncompatibleDeclaration("priv_buf"))
+
+    // Defining an Import function or data fails InvalidImportDefinition.
+    let f_ext = m.declare_function("puts", Linkage.Import, unary_i32_sig())?
+    let err_imp_f: Option<ModuleError> = try {
+        m.mark_function_defined(f_ext)?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_imp_f == .Some(ModuleError.InvalidImportDefinition("puts"))
+    assert !m.get_function_decl(f_ext).defined
+
+    let d_ext = m.declare_data("errno", Linkage.Import, DataFlags.tls())?
+    let err_imp_d: Option<ModuleError> = try {
+        m.mark_data_defined(d_ext)?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_imp_d == .Some(ModuleError.InvalidImportDefinition("errno"))
+
+    // Valid definition succeeds once; second definition fails DuplicateDefinition.
+    m.mark_function_defined(f_loc)?
+    assert m.get_function_decl(f_loc).defined
+    let err_dup_f: Option<ModuleError> = try {
+        m.mark_function_defined(f_loc)?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_dup_f == .Some(ModuleError.DuplicateDefinition("helper"))
+
+    m.mark_data_defined(d_glob)?
+    assert m.get_data_decl(d_glob).defined
+    let err_dup_d: Option<ModuleError> = try {
+        m.mark_data_defined(d_glob)?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_dup_d == .Some(ModuleError.DuplicateDefinition("global_x"))
+
+    // Out-of-range ID fails UndeclaredSymbol.
+    let err_undef_f: Option<ModuleError> = try {
+        m.mark_function_defined(FuncId.from_u32(99u32))?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_undef_f is .Some(.UndeclaredSymbol(_))
+
+    let err_undef_d: Option<ModuleError> = try {
+        m.mark_data_defined(DataId.from_u32(99u32))?
+        .None
+    } catch {
+        e => .Some(move e)
+    }
+    assert err_undef_d is .Some(.UndeclaredSymbol(_))
+
+    // ModuleError Show formatting covers every variant cleanly.
+    assert std.text.show(ModuleError.IncompatibleDeclaration("x")).contains("x")
+    assert std.text.show(ModuleError.DuplicateDefinition("y")).contains("y")
+    assert std.text.show(ModuleError.IncompatibleDataDefinition("z")).contains("z")
+    assert std.text.show(ModuleError.InvalidImportDefinition("imp")).contains("imp")
+    assert std.text.show(ModuleError.UndeclaredSymbol("u")).contains("u")
+    assert std.text.show(ModuleError.Backend("io")).contains("io")
+}
+
+test "declare_func_in_func and declare_data_in_func wire namespace 0/1 ExternalNames and colocated flags" {
+    let m = ModuleDeclarations.new()
+    let f_local = m.declare_function("local_fn", Linkage.Local, binary_i64_sig())?
+    let f_import = m.declare_function("ext_fn", Linkage.Import, unary_i32_sig())?
+    let f_preempt = m.declare_function("weak_fn", Linkage.Preemptible, unary_i32_sig())?
+
+    let d_export = m.declare_data("ro_const", Linkage.Export, DataFlags.readonly())?
+    let d_tls_imp = m.declare_data("tls_ext", Linkage.Import, DataFlags.tls())?
+
+    let ir_func = branelift_ir.Function.new()
+
+    // Functions use namespace 0 and colocated = linkage.is_final().
+    let ref_local = m.declare_func_in_func(f_local, mut ir_func)
+    let ext_local = ir_func.dfg.ext_funcs.at(ref_local)
+    assert ext_local.name == branelift_ir.ExternalName.User { namespace_: 0u32, index: 0u32 }
+    assert ext_local.colocated
+    assert ir_func.dfg.signatures.at(ext_local.signature) == binary_i64_sig()
+
+    let ref_import = m.declare_func_in_func(f_import, mut ir_func)
+    let ext_import = ir_func.dfg.ext_funcs.at(ref_import)
+    assert ext_import.name == branelift_ir.ExternalName.User { namespace_: 0u32, index: 1u32 }
+    assert !ext_import.colocated
+    assert ir_func.dfg.signatures.at(ext_import.signature) == unary_i32_sig()
+
+    let ref_preempt = m.declare_func_in_func(f_preempt, mut ir_func)
+    let ext_preempt = ir_func.dfg.ext_funcs.at(ref_preempt)
+    assert ext_preempt.name == branelift_ir.ExternalName.User { namespace_: 0u32, index: 2u32 }
+    assert !ext_preempt.colocated
+
+    // Data objects use namespace 1, zero offset, colocated = linkage.is_final(), and decl.tls.
+    let gv_export = m.declare_data_in_func(d_export, mut ir_func)
+    assert ir_func.global_values.at(gv_export) == branelift_ir.GlobalValueData.Symbol {
+        name: branelift_ir.ExternalName.User { namespace_: 1u32, index: 0u32 },
+        offset: branelift_ir.Imm64.new(0i64),
+        colocated: true,
+        tls: false,
+    }
+
+    let gv_tls = m.declare_data_in_func(d_tls_imp, mut ir_func)
+    assert ir_func.global_values.at(gv_tls) == branelift_ir.GlobalValueData.Symbol {
+        name: branelift_ir.ExternalName.User { namespace_: 1u32, index: 1u32 },
+        offset: branelift_ir.Imm64.new(0i64),
+        colocated: false,
+        tls: true,
+    }
+}
+
+test "DataDescription supports define, define_zeroinit, relocs, alignment, size, and clear" {
+    let d = DataDescription.new()
+    assert d.init == Init.Uninitialized
+    assert d.relocs.is_empty()
+    assert d.align == .None
+    assert !d.writable
+    assert !d.tls
+    assert d.size() == 0u64
+
+    d.define_zeroinit(256u64)
+    d.set_align(16u64)
+    d.writable = true
+    d.tls = true
+    let f1 = FuncId.from_u32(1u32)
+    let f2 = FuncId.from_u32(2u32)
+    let d4 = DataId.from_u32(4u32)
+    d.write_function_addr(8u32, f1)
+    d.write_function_addr(16u32, f2)
+    d.write_data_addr(32u32, d4, 27i64)
+
+    assert d.init == Init.Zeros(256u64)
+    assert d.size() == 256u64
+    assert d.align == .Some(16u64)
+    assert d.relocs.len() == 3u64
+    assert d.relocs[0] == DataReloc.Func { offset: 8u32, func: f1 }
+    assert d.relocs[1] == DataReloc.Func { offset: 16u32, func: f2 }
+    assert d.relocs[2] == DataReloc.Data { offset: 32u32, data: d4, addend: 27i64 }
+
+    d.clear()
+    assert d.init == Init.Uninitialized
+    assert d.relocs.is_empty()
+    assert d.align == .None
+    assert !d.writable
+    assert !d.tls
+    assert d.size() == 0u64
+
+    let payload: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    d.define(move payload)
+    assert d.size() == 4u64
+    assert d.init == Init.Bytes([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+    d.set_align(1u64)
+    assert d.align == .Some(1u64)
+}
+
+test "default_libcall_names maps every branelift_ir LibCall to its standard C symbol name" {
+    assert default_libcall_names(branelift_ir.LibCall.Probestack) == "__cranelift_probestack"
+    assert default_libcall_names(branelift_ir.LibCall.CeilF32) == "ceilf"
+    assert default_libcall_names(branelift_ir.LibCall.CeilF64) == "ceil"
+    assert default_libcall_names(branelift_ir.LibCall.FloorF32) == "floorf"
+    assert default_libcall_names(branelift_ir.LibCall.FloorF64) == "floor"
+    assert default_libcall_names(branelift_ir.LibCall.TruncF32) == "truncf"
+    assert default_libcall_names(branelift_ir.LibCall.TruncF64) == "trunc"
+    assert default_libcall_names(branelift_ir.LibCall.NearestF32) == "nearbyintf"
+    assert default_libcall_names(branelift_ir.LibCall.NearestF64) == "nearbyint"
+    assert default_libcall_names(branelift_ir.LibCall.FmaF32) == "fmaf"
+    assert default_libcall_names(branelift_ir.LibCall.FmaF64) == "fma"
+    assert default_libcall_names(branelift_ir.LibCall.Memcpy) == "memcpy"
+    assert default_libcall_names(branelift_ir.LibCall.Memset) == "memset"
+    assert default_libcall_names(branelift_ir.LibCall.Memmove) == "memmove"
+    assert default_libcall_names(branelift_ir.LibCall.Memcmp) == "memcmp"
+    assert default_libcall_names(branelift_ir.LibCall.ElfTlsGetAddr) == "__tls_get_addr"
+}
