@@ -1,0 +1,82 @@
+/// Differential fuzz verification executing 50 randomly generated SSA functions natively on the
+/// host x86-64 CPU via `JitModule` (`OptLevel.Speed`) and asserting bit-identical results against
+/// `branelift_interpreter`.
+namespace branelift_jit
+
+/// Evaluates `func` on `inputs` using `branelift_interpreter` and extracts its `i64` return value.
+priv fn interpret_i64(
+    func: branelift_ir.Function,
+    inputs: [i64],
+) -> i64 fails { branelift_interpreter.InterpError } {
+    let args: Vec<branelift_interpreter.DataValue> =
+        Vec.with_capacity<branelift_interpreter.DataValue>(inputs.len)
+    for i: u64 in 0u64..inputs.len {
+        args.push(branelift_interpreter.DataValue.i64(inputs[i]))
+    }
+    let store: branelift_interpreter.FunctionStore = branelift_interpreter.FunctionStore.new()
+    let interp: branelift_interpreter.Interpreter = branelift_interpreter.Interpreter.new(move store)
+    interp.with_step_limit(200_000u64)
+    let cf: branelift_interpreter.ControlFlow = interp.call_function(func, args.view_of())?
+    match cf {
+        .Return(vals) => {
+            if vals.len() != 1u64 {
+                fail branelift_interpreter.InterpError.InvalidOperand("expected 1 return value")
+            }
+            vals[0u64].to_i64_sext()?
+        }
+        .Trap(_) => fail branelift_interpreter.InterpError.InvalidOperand("unexpected trap in fuzz case"),
+    }
+}
+
+/// Dispatches `name` in `jit` with `0..=4` `i64` arguments from `inputs`.
+priv fn invoke_jit_i64(
+    jit: FinalizedJit,
+    name: str,
+    inputs: [i64],
+) -> i64 needs { branelift_jit_mem.Invoke } fails { JitError } {
+    match inputs.len {
+        0u64 => jit.call_0_i64(name)?,
+        1u64 => jit.call_1_i64(name, inputs[0u64])?,
+        2u64 => jit.call_2_i64(name, inputs[0u64], inputs[1u64])?,
+        3u64 => jit.call_3_i64(name, inputs[0u64], inputs[1u64], inputs[2u64])?,
+        4u64 => jit.call_4_i64(name, inputs[0u64], inputs[1u64], inputs[2u64], inputs[3u64])?,
+        _ => fail JitError.Codegen("unsupported fuzz arity > 4"),
+    }
+}
+
+test "differential fuzzing: 50 random SSA functions match bit-for-bit on native x86-64 CPU vs interpreter" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+        let fuzz_cfg: branelift_fuzzgen.FuzzConfig = branelift_fuzzgen.FuzzConfig.default()
+            .with_call_conv(branelift_codegen_x64.host_call_conv())
+        let jit_flags: branelift_ir.Flags = branelift_ir.Flags.default()
+            .with_opt_level(branelift_ir.OptLevel.Speed)
+            .with_verifier(true)
+
+        let passed: u64 = 0u64
+        for seed: u64 in 0u64..50u64 {
+            let tc: branelift_fuzzgen.GeneratedTestCase =
+                branelift_fuzzgen.generate_i64_function(seed, fuzz_cfg)
+            let expected: i64 = interpret_i64(tc.func, tc.inputs.view_of())?
+
+            let m: JitModule = JitModule.new(jit_flags)
+            let fn_name: str = "fuzz_seed_${seed}"
+            let id: branelift_module.FuncId = m.declare_function(
+                fn_name,
+                branelift_module.Linkage.Export,
+                tc.func.signature.clone(),
+            )?
+            m.define_function(id, move tc.func)?
+
+            let jit: FinalizedJit = m.finalize_definitions()?
+            defer FinalizedJit.free(move jit)
+
+            let actual: i64 = invoke_jit_i64(jit, fn_name, tc.inputs.view_of())?
+            assert actual == expected
+            passed += 1u64
+        }
+        assert passed == 50u64
+    }
+    }
+}

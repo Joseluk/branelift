@@ -1,0 +1,451 @@
+/// JIT error definitions, layout planning, symbol resolution, and W^X staging relocation patching.
+namespace branelift_jit
+
+/// Byte alignment enforced for every JIT-compiled function entry point.
+priv const FUNC_ALIGNMENT: u64 = 16u64
+/// Default byte alignment for writable JIT data objects.
+priv const WRITABLE_DATA_ALIGNMENT: u64 = 8u64
+/// Default byte alignment for read-only JIT data objects.
+priv const READONLY_DATA_ALIGNMENT: u64 = 1u64
+/// Canonical x86-64 trap filler byte (`int3`) used for inter-function alignment padding.
+priv const CODE_PAD_BYTE: u8 = 0xCCu8
+/// Maximum positive signed 32-bit displacement (`i32::MAX`).
+priv const REL32_MAX_POS: u64 = 2_147_483_647u64
+/// Maximum magnitude of a negative signed 32-bit displacement (`-i32::MIN`).
+priv const REL32_MAX_NEG: u64 = 2_147_483_648u64
+
+/// Recoverable errors produced by JIT declaration, compilation, relocation, memory protection, or invocation.
+@derive(Eq)
+pub enum JitError {
+    Module(str),
+    Codegen(str),
+    Memory(str),
+    UnresolvedSymbol(str),
+    RelocOutOfRange(str),
+    FunctionNotFinalized(str),
+}
+
+impl Show for JitError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Module(msg) => {
+                s.push("JIT module error: ")
+                s.push(msg)
+            }
+            .Codegen(msg) => {
+                s.push("JIT codegen error: ")
+                s.push(msg)
+            }
+            .Memory(msg) => {
+                s.push("JIT memory error: ")
+                s.push(msg)
+            }
+            .UnresolvedSymbol(msg) => {
+                s.push("JIT unresolved symbol: ")
+                s.push(msg)
+            }
+            .RelocOutOfRange(msg) => {
+                s.push("JIT relocation out of range: ")
+                s.push(msg)
+            }
+            .FunctionNotFinalized(msg) => {
+                s.push("JIT function not finalized: ")
+                s.push(msg)
+            }
+        }
+    }
+}
+
+/// Converts a `branelift_module.ModuleError` into `JitError.Module`.
+priv fn module_error(e: branelift_module.ModuleError) -> JitError {
+    let msg: str = ""
+    Show.show(e, mut msg)
+    JitError.Module(move msg)
+}
+
+/// Converts a `branelift_jit_mem.JitMemError` into `JitError.Memory`.
+priv fn memory_error(e: branelift_jit_mem.JitMemError) -> JitError {
+    let msg: str = ""
+    Show.show(e, mut msg)
+    JitError.Memory(move msg)
+}
+
+/// Converts a `branelift_codegen_x64.CodegenError` into `JitError.Codegen`.
+priv fn codegen_error(e: branelift_codegen_x64.CodegenError) -> JitError {
+    let msg: str = ""
+    Show.show(e, mut msg)
+    JitError.Codegen(move msg)
+}
+
+/// Converts a `branelift_opt.VerifierErrors` into `JitError.Codegen`.
+priv fn verifier_error(e: branelift_opt.VerifierErrors) -> JitError {
+    let msg: str = ""
+    Show.show(e, mut msg)
+    JitError.Codegen(move msg)
+}
+
+/// Rounds `val` upward to the next multiple of power-of-two `align`.
+@inline
+priv fn align_up(val: u64, align: u64) -> u64 {
+    let a: u64 = if align <= 1u64 { 1u64 } else { align }
+    let mask: u64 = a - 1u64
+    (val + mask) & (std.u64.MAX - mask)
+}
+
+/// Adds a signed 64-bit addend to an unsigned 64-bit address with wrapping two's-complement arithmetic.
+@overflow(wrap)
+@inline
+priv fn addr_add_signed(addr: u64, addend: i64) -> u64 {
+    addr + addend.cast_unsigned()
+}
+
+/// Computes the two's-complement `u32` encoding of `-magnitude` for `magnitude <= 2^31`.
+@overflow(wrap)
+@inline
+priv fn neg_u32_from_u64(magnitude: u64) -> u32 {
+    (0u64 - magnitude).to_u32()
+}
+
+/// Writes `val` as 4 little-endian bytes into `buf` starting at `offset`.
+priv fn write_u32_le(mut buf: Vec<u8>, offset: u64, val: u32) {
+    buf.items.set(offset, (val & 0xFFu32).to_u8())
+    buf.items.set(offset + 1u64, ((val >> 8u32) & 0xFFu32).to_u8())
+    buf.items.set(offset + 2u64, ((val >> 16u32) & 0xFFu32).to_u8())
+    buf.items.set(offset + 3u64, ((val >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Writes `val` as 8 little-endian bytes into `buf` starting at `offset`.
+priv fn write_u64_le(mut buf: Vec<u8>, offset: u64, val: u64) {
+    buf.items.set(offset, (val & 0xFFu64).to_u8())
+    buf.items.set(offset + 1u64, ((val >> 8u64) & 0xFFu64).to_u8())
+    buf.items.set(offset + 2u64, ((val >> 16u64) & 0xFFu64).to_u8())
+    buf.items.set(offset + 3u64, ((val >> 24u64) & 0xFFu64).to_u8())
+    buf.items.set(offset + 4u64, ((val >> 32u64) & 0xFFu64).to_u8())
+    buf.items.set(offset + 5u64, ((val >> 40u64) & 0xFFu64).to_u8())
+    buf.items.set(offset + 6u64, ((val >> 48u64) & 0xFFu64).to_u8())
+    buf.items.set(offset + 7u64, ((val >> 56u64) & 0xFFu64).to_u8())
+}
+
+/// Computes the 32-bit PC-relative displacement `(target_addr + addend) - site_addr`, failing
+/// `JitError.RelocOutOfRange` if it does not fit in a signed `i32`.
+priv fn compute_rel32(
+    target_addr: u64,
+    addend: i64,
+    site_addr: u64,
+    target_name: branelift_ir.ExternalName,
+) -> u32 fails { JitError } {
+    let eff: u64 = addr_add_signed(target_addr, addend)
+    if eff >= site_addr {
+        let diff: u64 = eff - site_addr
+        if diff > REL32_MAX_POS {
+            fail JitError.RelocOutOfRange(std.text.show(target_name))
+        }
+        diff.to_u32()
+    } else {
+        let diff: u64 = site_addr - eff
+        if diff > REL32_MAX_NEG {
+            fail JitError.RelocOutOfRange(std.text.show(target_name))
+        }
+        neg_u32_from_u64(diff)
+    }
+}
+
+/// Stored compiled machine code for a single defined function prior to finalization.
+priv struct CompiledEntry {
+    pub code: branelift_codegen_x64.CompiledCode
+}
+
+/// Stored data bytes and relocations for a single defined data object prior to finalization.
+priv struct DataEntry {
+    pub bytes: Vec<u8>
+    pub relocs: Vec<branelift_module.DataReloc>
+    pub align: u64
+    pub writable: bool
+    pub logical_size: u64
+}
+
+/// Pre-computed byte offsets and sizes for all functions and data objects during finalization.
+priv struct LayoutPlan {
+    pub code_total: u64
+    pub data_total: u64
+    pub any_writable: bool
+    pub func_offsets: Map<str, u64>
+    pub func_id_offsets: Vec<Option<u64>>
+    pub data_offsets: Map<str, u64>
+    pub data_id_offsets: Vec<Option<u64>>
+    pub data_id_sizes: Vec<u64>
+}
+
+/// Computes 16-byte-aligned code offsets and aligned data offsets for all defined entries.
+priv fn build_layout_plan(
+    declarations: branelift_module.ModuleDeclarations,
+    compiled_functions: [Option<CompiledEntry>],
+    data_objects: [Option<DataEntry>],
+) -> LayoutPlan {
+    let n_funcs: u64 = compiled_functions.len
+    let func_offsets: Map<str, u64> = Map.new<str, u64>()
+    let func_id_offsets: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n_funcs)
+    let code_cursor: u64 = 0u64
+
+    for i: u64 in 0u64..n_funcs {
+        if compiled_functions[i] is .Some(entry) {
+            code_cursor = align_up(code_cursor, FUNC_ALIGNMENT)
+            let off: u64 = code_cursor
+            let id: branelift_module.FuncId = branelift_module.FuncId.from_u32(i.to_u32())
+            let decl = declarations.get_function_decl(id)
+            func_offsets.insert(decl.name.clone(), off)
+            func_id_offsets.push(.Some(off))
+            let sz: u64 = entry.code.bytes.len()
+            code_cursor = code_cursor + (if sz == 0u64 { 1u64 } else { sz })
+        } else {
+            func_id_offsets.push(.None)
+        }
+    }
+
+    let n_data: u64 = data_objects.len
+    let data_offsets: Map<str, u64> = Map.new<str, u64>()
+    let data_id_offsets: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n_data)
+    let data_id_sizes: Vec<u64> = Vec.with_capacity<u64>(n_data)
+    let data_cursor: u64 = 0u64
+    let any_writable: bool = false
+
+    for i: u64 in 0u64..n_data {
+        if data_objects[i] is .Some(entry) {
+            data_cursor = align_up(data_cursor, entry.align)
+            let off: u64 = data_cursor
+            let id: branelift_module.DataId = branelift_module.DataId.from_u32(i.to_u32())
+            let decl = declarations.get_data_decl(id)
+            data_offsets.insert(decl.name.clone(), off)
+            data_id_offsets.push(.Some(off))
+            data_id_sizes.push(entry.logical_size)
+            if entry.writable {
+                any_writable = true
+            }
+            data_cursor = data_cursor + entry.bytes.len()
+        } else {
+            data_id_offsets.push(.None)
+            data_id_sizes.push(0u64)
+        }
+    }
+
+    LayoutPlan {
+        code_total: code_cursor,
+        data_total: data_cursor,
+        any_writable,
+        func_offsets: move func_offsets,
+        func_id_offsets: move func_id_offsets,
+        data_offsets: move data_offsets,
+        data_id_offsets: move data_id_offsets,
+        data_id_sizes: move data_id_sizes,
+    }
+}
+
+/// Resolves a module `FuncId` to its finalized virtual address (local code or host symbol table).
+priv fn resolve_func_id_addr(
+    declarations: branelift_module.ModuleDeclarations,
+    symbols: Map<str, u64>,
+    plan: LayoutPlan,
+    code_base: u64,
+    id: branelift_module.FuncId,
+) -> u64 fails { JitError } {
+    let idx: u64 = id.as_u32().to_u64()
+    if idx < plan.func_id_offsets.len() {
+        if plan.func_id_offsets[idx] is .Some(off) {
+            return code_base + off
+        }
+    }
+    if idx < declarations.num_functions() {
+        let decl = declarations.get_function_decl(id)
+        if symbols.get_view_str(decl.name) is .Some(addr) {
+            return addr.to_owned()
+        }
+        if decl.linkage == branelift_module.Linkage.Preemptible {
+            return 0u64
+        }
+        fail JitError.UnresolvedSymbol(decl.name.clone())
+    }
+    fail JitError.UnresolvedSymbol(std.text.show(id))
+}
+
+/// Resolves a module `DataId` to its finalized virtual address (local data or host symbol table).
+priv fn resolve_data_id_addr(
+    declarations: branelift_module.ModuleDeclarations,
+    symbols: Map<str, u64>,
+    plan: LayoutPlan,
+    data_base: u64,
+    id: branelift_module.DataId,
+) -> u64 fails { JitError } {
+    let idx: u64 = id.as_u32().to_u64()
+    if idx < plan.data_id_offsets.len() {
+        if plan.data_id_offsets[idx] is .Some(off) {
+            return data_base + off
+        }
+    }
+    if idx < declarations.num_data() {
+        let decl = declarations.get_data_decl(id)
+        if symbols.get_view_str(decl.name) is .Some(addr) {
+            return addr.to_owned()
+        }
+        if decl.linkage == branelift_module.Linkage.Preemptible {
+            return 0u64
+        }
+        fail JitError.UnresolvedSymbol(decl.name.clone())
+    }
+    fail JitError.UnresolvedSymbol(std.text.show(id))
+}
+
+/// Resolves an `ExternalName` relocation target to its finalized 64-bit virtual address.
+priv fn resolve_external_name(
+    declarations: branelift_module.ModuleDeclarations,
+    symbols: Map<str, u64>,
+    plan: LayoutPlan,
+    code_base: u64,
+    data_base: u64,
+    target: branelift_ir.ExternalName,
+) -> u64 fails { JitError } {
+    match target {
+        .User { namespace_, index } => {
+            if namespace_ == 0u32 {
+                let fid: branelift_module.FuncId = branelift_module.FuncId.from_u32(index)
+                resolve_func_id_addr(declarations, symbols, plan, code_base, fid)?
+            } else if namespace_ == 1u32 {
+                let did: branelift_module.DataId = branelift_module.DataId.from_u32(index)
+                resolve_data_id_addr(declarations, symbols, plan, data_base, did)?
+            } else {
+                fail JitError.UnresolvedSymbol(std.text.show(target))
+            }
+        }
+        .TestCase(name) => {
+            if declarations.get_name(name) is .Some(sym_id) {
+                match sym_id {
+                    .Func(fid) => return resolve_func_id_addr(declarations, symbols, plan, code_base, fid)?,
+                    .Data(did) => return resolve_data_id_addr(declarations, symbols, plan, data_base, did)?,
+                }
+            }
+            if symbols.get_view_str(name) is .Some(addr) {
+                return addr.to_owned()
+            }
+            fail JitError.UnresolvedSymbol(name.clone())
+        }
+        .LibCall(lc) => {
+            let sym_name: str = branelift_module.default_libcall_names(lc)
+            if symbols.get_view_str(sym_name) is .Some(addr) {
+                return addr.to_owned()
+            }
+            if declarations.get_name(sym_name) is .Some(sym_id) {
+                match sym_id {
+                    .Func(fid) => return resolve_func_id_addr(declarations, symbols, plan, code_base, fid)?,
+                    .Data(did) => return resolve_data_id_addr(declarations, symbols, plan, data_base, did)?,
+                }
+            }
+            fail JitError.UnresolvedSymbol(move sym_name)
+        }
+        .KnownSymbol(ks) => {
+            let sym_name: str = ks.name()
+            if symbols.get_view_str(sym_name) is .Some(addr) {
+                return addr.to_owned()
+            }
+            fail JitError.UnresolvedSymbol(move sym_name)
+        }
+    }
+}
+
+/// Copies all compiled functions into an RW staging buffer and patches every `CodeReloc`.
+priv fn stage_and_patch_code(
+    declarations: branelift_module.ModuleDeclarations,
+    symbols: Map<str, u64>,
+    compiled_functions: [Option<CompiledEntry>],
+    plan: LayoutPlan,
+    code_base: u64,
+    data_base: u64,
+) -> Vec<u8> fails { JitError } {
+    let alloc_size: u64 = if plan.code_total == 0u64 { 1u64 } else { plan.code_total }
+    let stage: Vec<u8> = Vec.filled<u8>(alloc_size, CODE_PAD_BYTE)
+
+    for i: u64 in 0u64..compiled_functions.len {
+        if compiled_functions[i] is .Some(entry) && plan.func_id_offsets[i] is .Some(func_off) {
+            let src: [u8] = entry.code.bytes.view_of()
+            for bi: u64 in 0u64..src.len {
+                stage.items.set(func_off + bi, src[bi])
+            }
+            let relocs: [branelift_codegen_x64.CodeReloc] = entry.code.relocs.view_of()
+            for ri: u64 in 0u64..relocs.len {
+                let reloc = relocs[ri]
+                let rel_off: u64 = reloc.offset.to_u64()
+                let patch_off: u64 = func_off + rel_off
+                let target_addr: u64 = resolve_external_name(
+                    declarations,
+                    symbols,
+                    plan,
+                    code_base,
+                    data_base,
+                    reloc.target,
+                )?
+                match reloc.kind {
+                    .CallRel32 | .PcRel32 => {
+                        if rel_off + 4u64 > src.len {
+                            fail JitError.RelocOutOfRange(std.text.show(reloc.target))
+                        }
+                        let site_addr: u64 = code_base + patch_off
+                        let rel32: u32 = compute_rel32(target_addr, reloc.addend, site_addr, reloc.target)?
+                        write_u32_le(mut stage, patch_off, rel32)
+                    }
+                    .Abs64 => {
+                        if rel_off + 8u64 > src.len {
+                            fail JitError.RelocOutOfRange(std.text.show(reloc.target))
+                        }
+                        let abs_val: u64 = addr_add_signed(target_addr, reloc.addend)
+                        write_u64_le(mut stage, patch_off, abs_val)
+                    }
+                }
+            }
+        }
+    }
+
+    stage
+}
+
+/// Copies all defined data objects into an RW staging buffer and patches every `DataReloc`.
+priv fn stage_and_patch_data(
+    declarations: branelift_module.ModuleDeclarations,
+    symbols: Map<str, u64>,
+    data_objects: [Option<DataEntry>],
+    plan: LayoutPlan,
+    code_base: u64,
+    data_base: u64,
+) -> Vec<u8> fails { JitError } {
+    let stage: Vec<u8> = Vec.filled<u8>(plan.data_total, 0u8)
+
+    for i: u64 in 0u64..data_objects.len {
+        if data_objects[i] is .Some(entry) && plan.data_id_offsets[i] is .Some(data_off) {
+            let src: [u8] = entry.bytes.view_of()
+            for bi: u64 in 0u64..src.len {
+                stage.items.set(data_off + bi, src[bi])
+            }
+            let relocs: [branelift_module.DataReloc] = entry.relocs.view_of()
+            for ri: u64 in 0u64..relocs.len {
+                match relocs[ri] {
+                    .Func { offset, func } => {
+                        let rel_off: u64 = offset.to_u64()
+                        if rel_off + 8u64 > src.len {
+                            fail JitError.RelocOutOfRange(std.text.show(func))
+                        }
+                        let addr: u64 = resolve_func_id_addr(declarations, symbols, plan, code_base, func)?
+                        write_u64_le(mut stage, data_off + rel_off, addr)
+                    }
+                    .Data { offset, data, addend } => {
+                        let rel_off: u64 = offset.to_u64()
+                        if rel_off + 8u64 > src.len {
+                            fail JitError.RelocOutOfRange(std.text.show(data))
+                        }
+                        let base_addr: u64 = resolve_data_id_addr(declarations, symbols, plan, data_base, data)?
+                        let addr: u64 = addr_add_signed(base_addr, addend)
+                        write_u64_le(mut stage, data_off + rel_off, addr)
+                    }
+                }
+            }
+        }
+    }
+
+    stage
+}

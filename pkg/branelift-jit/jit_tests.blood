@@ -1,0 +1,530 @@
+/// Live native x86-64 JIT execution tests: multi-function relocations, recursion, mutual recursion,
+/// floating-point codegen, data symbol relocations, and 50-seed CPU-vs-interpreter differential fuzzing.
+namespace branelift_jit
+
+/// Returns `true` on host platforms supporting live x86-64 JIT execution.
+priv fn live_x64_supported() -> bool {
+    match std.os.target() {
+        .Windows | .Linux => true
+        .MacOs | .Wasm => false
+    }
+}
+
+/// Builds a `Signature` with `params` and `rets` using `branelift_codegen_x64.host_call_conv()`.
+priv fn host_sig(
+    params: [branelift_ir.Type],
+    rets: [branelift_ir.Type],
+) -> branelift_ir.Signature {
+    let sig: branelift_ir.Signature = branelift_ir.Signature.new(branelift_codegen_x64.host_call_conv())
+    for i: u64 in 0u64..params.len {
+        sig.params.push(branelift_ir.AbiParam.new(params[i]))
+    }
+    for i: u64 in 0u64..rets.len {
+        sig.returns.push(branelift_ir.AbiParam.new(rets[i]))
+    }
+    sig
+}
+
+/// Builds a `Function` skeleton with `ExternalName.testcase(name)` and `sig`.
+priv fn new_func(name: str, move sig: branelift_ir.Signature) -> branelift_ir.Function {
+    branelift_ir.Function.with_name_signature(branelift_ir.ExternalName.testcase(name), move sig)
+}
+
+/// Encodes a slice of `i64` values as little-endian bytes for `DataDescription.define`.
+priv fn i64_slice_to_le_bytes(vals: [i64]) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vals.len * 8u64)
+    for i: u64 in 0u64..vals.len {
+        buf.push_u64_le(vals[i].cast_unsigned())
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "live JIT multi-function module: compute(x, y) calls square(x) twice and add(a, b) once" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+        let flags: branelift_ir.Flags = branelift_ir.Flags.default()
+            .with_opt_level(branelift_ir.OptLevel.Speed)
+        let m: JitModule = JitModule.new(flags)
+
+        // Declare all three functions with `CallConv.Fast` to also verify host ABI normalization.
+        let sig_sq: branelift_ir.Signature = branelift_ir.Signature.new(branelift_ir.CallConv.Fast)
+        sig_sq.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+        sig_sq.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+        let id_sq: branelift_module.FuncId = m.declare_function(
+            "square",
+            branelift_module.Linkage.Local,
+            sig_sq.clone(),
+        )?
+
+        let sig_add: branelift_ir.Signature = branelift_ir.Signature.new(branelift_ir.CallConv.Fast)
+        sig_add.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+        sig_add.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+        sig_add.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+        let id_add: branelift_module.FuncId = m.declare_function(
+            "add",
+            branelift_module.Linkage.Local,
+            sig_add.clone(),
+        )?
+
+        let id_compute: branelift_module.FuncId = m.declare_function(
+            "compute",
+            branelift_module.Linkage.Export,
+            sig_add.clone(),
+        )?
+
+        // Define square(x) = x * x
+        let f_sq: branelift_ir.Function = new_func("square", sig_sq.clone())
+        let b_sq = branelift_frontend.FunctionBuilder.new(move f_sq)
+        let sq_e = b_sq.create_block()
+        b_sq.append_block_params_for_function_params(sq_e)
+        b_sq.switch_to_block(sq_e)
+        b_sq.seal_block(sq_e)
+        let sx = b_sq.block_params(sq_e)[0u64]
+        let sx2 = b_sq.ins_imul(sx, sx)
+        let _ = b_sq.ins_return([sx2])
+        m.define_function(id_sq, b_sq.finalize())?
+
+        // Define add(a, b) = a + b
+        let f_add: branelift_ir.Function = new_func("add", sig_add.clone())
+        let b_add = branelift_frontend.FunctionBuilder.new(move f_add)
+        let add_e = b_add.create_block()
+        b_add.append_block_params_for_function_params(add_e)
+        b_add.switch_to_block(add_e)
+        b_add.seal_block(add_e)
+        let aps = b_add.block_params(add_e).to_vec()
+        let asum = b_add.ins_iadd(aps[0u64], aps[1u64])
+        let _ = b_add.ins_return([asum])
+        m.define_function(id_add, b_add.finalize())?
+
+        // Define compute(x, y) = add(square(x), square(y))
+        let f_cmp: branelift_ir.Function = new_func("compute", move sig_add)
+        let sq_ref: branelift_ir.FuncRef = m.declare_func_in_func(id_sq, mut f_cmp)
+        let add_ref: branelift_ir.FuncRef = m.declare_func_in_func(id_add, mut f_cmp)
+        let b_cmp = branelift_frontend.FunctionBuilder.new(move f_cmp)
+        let cmp_e = b_cmp.create_block()
+        b_cmp.append_block_params_for_function_params(cmp_e)
+        b_cmp.switch_to_block(cmp_e)
+        b_cmp.seal_block(cmp_e)
+        let cps = b_cmp.block_params(cmp_e).to_vec()
+        let c1 = b_cmp.ins_call(sq_ref, [cps[0u64]])
+        let x2 = b_cmp.inst_results(c1)[0u64]
+        let c2 = b_cmp.ins_call(sq_ref, [cps[1u64]])
+        let y2 = b_cmp.inst_results(c2)[0u64]
+        let c3 = b_cmp.ins_call(add_ref, [x2, y2])
+        let total = b_cmp.inst_results(c3)[0u64]
+        let _ = b_cmp.ins_return([total])
+        m.define_function(id_compute, b_cmp.finalize())?
+
+        let jit: FinalizedJit = m.finalize_definitions()?
+        defer FinalizedJit.free(move jit)
+
+        // All function entry addresses must be 16-byte aligned.
+        assert (jit.func_addr("square")? & 15u64) == 0u64
+        assert (jit.func_addr("add")? & 15u64) == 0u64
+        assert (jit.func_addr("compute")? & 15u64) == 0u64
+        assert jit.func_addr_by_id(id_compute)? == jit.func_addr("compute")?
+
+        assert jit.call_2_i64("compute", 3i64, 4i64)? == 25i64
+        assert jit.call_2_i64("compute", 5i64, 12i64)? == 169i64
+        assert jit.call_2_i64("compute", -7i64, 24i64)? == 625i64
+        assert jit.call_1_i64("square", 9i64)? == 81i64
+        assert jit.call_2_i64("add", 100i64, -58i64)? == 42i64
+    }
+    }
+}
+
+test "live JIT self-recursive factorial(n) via CallRel32" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+        let flags: branelift_ir.Flags = branelift_ir.Flags.default()
+            .with_opt_level(branelift_ir.OptLevel.Speed)
+        let m: JitModule = JitModule.new(flags)
+
+        let sig: branelift_ir.Signature = host_sig([branelift_ir.I64], [branelift_ir.I64])
+        let id_fact: branelift_module.FuncId = m.declare_function(
+            "factorial",
+            branelift_module.Linkage.Export,
+            sig.clone(),
+        )?
+
+        let f: branelift_ir.Function = new_func("factorial", move sig)
+        let self_ref: branelift_ir.FuncRef = m.declare_func_in_func(id_fact, mut f)
+        let b = branelift_frontend.FunctionBuilder.new(move f)
+        let entry = b.create_block()
+        let base_blk = b.create_block()
+        let rec_blk = b.create_block()
+        b.append_block_params_for_function_params(entry)
+
+        b.switch_to_block(entry)
+        let n = b.block_params(entry)[0u64]
+        let is_base = b.ins_icmp_imm(.SignedLessThanOrEqual, n, 1i64)
+        let _ = b.ins_brif(is_base, base_blk, [], rec_blk, [])
+
+        b.switch_to_block(base_blk)
+        let one = b.ins_iconst(branelift_ir.I64, 1i64)
+        let _ = b.ins_return([one])
+
+        b.switch_to_block(rec_blk)
+        let n_minus_1 = b.ins_iadd_imm(n, -1i64)
+        let rec_call = b.ins_call(self_ref, [n_minus_1])
+        let sub = b.inst_results(rec_call)[0u64]
+        let prod = b.ins_imul(n, sub)
+        let _ = b.ins_return([prod])
+        b.seal_all_blocks()
+
+        m.define_function(id_fact, b.finalize())?
+
+        let jit: FinalizedJit = m.finalize_definitions()?
+        defer FinalizedJit.free(move jit)
+
+        assert jit.call_1_i64("factorial", 0i64)? == 1i64
+        assert jit.call_1_i64("factorial", 1i64)? == 1i64
+        assert jit.call_1_i64("factorial", 6i64)? == 720i64
+        assert jit.call_1_i64("factorial", 12i64)? == 479_001_600i64
+    }
+    }
+}
+
+test "live JIT mutually recursive is_even(n) and is_odd(n)" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+        let flags: branelift_ir.Flags = branelift_ir.Flags.default()
+            .with_opt_level(branelift_ir.OptLevel.Speed)
+        let m: JitModule = JitModule.new(flags)
+
+        let sig: branelift_ir.Signature = host_sig([branelift_ir.I64], [branelift_ir.I64])
+        let id_even: branelift_module.FuncId = m.declare_function(
+            "is_even",
+            branelift_module.Linkage.Export,
+            sig.clone(),
+        )?
+        let id_odd: branelift_module.FuncId = m.declare_function(
+            "is_odd",
+            branelift_module.Linkage.Export,
+            sig.clone(),
+        )?
+
+        // is_even(n): if n == 0 { 1 } else { is_odd(n - 1) }
+        let f_even: branelift_ir.Function = new_func("is_even", sig.clone())
+        let odd_ref: branelift_ir.FuncRef = m.declare_func_in_func(id_odd, mut f_even)
+        let be = branelift_frontend.FunctionBuilder.new(move f_even)
+        let e0 = be.create_block()
+        let e_zero = be.create_block()
+        let e_step = be.create_block()
+        be.append_block_params_for_function_params(e0)
+        be.switch_to_block(e0)
+        let en = be.block_params(e0)[0u64]
+        let ez = be.ins_icmp_imm(.Equal, en, 0i64)
+        let _ = be.ins_brif(ez, e_zero, [], e_step, [])
+        be.switch_to_block(e_zero)
+        let e1 = be.ins_iconst(branelift_ir.I64, 1i64)
+        let _ = be.ins_return([e1])
+        be.switch_to_block(e_step)
+        let en1 = be.ins_iadd_imm(en, -1i64)
+        let ec = be.ins_call(odd_ref, [en1])
+        let er = be.inst_results(ec)[0u64]
+        let _ = be.ins_return([er])
+        be.seal_all_blocks()
+        m.define_function(id_even, be.finalize())?
+
+        // is_odd(n): if n == 0 { 0 } else { is_even(n - 1) }
+        let f_odd: branelift_ir.Function = new_func("is_odd", move sig)
+        let even_ref: branelift_ir.FuncRef = m.declare_func_in_func(id_even, mut f_odd)
+        let bo = branelift_frontend.FunctionBuilder.new(move f_odd)
+        let o0 = bo.create_block()
+        let o_zero = bo.create_block()
+        let o_step = bo.create_block()
+        bo.append_block_params_for_function_params(o0)
+        bo.switch_to_block(o0)
+        let on = bo.block_params(o0)[0u64]
+        let oz = bo.ins_icmp_imm(.Equal, on, 0i64)
+        let _ = bo.ins_brif(oz, o_zero, [], o_step, [])
+        bo.switch_to_block(o_zero)
+        let o_false = bo.ins_iconst(branelift_ir.I64, 0i64)
+        let _ = bo.ins_return([o_false])
+        bo.switch_to_block(o_step)
+        let on1 = bo.ins_iadd_imm(on, -1i64)
+        let oc = bo.ins_call(even_ref, [on1])
+        let or_v = bo.inst_results(oc)[0u64]
+        let _ = bo.ins_return([or_v])
+        bo.seal_all_blocks()
+        m.define_function(id_odd, bo.finalize())?
+
+        let jit: FinalizedJit = m.finalize_definitions()?
+        defer FinalizedJit.free(move jit)
+
+        assert jit.call_1_i64("is_even", 0i64)? == 1i64
+        assert jit.call_1_i64("is_odd", 0i64)? == 0i64
+        assert jit.call_1_i64("is_even", 1i64)? == 0i64
+        assert jit.call_1_i64("is_odd", 1i64)? == 1i64
+        assert jit.call_1_i64("is_even", 14i64)? == 1i64
+        assert jit.call_1_i64("is_odd", 14i64)? == 0i64
+        assert jit.call_1_i64("is_even", 17i64)? == 0i64
+        assert jit.call_1_i64("is_odd", 17i64)? == 1i64
+    }
+    }
+}
+
+test "live JIT floating-point hypotenuse(a, b) and f32/f64 invocation helpers" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+        let flags: branelift_ir.Flags = branelift_ir.Flags.default()
+            .with_opt_level(branelift_ir.OptLevel.Speed)
+        let m: JitModule = JitModule.new(flags)
+
+        // f64: hypotenuse(a, b) = sqrt(a*a + b*b)
+        let sig_h: branelift_ir.Signature = host_sig(
+            [branelift_ir.F64, branelift_ir.F64],
+            [branelift_ir.F64],
+        )
+        let id_h: branelift_module.FuncId = m.declare_function(
+            "hypotenuse",
+            branelift_module.Linkage.Export,
+            sig_h.clone(),
+        )?
+        let fh: branelift_ir.Function = new_func("hypotenuse", move sig_h)
+        let bh = branelift_frontend.FunctionBuilder.new(move fh)
+        let he = bh.create_block()
+        bh.append_block_params_for_function_params(he)
+        bh.switch_to_block(he)
+        bh.seal_block(he)
+        let hps = bh.block_params(he).to_vec()
+        let aa = bh.ins_fmul(hps[0u64], hps[0u64])
+        let bb = bh.ins_fmul(hps[1u64], hps[1u64])
+        let s = bh.ins_fadd(aa, bb)
+        let root = bh.ins_fsqrt(s)
+        let _ = bh.ins_return([root])
+        m.define_function(id_h, bh.finalize())?
+
+        // f64 unary: half(x) = x * 0.5
+        let sig_f64_1: branelift_ir.Signature = host_sig([branelift_ir.F64], [branelift_ir.F64])
+        let id_half: branelift_module.FuncId = m.declare_function(
+            "half_f64",
+            branelift_module.Linkage.Export,
+            sig_f64_1.clone(),
+        )?
+        let f_half: branelift_ir.Function = new_func("half_f64", move sig_f64_1)
+        let bhalf = branelift_frontend.FunctionBuilder.new(move f_half)
+        let h1e = bhalf.create_block()
+        bhalf.append_block_params_for_function_params(h1e)
+        bhalf.switch_to_block(h1e)
+        bhalf.seal_block(h1e)
+        let hx = bhalf.block_params(h1e)[0u64]
+        let c_half = bhalf.ins_f64const(0.5)
+        let hres = bhalf.ins_fmul(hx, c_half)
+        let _ = bhalf.ins_return([hres])
+        m.define_function(id_half, bhalf.finalize())?
+
+        // f32 unary & binary: neg_f32(x), add_f32(a, b)
+        let sig_f32_1: branelift_ir.Signature = host_sig([branelift_ir.F32], [branelift_ir.F32])
+        let id_neg32: branelift_module.FuncId = m.declare_function(
+            "neg_f32",
+            branelift_module.Linkage.Export,
+            sig_f32_1.clone(),
+        )?
+        let fn32: branelift_ir.Function = new_func("neg_f32", move sig_f32_1)
+        let bn32 = branelift_frontend.FunctionBuilder.new(move fn32)
+        let n32e = bn32.create_block()
+        bn32.append_block_params_for_function_params(n32e)
+        bn32.switch_to_block(n32e)
+        bn32.seal_block(n32e)
+        let nx = bn32.block_params(n32e)[0u64]
+        let nres = bn32.ins_fneg(nx)
+        let _ = bn32.ins_return([nres])
+        m.define_function(id_neg32, bn32.finalize())?
+
+        let sig_f32_2: branelift_ir.Signature = host_sig(
+            [branelift_ir.F32, branelift_ir.F32],
+            [branelift_ir.F32],
+        )
+        let id_add32: branelift_module.FuncId = m.declare_function(
+            "add_f32",
+            branelift_module.Linkage.Export,
+            sig_f32_2.clone(),
+        )?
+        let fa32: branelift_ir.Function = new_func("add_f32", move sig_f32_2)
+        let ba32 = branelift_frontend.FunctionBuilder.new(move fa32)
+        let a32e = ba32.create_block()
+        ba32.append_block_params_for_function_params(a32e)
+        ba32.switch_to_block(a32e)
+        ba32.seal_block(a32e)
+        let a32ps = ba32.block_params(a32e).to_vec()
+        let a32sum = ba32.ins_fadd(a32ps[0u64], a32ps[1u64])
+        let _ = ba32.ins_return([a32sum])
+        m.define_function(id_add32, ba32.finalize())?
+
+        let jit: FinalizedJit = m.finalize_definitions()?
+        defer FinalizedJit.free(move jit)
+
+        assert jit.call_2_f64("hypotenuse", 3.0, 4.0)? == 5.0
+        assert jit.call_2_f64("hypotenuse", 5.0, 12.0)? == 13.0
+        assert jit.call_1_f64("half_f64", 17.0)? == 8.5
+        assert jit.call_1_f32("neg_f32", 4.25f32)? == -4.25f32
+        assert jit.call_2_f32("add_f32", 1.5f32, 2.25f32)? == 3.75f32
+    }
+    }
+}
+
+test "live JIT data symbol Abs64 relocation, data-to-func pointer reloc, and error handling" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+        let flags: branelift_ir.Flags = branelift_ir.Flags.default()
+            .with_opt_level(branelift_ir.OptLevel.Speed)
+        let m: JitModule = JitModule.new(flags)
+
+        // Define read-only data table `[100, 200, 300, 400]`.
+        let id_table: branelift_module.DataId = m.declare_data(
+            "table",
+            branelift_module.Linkage.Local,
+            branelift_module.DataFlags.readonly(),
+        )?
+        let td: branelift_module.DataDescription = branelift_module.DataDescription.new()
+        td.set_align(8u64)
+        td.define(i64_slice_to_le_bytes([100i64, 200i64, 300i64, 400i64]))
+        m.define_data(id_table, td)?
+
+        // Define function `read_table(idx)` loading `table[idx]` via `GlobalValueData.Symbol`.
+        let sig_rt: branelift_ir.Signature = host_sig([branelift_ir.I64], [branelift_ir.I64])
+        let id_rt: branelift_module.FuncId = m.declare_function(
+            "read_table",
+            branelift_module.Linkage.Export,
+            sig_rt.clone(),
+        )?
+        let f_rt: branelift_ir.Function = new_func("read_table", move sig_rt)
+        let gv_table: branelift_ir.GlobalValue = m.declare_data_in_func(id_table, mut f_rt)
+        let b = branelift_frontend.FunctionBuilder.new(move f_rt)
+        let e = b.create_block()
+        b.append_block_params_for_function_params(e)
+        b.switch_to_block(e)
+        b.seal_block(e)
+        let idx = b.block_params(e)[0u64]
+        let base_ptr = b.ins_symbol_value(branelift_ir.I64, gv_table)
+        let byte_off = b.ins_imul_imm(idx, 8i64)
+        let elem_ptr = b.ins_iadd(base_ptr, byte_off)
+        let val = b.ins_load(branelift_ir.I64, branelift_ir.MemFlags.trusted(), elem_ptr, 0i32)
+        let _ = b.ins_return([val])
+        m.define_function(id_rt, b.finalize())?
+
+        // Define a data object holding a relocated function pointer to `read_table`.
+        let id_vtable: branelift_module.DataId = m.declare_data(
+            "vtable",
+            branelift_module.Linkage.Export,
+            branelift_module.DataFlags.readonly(),
+        )?
+        let vd: branelift_module.DataDescription = branelift_module.DataDescription.new()
+        vd.set_align(8u64)
+        vd.define_zeroinit(8u64)
+        vd.write_function_addr(0u32, id_rt)
+        m.define_data(id_vtable, vd)?
+
+        let jit: FinalizedJit = m.finalize_definitions()?
+        defer FinalizedJit.free(move jit)
+
+        assert jit.call_1_i64("read_table", 0i64)? == 100i64
+        assert jit.call_1_i64("read_table", 1i64)? == 200i64
+        assert jit.call_1_i64("read_table", 2i64)? == 300i64
+        assert jit.call_1_i64("read_table", 3i64)? == 400i64
+
+        // Verify the patched function pointer inside `vtable` equals `read_table`'s live entry address.
+        let vtable_bytes: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+        jit.read_data_into(id_vtable, 0u64, mut vtable_bytes.view_of_mut())?
+        let patched_fp: u64 = std.bytes.load_u64_le(vtable_bytes.view_of(), 0u64)
+        assert patched_fp == jit.func_addr("read_table")?
+
+        // Verify calling an unknown function fails cleanly with `FunctionNotFinalized`.
+        let missing_failed: bool = try {
+            let _ = jit.call_0_i64("does_not_exist")?
+            false
+        } catch {
+            JitError.FunctionNotFinalized(_) => true
+            e => fail e
+        }
+        assert missing_failed
+
+        // Verify register_symbol resolves an external host symbol address into JIT code (`Abs64`).
+        let ext_data: branelift_jit_mem.DataRegion = branelift_jit_mem.DataRegion.alloc(8u64)?
+        defer branelift_jit_mem.DataRegion.free(move ext_data)
+        ext_data.write(0u64, i64_slice_to_le_bytes([987_654_321i64]).view_of())?
+        let m_ext: JitModule = JitModule.new(flags)
+        m_ext.register_symbol("host_magic", ext_data.addr())
+        let id_host_sym: branelift_module.DataId = m_ext.declare_data(
+            "host_magic",
+            branelift_module.Linkage.Import,
+            branelift_module.DataFlags.readonly(),
+        )?
+        let sig_read_ext: branelift_ir.Signature = host_sig([], [branelift_ir.I64])
+        let id_read_ext: branelift_module.FuncId = m_ext.declare_function(
+            "read_host_magic",
+            branelift_module.Linkage.Export,
+            sig_read_ext.clone(),
+        )?
+        let f_re: branelift_ir.Function = new_func("read_host_magic", move sig_read_ext)
+        let gv_ext: branelift_ir.GlobalValue = m_ext.declare_data_in_func(id_host_sym, mut f_re)
+        let bre = branelift_frontend.FunctionBuilder.new(move f_re)
+        let re_e = bre.create_block()
+        bre.switch_to_block(re_e)
+        bre.seal_block(re_e)
+        let p_ext = bre.ins_symbol_value(branelift_ir.I64, gv_ext)
+        let v_ext = bre.ins_load(branelift_ir.I64, branelift_ir.MemFlags.trusted(), p_ext, 0i32)
+        let _ = bre.ins_return([v_ext])
+        m_ext.define_function(id_read_ext, bre.finalize())?
+        let ext_jit: FinalizedJit = m_ext.finalize_definitions()?
+        defer FinalizedJit.free(move ext_jit)
+        assert ext_jit.call_0_i64("read_host_magic")? == 987_654_321i64
+
+        // Verify unresolved external symbol fails cleanly with `UnresolvedSymbol` and leaks no pages.
+        let m_bad: JitModule = JitModule.new(flags)
+        let sig_ext: branelift_ir.Signature = host_sig([], [branelift_ir.I64])
+        let id_ext: branelift_module.FuncId = m_bad.declare_function(
+            "missing_host_fn",
+            branelift_module.Linkage.Import,
+            sig_ext.clone(),
+        )?
+        let id_caller: branelift_module.FuncId = m_bad.declare_function(
+            "bad_caller",
+            branelift_module.Linkage.Export,
+            sig_ext.clone(),
+        )?
+        let f_bad: branelift_ir.Function = new_func("bad_caller", move sig_ext)
+        let ext_ref: branelift_ir.FuncRef = m_bad.declare_func_in_func(id_ext, mut f_bad)
+        let bb = branelift_frontend.FunctionBuilder.new(move f_bad)
+        let be = bb.create_block()
+        bb.switch_to_block(be)
+        bb.seal_block(be)
+        let ci = bb.ins_call(ext_ref, [])
+        let rv = bb.inst_results(ci)[0u64]
+        let _ = bb.ins_return([rv])
+        m_bad.define_function(id_caller, bb.finalize())?
+
+        let unresolved_ok: bool = try {
+            let bad_jit: FinalizedJit = m_bad.finalize_definitions()?
+            FinalizedJit.free(move bad_jit)
+            false
+        } catch {
+            JitError.UnresolvedSymbol(sym) => sym == "missing_host_fn"
+            e => fail e
+        }
+        assert unresolved_ok
+
+        // Verify out-of-range rel32 (> 2 GiB) fails cleanly with `RelocOutOfRange`.
+        let reloc_oor_ok: bool = try {
+            let _ = compute_rel32(
+                0x0000_0002_0000_0000u64,
+                -4i64,
+                0x0000_0000_1000_0000u64,
+                branelift_ir.ExternalName.testcase("far_target"),
+            )?
+            false
+        } catch {
+            JitError.RelocOutOfRange(_) => true
+            e => fail e
+        }
+        assert reloc_oor_ok
+    }
+    }
+}

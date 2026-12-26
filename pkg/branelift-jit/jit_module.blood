@@ -1,0 +1,595 @@
+/// Just-In-Time native compilation module (`JitModule`) and linear `FinalizedJit` execution handle.
+namespace branelift_jit
+
+/// Unfinalized Just-In-Time compilation module accumulating functions, data objects, and external symbols.
+///
+/// Call `finalize_definitions(move m)` to lay out all code and data in contiguous OS pages,
+/// patch all inter-function and data relocations, and transition code pages to read-execute (W^X).
+pub struct JitModule {
+    priv declarations: branelift_module.ModuleDeclarations
+    priv flags: branelift_ir.Flags
+    priv compiled_functions: Vec<Option<CompiledEntry>>
+    priv data_objects: Vec<Option<DataEntry>>
+    priv symbols: Map<str, u64>
+}
+
+/// Creates a new empty `JitModule` configured with `flags`.
+pub fn JitModule.new(flags: branelift_ir.Flags) -> JitModule {
+    JitModule {
+        declarations: branelift_module.ModuleDeclarations.new(),
+        flags,
+        compiled_functions: Vec.new<Option<CompiledEntry>>(),
+        data_objects: Vec.new<Option<DataEntry>>(),
+        symbols: Map.new<str, u64>(),
+    }
+}
+
+/// Returns the compilation `Flags` configured on `m`.
+@inline
+pub fn JitModule.flags(m: JitModule) -> branelift_ir.Flags {
+    m.flags
+}
+
+/// Borrows the underlying `ModuleDeclarations` symbol table of `m`.
+@inline
+pub fn JitModule.declarations(
+    m: JitModule,
+) -> view branelift_module.ModuleDeclarations from { m } {
+    m.declarations
+}
+
+/// Registers an external host symbol `name` at raw virtual address `addr`.
+pub fn JitModule.register_symbol(mut m: JitModule, name: str, addr: u64) {
+    m.symbols.insert(name.clone(), addr)
+}
+
+/// Ensures `m.compiled_functions` has slots covering all declared `FuncId`s.
+priv fn ensure_func_slots(mut m: JitModule) {
+    let target: u64 = m.declarations.num_functions()
+    if m.compiled_functions.len() < target {
+        m.compiled_functions.reserve(target - m.compiled_functions.len())
+        while m.compiled_functions.len() < target {
+            m.compiled_functions.push(.None)
+        }
+    }
+}
+
+/// Ensures `m.data_objects` has slots covering all declared `DataId`s.
+priv fn ensure_data_slots(mut m: JitModule) {
+    let target: u64 = m.declarations.num_data()
+    if m.data_objects.len() < target {
+        m.data_objects.reserve(target - m.data_objects.len())
+        while m.data_objects.len() < target {
+            m.data_objects.push(.None)
+        }
+    }
+}
+
+/// Declares or redeclares a named function in `m`.
+///
+/// Signatures with `CallConv.Fast` are normalized to `branelift_codegen_x64.host_call_conv()`
+/// so direct inter-function calls and host entry points agree on the native host ABI.
+pub fn JitModule.declare_function(
+    mut m: JitModule,
+    name: str,
+    linkage: branelift_module.Linkage,
+    move sig: branelift_ir.Signature,
+) -> branelift_module.FuncId fails { JitError } {
+    if sig.call_conv == branelift_ir.CallConv.Fast {
+        sig.call_conv = branelift_codegen_x64.host_call_conv()
+    }
+    let id: branelift_module.FuncId = try {
+        m.declarations.declare_function(name, linkage, move sig)?
+    } catch {
+        e => fail module_error(e)
+    }
+    ensure_func_slots(mut m)
+    id
+}
+
+/// Declares an anonymous `Local` function in `m`.
+pub fn JitModule.declare_anonymous_function(
+    mut m: JitModule,
+    move sig: branelift_ir.Signature,
+) -> branelift_module.FuncId {
+    if sig.call_conv == branelift_ir.CallConv.Fast {
+        sig.call_conv = branelift_codegen_x64.host_call_conv()
+    }
+    let id: branelift_module.FuncId = m.declarations.declare_anonymous_function(move sig)
+    ensure_func_slots(mut m)
+    id
+}
+
+/// Declares or redeclares a named data object in `m`. Fails if `flags.tls` is enabled.
+pub fn JitModule.declare_data(
+    mut m: JitModule,
+    name: str,
+    linkage: branelift_module.Linkage,
+    flags: branelift_module.DataFlags,
+) -> branelift_module.DataId fails { JitError } {
+    if flags.tls {
+        fail JitError.Module("JIT module does not support TLS data objects")
+    }
+    let id: branelift_module.DataId = try {
+        m.declarations.declare_data(name, linkage, flags)?
+    } catch {
+        e => fail module_error(e)
+    }
+    ensure_data_slots(mut m)
+    id
+}
+
+/// Declares an anonymous `Local` data object in `m`. Fails if `flags.tls` is enabled.
+pub fn JitModule.declare_anonymous_data(
+    mut m: JitModule,
+    flags: branelift_module.DataFlags,
+) -> branelift_module.DataId fails { JitError } {
+    if flags.tls {
+        fail JitError.Module("JIT module does not support TLS data objects")
+    }
+    let id: branelift_module.DataId = m.declarations.declare_anonymous_data(flags)
+    ensure_data_slots(mut m)
+    id
+}
+
+/// Imports declared module function `id` into IR `func`, returning its local `FuncRef`.
+pub fn JitModule.declare_func_in_func(
+    m: JitModule,
+    id: branelift_module.FuncId,
+    mut func: branelift_ir.Function,
+) -> branelift_ir.FuncRef {
+    m.declarations.declare_func_in_func(id, mut func)
+}
+
+/// Imports declared module data object `id` into IR `func`, returning its local `GlobalValue`.
+pub fn JitModule.declare_data_in_func(
+    m: JitModule,
+    id: branelift_module.DataId,
+    mut func: branelift_ir.Function,
+) -> branelift_ir.GlobalValue {
+    m.declarations.declare_data_in_func(id, mut func)
+}
+
+/// Verifies (if enabled), optimizes (if `flags.opt_level != .None`), and compiles `func` to
+/// native x86-64 machine code for declared function `id`.
+pub fn JitModule.define_function(
+    mut m: JitModule,
+    id: branelift_module.FuncId,
+    move func: branelift_ir.Function,
+) fails { JitError } {
+    let idx: u64 = id.as_u32().to_u64()
+    if idx >= m.declarations.num_functions() {
+        fail JitError.Module("undeclared function id")
+    }
+    let decl = m.declarations.get_function_decl(id)
+    if !decl.linkage.is_definable() {
+        fail JitError.Module("cannot define imported function: ${decl.name}")
+    }
+    if decl.defined {
+        fail JitError.Module("duplicate function definition: ${decl.name}")
+    }
+
+    if func.signature.call_conv == branelift_ir.CallConv.Fast {
+        func.signature.call_conv = branelift_codegen_x64.host_call_conv()
+    }
+
+    if m.flags.enable_verifier {
+        try {
+            branelift_opt.verify_function(func, m.flags)?
+        } catch {
+            e => fail verifier_error(e)
+        }
+    }
+
+    if m.flags.opt_level != branelift_ir.OptLevel.None {
+        try {
+            let _ = branelift_opt.optimize_function(mut func, m.flags)?
+        } catch {
+            e => fail verifier_error(e)
+        }
+    }
+
+    let compiled: branelift_codegen_x64.CompiledCode = try {
+        branelift_codegen_x64.compile_function(func, m.flags)?
+    } catch {
+        e => fail codegen_error(e)
+    }
+
+    try {
+        m.declarations.mark_function_defined(id)?
+    } catch {
+        e => fail module_error(e)
+    }
+    ensure_func_slots(mut m)
+    m.compiled_functions.items.set(idx, .Some(CompiledEntry { code: move compiled }))
+}
+
+/// Defines the bytes, alignment, and pointer relocations for declared data object `id`.
+pub fn JitModule.define_data(
+    mut m: JitModule,
+    id: branelift_module.DataId,
+    desc: branelift_module.DataDescription,
+) fails { JitError } {
+    let idx: u64 = id.as_u32().to_u64()
+    if idx >= m.declarations.num_data() {
+        fail JitError.Module("undeclared data id")
+    }
+    let decl = m.declarations.get_data_decl(id)
+    if !decl.linkage.is_definable() {
+        fail JitError.Module("cannot define imported data: ${decl.name}")
+    }
+    if decl.defined {
+        fail JitError.Module("duplicate data definition: ${decl.name}")
+    }
+    if decl.tls || desc.tls {
+        fail JitError.Module("JIT module does not support TLS data objects")
+    }
+    let writable: bool = decl.writable || desc.writable
+
+    let (bytes, logical_size): (Vec<u8>, u64) = match desc.init {
+        .Uninitialized => fail JitError.Module("data object is uninitialized"),
+        .Zeros(sz) => {
+            let alloc_sz: u64 = if sz == 0u64 { 1u64 } else { sz }
+            (Vec.filled<u8>(alloc_sz, 0u8), sz)
+        }
+        .Bytes(src) => {
+            let sz: u64 = src.len()
+            if sz == 0u64 {
+                (Vec.filled<u8>(1u64, 0u8), 0u64)
+            } else {
+                (src.clone(), sz)
+            }
+        }
+    }
+
+    let default_align: u64 = if writable { WRITABLE_DATA_ALIGNMENT } else { READONLY_DATA_ALIGNMENT }
+    let align: u64 = match desc.align {
+        .Some(a) => if a > default_align { a } else { default_align },
+        .None => default_align,
+    }
+
+    try {
+        m.declarations.mark_data_defined(id)?
+    } catch {
+        e => fail module_error(e)
+    }
+    ensure_data_slots(mut m)
+    m.data_objects.items.set(
+        idx,
+        .Some(DataEntry {
+            bytes: move bytes,
+            relocs: desc.relocs.clone(),
+            align,
+            writable,
+            logical_size,
+        }),
+    )
+}
+
+/// Linear owner of finalized W^X executable code pages and optional data pages for a `JitModule`.
+///
+/// Must be explicitly released via `FinalizedJit.free(move jit)` so OS virtual memory never leaks.
+pub linear struct FinalizedJit {
+    priv code: branelift_jit_mem.CodeRegion
+    priv data: Option<branelift_jit_mem.DataRegion>
+    priv func_offsets: Map<str, u64>
+    priv func_id_offsets: Vec<Option<u64>>
+    priv data_offsets: Map<str, u64>
+    priv data_id_offsets: Vec<Option<u64>>
+    priv data_id_sizes: Vec<u64>
+}
+
+/// Finalizes all defined functions and data objects in `m` into contiguous W^X OS memory.
+///
+/// Allocates one `CodeRegion` (16-byte aligned functions) and an optional `DataRegion`,
+/// patches all `CallRel32`, `PcRel32`, `Abs64`, and data pointer relocations in RW staging
+/// buffers, writes the patched bytes, and flips code pages to read-execute (`finalize_rx`).
+/// Uses `errdefer` so OS pages are released cleanly if any step fails.
+pub fn JitModule.finalize_definitions(
+    move m: JitModule,
+) -> FinalizedJit needs { branelift_jit_mem.OsMem, branelift_jit_mem.CopyMem } fails { JitError } {
+    let plan: LayoutPlan = build_layout_plan(
+        m.declarations,
+        m.compiled_functions.view_of(),
+        m.data_objects.view_of(),
+    )
+    let alloc_code_size: u64 = if plan.code_total == 0u64 { 1u64 } else { plan.code_total }
+
+    let code: branelift_jit_mem.CodeRegion = try {
+        branelift_jit_mem.CodeRegion.alloc_rw(alloc_code_size)?
+    } catch {
+        e => fail memory_error(e)
+    }
+    errdefer branelift_jit_mem.CodeRegion.free(move code)
+    let code_base: u64 = code.base_addr()
+
+    if plan.data_total > 0u64 {
+        let data_reg: branelift_jit_mem.DataRegion = try {
+            branelift_jit_mem.DataRegion.alloc(plan.data_total)?
+        } catch {
+            e => fail memory_error(e)
+        }
+        errdefer branelift_jit_mem.DataRegion.free(move data_reg)
+        let data_base: u64 = data_reg.addr()
+
+        let code_stage: Vec<u8> = stage_and_patch_code(
+            m.declarations,
+            m.symbols,
+            m.compiled_functions.view_of(),
+            plan,
+            code_base,
+            data_base,
+        )?
+        let data_stage: Vec<u8> = stage_and_patch_data(
+            m.declarations,
+            m.symbols,
+            m.data_objects.view_of(),
+            plan,
+            code_base,
+            data_base,
+        )?
+
+        try {
+            code.write(0u64, code_stage.view_of())?
+            code.finalize_rx()?
+            data_reg.write(0u64, data_stage.view_of())?
+            if !plan.any_writable {
+                data_reg.finalize_ro()?
+            }
+        } catch {
+            e => fail memory_error(e)
+        }
+
+        let LayoutPlan {
+            func_offsets,
+            func_id_offsets,
+            data_offsets,
+            data_id_offsets,
+            data_id_sizes,
+            ..
+        } = move plan
+        FinalizedJit {
+            code: move code,
+            data: .Some(move data_reg),
+            func_offsets: move func_offsets,
+            func_id_offsets: move func_id_offsets,
+            data_offsets: move data_offsets,
+            data_id_offsets: move data_id_offsets,
+            data_id_sizes: move data_id_sizes,
+        }
+    } else {
+        let code_stage: Vec<u8> = stage_and_patch_code(
+            m.declarations,
+            m.symbols,
+            m.compiled_functions.view_of(),
+            plan,
+            code_base,
+            0u64,
+        )?
+        try {
+            code.write(0u64, code_stage.view_of())?
+            code.finalize_rx()?
+        } catch {
+            e => fail memory_error(e)
+        }
+
+        let LayoutPlan {
+            func_offsets,
+            func_id_offsets,
+            data_offsets,
+            data_id_offsets,
+            data_id_sizes,
+            ..
+        } = move plan
+        FinalizedJit {
+            code: move code,
+            data: .None,
+            func_offsets: move func_offsets,
+            func_id_offsets: move func_id_offsets,
+            data_offsets: move data_offsets,
+            data_id_offsets: move data_id_offsets,
+            data_id_sizes: move data_id_sizes,
+        }
+    }
+}
+
+/// Releases all OS virtual-memory pages owned by `jit`.
+pub fn FinalizedJit.free(move jit: FinalizedJit) needs { branelift_jit_mem.OsMem } {
+    let FinalizedJit { code, data, .. } = move jit
+    branelift_jit_mem.CodeRegion.free(move code)
+    match move data {
+        .Some(d) => branelift_jit_mem.DataRegion.free(move d)
+        .None => {}
+    }
+}
+
+/// Resolves the byte offset of named function `name` within `jit.code`.
+priv fn lookup_func_offset(jit: FinalizedJit, name: str) -> u64 fails { JitError } {
+    if jit.func_offsets.get_view_str(name) is .Some(off) {
+        return off.to_owned()
+    }
+    fail JitError.FunctionNotFinalized(name.clone())
+}
+
+/// Returns the finalized executable address of function `name`.
+pub fn FinalizedJit.func_addr(jit: FinalizedJit, name: str) -> u64 fails { JitError } {
+    let off: u64 = lookup_func_offset(jit, name)?
+    try { jit.code.entry_addr(off)? } catch { e => fail memory_error(e) }
+}
+
+/// Returns the finalized executable address of function `id`.
+pub fn FinalizedJit.func_addr_by_id(
+    jit: FinalizedJit,
+    id: branelift_module.FuncId,
+) -> u64 fails { JitError } {
+    let idx: u64 = id.as_u32().to_u64()
+    if idx < jit.func_id_offsets.len() {
+        if jit.func_id_offsets[idx] is .Some(off) {
+            return try { jit.code.entry_addr(off)? } catch { e => fail memory_error(e) }
+        }
+    }
+    fail JitError.FunctionNotFinalized(std.text.show(id))
+}
+
+/// Returns the finalized base address of named data object `name`.
+pub fn FinalizedJit.data_addr(jit: FinalizedJit, name: str) -> u64 fails { JitError } {
+    if jit.data_offsets.get_view_str(name) is .Some(off) && jit.data is .Some(d) {
+        return d.addr() + off.to_owned()
+    }
+    fail JitError.FunctionNotFinalized(name.clone())
+}
+
+/// Returns `(address, logical_size)` of finalized data object `id`.
+pub fn FinalizedJit.data_addr_by_id(
+    jit: FinalizedJit,
+    id: branelift_module.DataId,
+) -> (u64, u64) fails { JitError } {
+    let idx: u64 = id.as_u32().to_u64()
+    if idx < jit.data_id_offsets.len() {
+        if jit.data_id_offsets[idx] is .Some(off) && jit.data is .Some(d) {
+            return (d.addr() + off, jit.data_id_sizes[idx])
+        }
+    }
+    fail JitError.FunctionNotFinalized(std.text.show(id))
+}
+
+/// Copies `dst.len` bytes from finalized data object `id` starting at `offset` into `dst`.
+pub fn FinalizedJit.read_data_into(
+    jit: FinalizedJit,
+    id: branelift_module.DataId,
+    offset: u64,
+    mut dst: [u8],
+) needs { branelift_jit_mem.CopyMem } fails { JitError } {
+    let idx: u64 = id.as_u32().to_u64()
+    if idx < jit.data_id_offsets.len() {
+        if jit.data_id_offsets[idx] is .Some(base_off) && jit.data is .Some(d) {
+            let sz: u64 = jit.data_id_sizes[idx]
+            if offset > sz || dst.len > sz - offset {
+                fail JitError.Memory("data read out of bounds")
+            }
+            try {
+                d.read_into(base_off + offset, mut dst)?
+            } catch {
+                e => fail memory_error(e)
+            }
+            return
+        }
+    }
+    fail JitError.FunctionNotFinalized(std.text.show(id))
+}
+
+/// Invokes a 0-argument `() -> i64` JIT-compiled function by `name`.
+pub fn FinalizedJit.call_0_i64(
+    jit: FinalizedJit,
+    name: str,
+) -> i64 needs { branelift_jit_mem.Invoke } fails { JitError } {
+    let off: u64 = lookup_func_offset(jit, name)?
+    try { jit.code.call_0_i64(off)? } catch { e => fail memory_error(e) }
+}
+
+/// Invokes a 1-argument `(i64) -> i64` JIT-compiled function by `name`.
+pub fn FinalizedJit.call_1_i64(
+    jit: FinalizedJit,
+    name: str,
+    a0: i64,
+) -> i64 needs { branelift_jit_mem.Invoke } fails { JitError } {
+    let off: u64 = lookup_func_offset(jit, name)?
+    try { jit.code.call_1_i64(off, a0)? } catch { e => fail memory_error(e) }
+}
+
+/// Invokes a 2-argument `(i64, i64) -> i64` JIT-compiled function by `name`.
+pub fn FinalizedJit.call_2_i64(
+    jit: FinalizedJit,
+    name: str,
+    a0: i64,
+    a1: i64,
+) -> i64 needs { branelift_jit_mem.Invoke } fails { JitError } {
+    let off: u64 = lookup_func_offset(jit, name)?
+    try { jit.code.call_2_i64(off, a0, a1)? } catch { e => fail memory_error(e) }
+}
+
+/// Invokes a 3-argument `(i64, i64, i64) -> i64` JIT-compiled function by `name`.
+pub fn FinalizedJit.call_3_i64(
+    jit: FinalizedJit,
+    name: str,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> i64 needs { branelift_jit_mem.Invoke } fails { JitError } {
+    let off: u64 = lookup_func_offset(jit, name)?
+    try { jit.code.call_3_i64(off, a0, a1, a2)? } catch { e => fail memory_error(e) }
+}
+
+/// Invokes a 4-argument `(i64, i64, i64, i64) -> i64` JIT-compiled function by `name`.
+pub fn FinalizedJit.call_4_i64(
+    jit: FinalizedJit,
+    name: str,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+) -> i64 needs { branelift_jit_mem.Invoke } fails { JitError } {
+    let off: u64 = lookup_func_offset(jit, name)?
+    try { jit.code.call_4_i64(off, a0, a1, a2, a3)? } catch { e => fail memory_error(e) }
+}
+
+/// Invokes a 1-argument `(f64) -> f64` JIT-compiled function by `name`.
+pub fn FinalizedJit.call_1_f64(
+    jit: FinalizedJit,
+    name: str,
+    a0: f64,
+) -> f64 needs { branelift_jit_mem.Invoke } fails { JitError } {
+    let off: u64 = lookup_func_offset(jit, name)?
+    try { jit.code.call_1_f64(off, a0)? } catch { e => fail memory_error(e) }
+}
+
+/// Invokes a 2-argument `(f64, f64) -> f64` JIT-compiled function by `name`.
+pub fn FinalizedJit.call_2_f64(
+    jit: FinalizedJit,
+    name: str,
+    a0: f64,
+    a1: f64,
+) -> f64 needs { branelift_jit_mem.Invoke } fails { JitError } {
+    let off: u64 = lookup_func_offset(jit, name)?
+    try { jit.code.call_2_f64(off, a0, a1)? } catch { e => fail memory_error(e) }
+}
+
+/// Invokes a 1-argument `(f32) -> f32` JIT-compiled function by `name`.
+pub fn FinalizedJit.call_1_f32(
+    jit: FinalizedJit,
+    name: str,
+    a0: f32,
+) -> f32 needs { branelift_jit_mem.Invoke } fails { JitError } {
+    let off: u64 = lookup_func_offset(jit, name)?
+    try { jit.code.call_1_f32(off, a0)? } catch { e => fail memory_error(e) }
+}
+
+/// Invokes a 2-argument `(f32, f32) -> f32` JIT-compiled function by `name`.
+pub fn FinalizedJit.call_2_f32(
+    jit: FinalizedJit,
+    name: str,
+    a0: f32,
+    a1: f32,
+) -> f32 needs { branelift_jit_mem.Invoke } fails { JitError } {
+    let off: u64 = lookup_func_offset(jit, name)?
+    try { jit.code.call_2_f32(off, a0, a1)? } catch { e => fail memory_error(e) }
+}
+
+/// Invokes a 0-argument `() -> ()` void JIT-compiled function by `name`.
+pub fn FinalizedJit.call_0_void(
+    jit: FinalizedJit,
+    name: str,
+) needs { branelift_jit_mem.Invoke } fails { JitError } {
+    let off: u64 = lookup_func_offset(jit, name)?
+    try { jit.code.call_0_void(off)? } catch { e => fail memory_error(e) }
+}
+
+/// Invokes a 1-pointer-argument `(u64) -> i64` JIT-compiled function by `name`.
+pub fn FinalizedJit.call_1_ptr_i64(
+    jit: FinalizedJit,
+    name: str,
+    ptr: u64,
+) -> i64 needs { branelift_jit_mem.Invoke } fails { JitError } {
+    let off: u64 = lookup_func_offset(jit, name)?
+    try { jit.code.call_1_ptr_i64(off, ptr)? } catch { e => fail memory_error(e) }
+}
