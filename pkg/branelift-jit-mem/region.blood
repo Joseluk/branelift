@@ -1,0 +1,282 @@
+/// Linear W^X executable code regions and read-write/read-only JIT data regions with safe invocation helpers.
+namespace branelift_jit_mem
+
+/// Errors returned by JIT memory allocation, protection, bounds validation, and invocation.
+@derive(Copy, Eq, Show)
+pub enum JitMemError {
+    EmptyAllocation,
+    AllocFailed,
+    ProtectFailed,
+    OutOfBounds,
+    NotExecutable,
+    UnsupportedPlatform,
+    RelocOverflow,
+}
+
+/// Linear handle owning OS virtual-memory pages for JIT-compiled machine code.
+///
+/// Enforces W^X: pages start read-write for emission via `CodeRegion.write`, then transition
+/// one-way to read-execute via `CodeRegion.finalize_rx`. Because the type is `linear`, every
+/// allocated `CodeRegion` must be explicitly released with `CodeRegion.free(move r)`.
+pub linear struct CodeRegion {
+    priv base: u64
+    priv size: u64
+    priv capacity: u64
+    priv executable: bool
+}
+
+/// Allocate a read-write `CodeRegion` large enough for `size` bytes, rounded up to a page boundary.
+pub fn CodeRegion.alloc_rw(size: u64) -> CodeRegion needs { OsMem } fails { JitMemError } {
+    if size == 0u64 {
+        fail JitMemError.EmptyAllocation
+    }
+    let .Some(capacity) = page_align_up(size) else {
+        fail JitMemError.AllocFailed
+    }
+    let base = os_alloc_rw(capacity)?
+    CodeRegion {
+        base,
+        size,
+        capacity,
+        executable: false,
+    }
+}
+
+/// Copy `bytes` into `r` starting at `offset`.
+///
+/// Refuses with `JitMemError.NotExecutable` if `r` has already been finalized as read-execute,
+/// or `JitMemError.OutOfBounds` if `offset + bytes.len() > r.len()`.
+pub fn CodeRegion.write(mut r: CodeRegion, offset: u64, bytes: [u8]) needs { CopyMem } fails { JitMemError } {
+    if r.executable {
+        fail JitMemError.NotExecutable
+    }
+    let n = bytes.len()
+    if offset > r.size || n > r.size - offset {
+        fail JitMemError.OutOfBounds
+    }
+    if n > 0u64 {
+        let _ = CopyMem.copy_in(r.base + offset, bytes, n)
+    }
+}
+
+/// Switch `r` from read-write to read-execute (strict W^X) and flush the instruction cache.
+pub fn CodeRegion.finalize_rx(mut r: CodeRegion) needs { OsMem } fails { JitMemError } {
+    if r.executable {
+        return
+    }
+    os_protect_rx(r.base, r.capacity)?
+    r.executable = true
+}
+
+/// Return the page-aligned base virtual address of `r`.
+pub fn CodeRegion.base_addr(r: CodeRegion) -> u64 {
+    r.base
+}
+
+/// Return the executable entry address at `offset` within `r`.
+///
+/// Fails with `JitMemError.NotExecutable` if `r` is not yet finalized, or
+/// `JitMemError.OutOfBounds` if `offset >= r.len()`.
+pub fn CodeRegion.entry_addr(r: CodeRegion, offset: u64) -> u64 fails { JitMemError } {
+    if !r.executable {
+        fail JitMemError.NotExecutable
+    }
+    if offset >= r.size {
+        fail JitMemError.OutOfBounds
+    }
+    r.base + offset
+}
+
+/// True once `r` has been finalized with read-execute permissions.
+pub fn CodeRegion.is_executable(r: CodeRegion) -> bool {
+    r.executable
+}
+
+/// Logical byte length requested for `r`.
+pub fn CodeRegion.len(r: CodeRegion) -> u64 {
+    r.size
+}
+
+/// Page-aligned OS reservation size in bytes backing `r`.
+pub fn CodeRegion.capacity(r: CodeRegion) -> u64 {
+    r.capacity
+}
+
+/// Allocate a `CodeRegion`, copy `bytes` into it, and finalize it as read-execute.
+///
+/// Cleans up the OS mapping via `errdefer` if writing or protection fails.
+pub fn CodeRegion.from_code(bytes: [u8]) -> CodeRegion needs { OsMem, CopyMem } fails { JitMemError } {
+    let r = CodeRegion.alloc_rw(bytes.len())?
+    errdefer CodeRegion.free(move r)
+    r.write(0u64, bytes)?
+    r.finalize_rx()?
+    r
+}
+
+/// Release the OS virtual-memory pages owned by `r`.
+pub fn CodeRegion.free(move r: CodeRegion) needs { OsMem } {
+    let CodeRegion { base, size: _, capacity, executable: _ } = move r
+    os_free(base, capacity)
+}
+
+// --- Safe typed native call helpers on `CodeRegion` ---
+
+/// Invoke a 0-argument native function returning `i64` at `offset` inside `r`.
+pub fn CodeRegion.call_0_i64(r: CodeRegion, offset: u64) -> i64 needs { Invoke } fails { JitMemError } {
+    let fp = r.entry_addr(offset)?
+    Invoke.call_0_i64(fp)
+}
+
+/// Invoke a 1-argument `i64 -> i64` native function at `offset` inside `r`.
+pub fn CodeRegion.call_1_i64(r: CodeRegion, offset: u64, a0: i64) -> i64 needs { Invoke } fails { JitMemError } {
+    let fp = r.entry_addr(offset)?
+    Invoke.call_1_i64(fp, a0)
+}
+
+/// Invoke a 2-argument `(i64, i64) -> i64` native function at `offset` inside `r`.
+pub fn CodeRegion.call_2_i64(r: CodeRegion, offset: u64, a0: i64, a1: i64) -> i64 needs { Invoke } fails { JitMemError } {
+    let fp = r.entry_addr(offset)?
+    Invoke.call_2_i64(fp, a0, a1)
+}
+
+/// Invoke a 3-argument `(i64, i64, i64) -> i64` native function at `offset` inside `r`.
+pub fn CodeRegion.call_3_i64(r: CodeRegion, offset: u64, a0: i64, a1: i64, a2: i64) -> i64 needs { Invoke } fails { JitMemError } {
+    let fp = r.entry_addr(offset)?
+    Invoke.call_3_i64(fp, a0, a1, a2)
+}
+
+/// Invoke a 4-argument `(i64, i64, i64, i64) -> i64` native function at `offset` inside `r`.
+pub fn CodeRegion.call_4_i64(r: CodeRegion, offset: u64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 needs { Invoke } fails { JitMemError } {
+    let fp = r.entry_addr(offset)?
+    Invoke.call_4_i64(fp, a0, a1, a2, a3)
+}
+
+/// Invoke a 1-argument `f64 -> f64` native function at `offset` inside `r`.
+pub fn CodeRegion.call_1_f64(r: CodeRegion, offset: u64, a0: f64) -> f64 needs { Invoke } fails { JitMemError } {
+    let fp = r.entry_addr(offset)?
+    Invoke.call_1_f64(fp, a0)
+}
+
+/// Invoke a 2-argument `(f64, f64) -> f64` native function at `offset` inside `r`.
+pub fn CodeRegion.call_2_f64(r: CodeRegion, offset: u64, a0: f64, a1: f64) -> f64 needs { Invoke } fails { JitMemError } {
+    let fp = r.entry_addr(offset)?
+    Invoke.call_2_f64(fp, a0, a1)
+}
+
+/// Invoke a 1-argument `f32 -> f32` native function at `offset` inside `r`.
+pub fn CodeRegion.call_1_f32(r: CodeRegion, offset: u64, a0: f32) -> f32 needs { Invoke } fails { JitMemError } {
+    let fp = r.entry_addr(offset)?
+    Invoke.call_1_f32(fp, a0)
+}
+
+/// Invoke a 2-argument `(f32, f32) -> f32` native function at `offset` inside `r`.
+pub fn CodeRegion.call_2_f32(r: CodeRegion, offset: u64, a0: f32, a1: f32) -> f32 needs { Invoke } fails { JitMemError } {
+    let fp = r.entry_addr(offset)?
+    Invoke.call_2_f32(fp, a0, a1)
+}
+
+/// Invoke a 0-argument void native function at `offset` inside `r`.
+pub fn CodeRegion.call_0_void(r: CodeRegion, offset: u64) needs { Invoke } fails { JitMemError } {
+    let fp = r.entry_addr(offset)?
+    Invoke.call_0_void(fp)
+}
+
+/// Invoke a 1-pointer-argument `u64 -> i64` native function at `offset` inside `r`.
+pub fn CodeRegion.call_1_ptr_i64(r: CodeRegion, offset: u64, ptr: u64) -> i64 needs { Invoke } fails { JitMemError } {
+    let fp = r.entry_addr(offset)?
+    Invoke.call_1_ptr_i64(fp, ptr)
+}
+
+// --- Linear JIT data sections ---
+
+/// Linear handle owning OS virtual-memory pages for writable or read-only JIT data sections.
+///
+/// Must be explicitly released with `DataRegion.free(move d)`.
+pub linear struct DataRegion {
+    priv base: u64
+    priv size: u64
+    priv capacity: u64
+    priv readonly: bool
+}
+
+/// Allocate a read-write `DataRegion` for `size` bytes, rounded up to a page boundary.
+pub fn DataRegion.alloc(size: u64) -> DataRegion needs { OsMem } fails { JitMemError } {
+    if size == 0u64 {
+        fail JitMemError.EmptyAllocation
+    }
+    let .Some(capacity) = page_align_up(size) else {
+        fail JitMemError.AllocFailed
+    }
+    let base = os_alloc_rw(capacity)?
+    DataRegion {
+        base,
+        size,
+        capacity,
+        readonly: false,
+    }
+}
+
+/// Write `bytes` into `d` at `offset`.
+///
+/// Fails with `JitMemError.ProtectFailed` if `d` has been finalized read-only, or
+/// `JitMemError.OutOfBounds` if the write extends past `d.len()`.
+pub fn DataRegion.write(mut d: DataRegion, offset: u64, bytes: [u8]) needs { CopyMem } fails { JitMemError } {
+    if d.readonly {
+        fail JitMemError.ProtectFailed
+    }
+    let n = bytes.len()
+    if offset > d.size || n > d.size - offset {
+        fail JitMemError.OutOfBounds
+    }
+    if n > 0u64 {
+        let _ = CopyMem.copy_in(d.base + offset, bytes, n)
+    }
+}
+
+/// Read `dst.len()` bytes out of `d` starting at `offset` into `dst`.
+///
+/// Fails with `JitMemError.OutOfBounds` if the read extends past `d.len()`.
+pub fn DataRegion.read_into(d: DataRegion, offset: u64, mut dst: [u8]) needs { CopyMem } fails { JitMemError } {
+    let n = dst.len()
+    if offset > d.size || n > d.size - offset {
+        fail JitMemError.OutOfBounds
+    }
+    if n > 0u64 {
+        let _ = CopyMem.copy_out(mut dst, d.base + offset, n)
+    }
+}
+
+/// Return the base virtual address of `d`.
+pub fn DataRegion.addr(d: DataRegion) -> u64 {
+    d.base
+}
+
+/// Logical byte length requested for `d`.
+pub fn DataRegion.len(d: DataRegion) -> u64 {
+    d.size
+}
+
+/// Page-aligned OS reservation size in bytes backing `d`.
+pub fn DataRegion.capacity(d: DataRegion) -> u64 {
+    d.capacity
+}
+
+/// True once `d` has been sealed read-only via `DataRegion.finalize_ro`.
+pub fn DataRegion.is_readonly(d: DataRegion) -> bool {
+    d.readonly
+}
+
+/// Seal `d` as read-only so subsequent writes are rejected at both API and OS page-table levels.
+pub fn DataRegion.finalize_ro(mut d: DataRegion) needs { OsMem } fails { JitMemError } {
+    if d.readonly {
+        return
+    }
+    os_protect_ro(d.base, d.capacity)?
+    d.readonly = true
+}
+
+/// Release the OS virtual-memory pages owned by `d`.
+pub fn DataRegion.free(move d: DataRegion) needs { OsMem } {
+    let DataRegion { base, size: _, capacity, readonly: _ } = move d
+    os_free(base, capacity)
+}

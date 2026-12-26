@@ -1,0 +1,368 @@
+/// Live native x86-64 machine-code execution tests and W^X safety verification for `branelift_jit_mem`.
+namespace branelift_jit_mem
+
+priv fn host_int_arg0() -> branelift_x64_asm.Gpr {
+    if std.os.target() is std.os.Os.Windows {
+        branelift_x64_asm.RCX
+    } else {
+        branelift_x64_asm.RDI
+    }
+}
+
+priv fn host_int_arg1() -> branelift_x64_asm.Gpr {
+    if std.os.target() is std.os.Os.Windows {
+        branelift_x64_asm.RDX
+    } else {
+        branelift_x64_asm.RSI
+    }
+}
+
+priv fn host_int_arg2() -> branelift_x64_asm.Gpr {
+    if std.os.target() is std.os.Os.Windows {
+        branelift_x64_asm.R8
+    } else {
+        branelift_x64_asm.RDX
+    }
+}
+
+priv fn host_int_arg3() -> branelift_x64_asm.Gpr {
+    if std.os.target() is std.os.Os.Windows {
+        branelift_x64_asm.R9
+    } else {
+        branelift_x64_asm.RCX
+    }
+}
+
+priv fn run_live_x64_supported() -> bool {
+    match std.os.target() {
+        .Windows | .Linux => true
+        .MacOs | .Wasm => false
+    }
+}
+
+test "live x64 return constant 42 via CodeRegion" {
+    if !run_live_x64_supported() {
+        return
+    }
+    let buf = branelift_x64_asm.CodeBuffer.new()
+    branelift_x64_asm.mov_ri32(mut buf, .Q64, branelift_x64_asm.RAX, 42i32)
+    branelift_x64_asm.ret(mut buf)
+    let code = buf.finish()?
+
+    provide { std.Unsafe } {
+        provide { JitSys } {
+            let code_reg = CodeRegion.from_code(code.view_of())?
+            defer CodeRegion.free(move code_reg)
+            assert code_reg.is_executable()
+            assert code_reg.len() == code.len()
+            assert code_reg.capacity() >= PAGE_SIZE
+            assert code_reg.base_addr() != 0u64
+            let got = code_reg.call_0_i64(0u64)?
+            assert got == 42i64
+        }
+    }
+}
+
+test "live x64 integer add and 4-arg sum under host ABI" {
+    if !run_live_x64_supported() {
+        return
+    }
+    let a0 = host_int_arg0()
+    let a1 = host_int_arg1()
+    let a2 = host_int_arg2()
+    let a3 = host_int_arg3()
+
+    let buf = branelift_x64_asm.CodeBuffer.new()
+    // Entry 0: add(a, b) = a + b
+    branelift_x64_asm.mov_rr(mut buf, .Q64, branelift_x64_asm.RAX, a0)
+    branelift_x64_asm.alu_rr(mut buf, .Add, .Q64, branelift_x64_asm.RAX, a1)
+    branelift_x64_asm.ret(mut buf)
+
+    // Entry 1: sum4(a, b, c, d) = a + b + c + d
+    let sum4_off = buf.len()
+    branelift_x64_asm.mov_rr(mut buf, .Q64, branelift_x64_asm.RAX, a0)
+    branelift_x64_asm.alu_rr(mut buf, .Add, .Q64, branelift_x64_asm.RAX, a1)
+    branelift_x64_asm.alu_rr(mut buf, .Add, .Q64, branelift_x64_asm.RAX, a2)
+    branelift_x64_asm.alu_rr(mut buf, .Add, .Q64, branelift_x64_asm.RAX, a3)
+    branelift_x64_asm.ret(mut buf)
+
+    // Entry 2: sum3(a, b, c) = a + b + c
+    let sum3_off = buf.len()
+    branelift_x64_asm.mov_rr(mut buf, .Q64, branelift_x64_asm.RAX, a0)
+    branelift_x64_asm.alu_rr(mut buf, .Add, .Q64, branelift_x64_asm.RAX, a1)
+    branelift_x64_asm.alu_rr(mut buf, .Add, .Q64, branelift_x64_asm.RAX, a2)
+    branelift_x64_asm.ret(mut buf)
+
+    let code = buf.finish()?
+
+    provide { std.Unsafe } {
+        provide { JitSys } {
+            let code_reg = CodeRegion.from_code(code.view_of())?
+            defer CodeRegion.free(move code_reg)
+            assert code_reg.call_2_i64(0u64, 17i64, 25i64)? == 42i64
+            assert code_reg.call_2_i64(0u64, -100i64, 350i64)? == 250i64
+            assert code_reg.call_4_i64(sum4_off, 10i64, 20i64, 30i64, 40i64)? == 100i64
+            assert code_reg.call_3_i64(sum3_off, -5i64, 12i64, 35i64)? == 42i64
+        }
+    }
+}
+
+test "live x64 loop sum_1_to_n with labels and backward branch" {
+    if !run_live_x64_supported() {
+        return
+    }
+    let n_reg = host_int_arg0()
+    let buf = branelift_x64_asm.CodeBuffer.new()
+    let loop_lbl = buf.new_label()
+    let done_lbl = buf.new_label()
+
+    // rax = 0
+    branelift_x64_asm.alu_rr(mut buf, .Xor, .L32, branelift_x64_asm.RAX, branelift_x64_asm.RAX)
+    // if n <= 0 goto done
+    branelift_x64_asm.alu_ri(mut buf, .Cmp, .Q64, n_reg, 0i32)
+    branelift_x64_asm.jcc_label(mut buf, .LE, done_lbl)
+
+    // loop: rax += n; n -= 1; if n != 0 goto loop
+    buf.bind_label(loop_lbl)
+    branelift_x64_asm.alu_rr(mut buf, .Add, .Q64, branelift_x64_asm.RAX, n_reg)
+    branelift_x64_asm.dec_r(mut buf, .Q64, n_reg)
+    branelift_x64_asm.jcc_label(mut buf, .NZ, loop_lbl)
+
+    buf.bind_label(done_lbl)
+    branelift_x64_asm.ret(mut buf)
+
+    let code = buf.finish()?
+
+    provide { std.Unsafe } {
+        provide { JitSys } {
+            let code_reg = CodeRegion.from_code(code.view_of())?
+            defer CodeRegion.free(move code_reg)
+            assert code_reg.call_1_i64(0u64, 0i64)? == 0i64
+            assert code_reg.call_1_i64(0u64, -7i64)? == 0i64
+            assert code_reg.call_1_i64(0u64, 10i64)? == 55i64
+            assert code_reg.call_1_i64(0u64, 100i64)? == 5050i64
+        }
+    }
+}
+
+test "live x64 scalar f64 and f32 floating-point arithmetic" {
+    if !run_live_x64_supported() {
+        return
+    }
+    let buf = branelift_x64_asm.CodeBuffer.new()
+    // Entry 0: fadd_f64(a, b) -> xmm0 + xmm1
+    branelift_x64_asm.addsd(mut buf, branelift_x64_asm.XMM0, .Reg(branelift_x64_asm.XMM1))
+    branelift_x64_asm.ret(mut buf)
+
+    // Entry 1: fdouble_f64(a) -> xmm0 + xmm0
+    let dbl_f64_off = buf.len()
+    branelift_x64_asm.addsd(mut buf, branelift_x64_asm.XMM0, .Reg(branelift_x64_asm.XMM0))
+    branelift_x64_asm.ret(mut buf)
+
+    // Entry 2: fadd_f32(a, b) -> xmm0 + xmm1
+    let add_f32_off = buf.len()
+    branelift_x64_asm.addss(mut buf, branelift_x64_asm.XMM0, .Reg(branelift_x64_asm.XMM1))
+    branelift_x64_asm.ret(mut buf)
+
+    // Entry 3: fdouble_f32(a) -> xmm0 + xmm0
+    let dbl_f32_off = buf.len()
+    branelift_x64_asm.addss(mut buf, branelift_x64_asm.XMM0, .Reg(branelift_x64_asm.XMM0))
+    branelift_x64_asm.ret(mut buf)
+
+    let code = buf.finish()?
+
+    provide { std.Unsafe } {
+        provide { JitSys } {
+            let code_reg = CodeRegion.from_code(code.view_of())?
+            defer CodeRegion.free(move code_reg)
+            assert code_reg.call_2_f64(0u64, 1.5, 2.75)? == 4.25
+            assert code_reg.call_1_f64(dbl_f64_off, 3.5)? == 7.0
+            assert code_reg.call_2_f32(add_f32_off, 1.25f32, 2.5f32)? == 3.75f32
+            assert code_reg.call_1_f32(dbl_f32_off, 4.5f32)? == 9.0f32
+        }
+    }
+}
+
+test "live x64 void call and DataRegion pointer load" {
+    if !run_live_x64_supported() {
+        return
+    }
+    let ptr_reg = host_int_arg0()
+    let buf = branelift_x64_asm.CodeBuffer.new()
+
+    // Entry 0: void noop() { ret }
+    branelift_x64_asm.ret(mut buf)
+
+    // Entry 1: load_i64(ptr) -> *(i64*)ptr
+    let load_off = buf.len()
+    branelift_x64_asm.mov_rm(
+        mut buf,
+        .Q64,
+        branelift_x64_asm.RAX,
+        branelift_x64_asm.Amode.base_disp(ptr_reg, 0i32),
+    )
+    branelift_x64_asm.ret(mut buf)
+
+    let code = buf.finish()?
+
+    provide { std.Unsafe } {
+        provide { JitSys } {
+            let code_reg = CodeRegion.from_code(code.view_of())?
+            defer CodeRegion.free(move code_reg)
+            code_reg.call_0_void(0u64)?
+
+            let data = DataRegion.alloc(16u64)?
+            defer DataRegion.free(move data)
+            // Little-endian 0x0102_0304_0506_0708 = 72623859790382856
+            data.write(0u64, [0x08u8, 0x07u8, 0x06u8, 0x05u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8])?
+            data.finalize_ro()?
+            let loaded = code_reg.call_1_ptr_i64(load_off, data.addr())?
+            assert loaded == 72623859790382856i64
+        }
+    }
+}
+
+test "W^X safety bounds checks and DataRegion roundtrip" {
+    provide { std.Unsafe } {
+        provide { JitSys } {
+            // Empty allocation is rejected.
+            let empty_err = try {
+                let r = CodeRegion.alloc_rw(0u64)?
+                CodeRegion.free(move r)
+                JitMemError.AllocFailed
+            } catch { e => e }
+            assert empty_err == JitMemError.EmptyAllocation
+
+            let empty_from = try {
+                let r = CodeRegion.from_code([])?
+                CodeRegion.free(move r)
+                JitMemError.AllocFailed
+            } catch { e => e }
+            assert empty_from == JitMemError.EmptyAllocation
+
+            // Allocate a small RW code region.
+            let code_reg = CodeRegion.alloc_rw(8u64)?
+            defer CodeRegion.free(move code_reg)
+            assert !code_reg.is_executable()
+            assert code_reg.len() == 8u64
+
+            // Calling before finalize_rx fails NotExecutable.
+            let call_before_rx = try {
+                let _ = code_reg.call_0_i64(0u64)?
+                JitMemError.AllocFailed
+            } catch { e => e }
+            assert call_before_rx == JitMemError.NotExecutable
+
+            // Out-of-bounds write fails OutOfBounds.
+            let oob_write = try {
+                code_reg.write(6u64, [0x90u8, 0x90u8, 0x90u8])?
+                JitMemError.AllocFailed
+            } catch { e => e }
+            assert oob_write == JitMemError.OutOfBounds
+
+            let overflow_write = try {
+                code_reg.write(0xFFFF_FFFF_FFFF_FFFFu64, [0x90u8])?
+                JitMemError.AllocFailed
+            } catch { e => e }
+            assert overflow_write == JitMemError.OutOfBounds
+
+            // Valid write + finalize_rx.
+            code_reg.write(0u64, [0xC3u8])?
+            code_reg.finalize_rx()?
+            assert code_reg.is_executable()
+
+            // Writing to an already-finalized RX region fails NotExecutable.
+            let write_after_rx = try {
+                code_reg.write(0u64, [0x90u8])?
+                JitMemError.AllocFailed
+            } catch { e => e }
+            assert write_after_rx == JitMemError.NotExecutable
+
+            // Out-of-bounds entry_addr on RX region fails OutOfBounds.
+            let oob_entry = try {
+                let _ = code_reg.entry_addr(8u64)?
+                JitMemError.AllocFailed
+            } catch { e => e }
+            assert oob_entry == JitMemError.OutOfBounds
+
+            // DataRegion empty allocation, write/read roundtrip, bounds checks, finalize_ro.
+            let empty_data = try {
+                let d = DataRegion.alloc(0u64)?
+                DataRegion.free(move d)
+                JitMemError.AllocFailed
+            } catch { e => e }
+            assert empty_data == JitMemError.EmptyAllocation
+
+            let data = DataRegion.alloc(16u64)?
+            defer DataRegion.free(move data)
+            assert !data.is_readonly()
+            assert data.len() == 16u64
+            assert data.addr() != 0u64
+
+            data.write(4u64, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])?
+            let out: [u8; 4] = [0u8; 4]
+            data.read_into(4u64, mut out)?
+            assert out[0] == 0xDEu8
+            assert out[1] == 0xADu8
+            assert out[2] == 0xBEu8
+            assert out[3] == 0xEFu8
+
+            let data_oob_w = try {
+                data.write(14u64, [1u8, 2u8, 3u8])?
+                JitMemError.AllocFailed
+            } catch { e => e }
+            assert data_oob_w == JitMemError.OutOfBounds
+
+            let data_oob_r = try {
+                let tmp: [u8; 4] = [0u8; 4]
+                data.read_into(14u64, mut tmp)?
+                JitMemError.AllocFailed
+            } catch { e => e }
+            assert data_oob_r == JitMemError.OutOfBounds
+
+            data.finalize_ro()?
+            assert data.is_readonly()
+
+            let ro_write = try {
+                data.write(0u64, [0x01u8])?
+                JitMemError.AllocFailed
+            } catch { e => e }
+            assert ro_write == JitMemError.ProtectFailed
+
+            // Reading after finalize_ro still succeeds.
+            let out2: [u8; 4] = [0u8; 4]
+            data.read_into(4u64, mut out2)?
+            assert out2[0] == 0xDEu8 && out2[3] == 0xEFu8
+        }
+    }
+}
+
+test "page alignment and multi-page CodeRegion and DataRegion allocations" {
+    assert page_align_up(0u64) is .None
+    assert page_align_up(0xFFFF_FFFF_FFFF_FFFFu64) is .None
+    assert page_align_up(1u64) == .Some(4096u64)
+    assert page_align_up(4095u64) == .Some(4096u64)
+    assert page_align_up(4096u64) == .Some(4096u64)
+    assert page_align_up(4097u64) == .Some(8192u64)
+
+    provide { std.Unsafe } {
+        provide { JitSys } {
+            let big_code = CodeRegion.alloc_rw(5000u64)?
+            defer CodeRegion.free(move big_code)
+            assert big_code.len() == 5000u64
+            assert big_code.capacity() == 8192u64
+            big_code.write(4095u64, [0x90u8, 0xC3u8])?
+            big_code.finalize_rx()?
+            assert big_code.entry_addr(4095u64)? == big_code.base_addr() + 4095u64
+
+            let big_data = DataRegion.alloc(5000u64)?
+            defer DataRegion.free(move big_data)
+            assert big_data.len() == 5000u64
+            assert big_data.capacity() == 8192u64
+            big_data.write(4094u64, [0x11u8, 0x22u8, 0x33u8, 0x44u8])?
+            let got: [u8; 4] = [0u8; 4]
+            big_data.read_into(4094u64, mut got)?
+            assert got[0] == 0x11u8 && got[1] == 0x22u8 && got[2] == 0x33u8 && got[3] == 0x44u8
+        }
+    }
+}

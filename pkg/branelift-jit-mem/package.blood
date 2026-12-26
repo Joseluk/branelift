@@ -1,0 +1,16 @@
+/// `branelift-jit-mem`: W^X executable memory allocator and native `@indirect` JIT invoker for Branelift.
+/// Isolates all OS/FFI calls so the rest of Branelift stays pure Blood.
+Package {
+    name: "branelift_jit_mem"
+    version: "0.1.0"
+    src: "."
+    test_deps: [Dep { name: "branelift_x64_asm" }]
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "memcpy",
+            "VirtualAlloc", "VirtualProtect", "VirtualFree", "FlushInstructionCache", "GetCurrentProcess",
+            "mmap", "mprotect", "munmap",
+        ]
+    }
+}
