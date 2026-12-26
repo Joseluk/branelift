@@ -1,0 +1,20 @@
+/// `branelift-codegen`: unified Cranelift compilation pipeline (`Context`, `TargetIsa`, verify -> optimize -> x86-64/AArch64 codegen).
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_codegen"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "branelift_entity" }
+        Dep { name: "branelift_ir" }
+        Dep { name: "branelift_opt" }
+        Dep { name: "branelift_native" }
+        Dep { name: "branelift_codegen_x64", allow_ffi: true }
+        Dep { name: "branelift_codegen_aarch64" }
+    ]
+    test_deps: [
+        Dep { name: "branelift_reader" }
+        Dep { name: "branelift_frontend" }
+    ]
+    caps: []
+}

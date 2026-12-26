@@ -1,0 +1,420 @@
+/// End-to-end tests for `TargetIsa`, `Context`, and `compile_function` across x86-64
+/// (Windows/Linux) and AArch64 (Linux/macOS), covering CLIF reader & frontend IR,
+/// verifier rejection, `OptLevel.Speed` optimization, relocations, and traps.
+namespace branelift_codegen
+
+/// Parses a single CLIF function from `src`.
+priv fn parse_single_clif(src: str) -> branelift_ir.Function fails { branelift_reader.ParseError, std.NotFound } {
+    let funcs = branelift_reader.parse_functions(src)?
+    assert funcs.len() == 1u64
+    funcs.pop()?
+}
+
+/// Builds a `branelift_ir.Signature` with `cc`, `params`, and `rets`.
+priv fn build_sig(
+    cc: branelift_ir.CallConv,
+    params: [branelift_ir.Type],
+    rets: [branelift_ir.Type],
+) -> branelift_ir.Signature {
+    let sig = branelift_ir.Signature.new(cc)
+    for ty in params {
+        sig.params.push(branelift_ir.AbiParam.new(ty))
+    }
+    for ty in rets {
+        sig.returns.push(branelift_ir.AbiParam.new(ty))
+    }
+    sig
+}
+
+/// Builds a function via `branelift_frontend.FunctionBuilder` that computes `20 + 22` plus an
+/// unused dead computation `(a * 3) + 1`, returning the constant sum `42`.
+priv fn build_const_fold_func(cc: branelift_ir.CallConv) -> branelift_ir.Function {
+    let sig = build_sig(cc, [branelift_ir.I64], [branelift_ir.I64])
+    let func = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("const_fold"),
+        move sig,
+    )
+    let b = branelift_frontend.FunctionBuilder.new(move func)
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+
+    let ps = b.block_params(entry).to_vec()
+    let three = b.ins_iconst(branelift_ir.I64, 3i64)
+    let dead_mul = b.ins_imul(ps[0], three)
+    let one = b.ins_iconst(branelift_ir.I64, 1i64)
+    let _dead_add = b.ins_iadd(dead_mul, one)
+
+    let twenty = b.ins_iconst(branelift_ir.I64, 20i64)
+    let twenty_two = b.ins_iconst(branelift_ir.I64, 22i64)
+    let forty_two = b.ins_iadd(twenty, twenty_two)
+    let _ = b.ins_return([forty_two])
+    b.finalize()
+}
+
+/// Builds a function via `branelift_frontend.FunctionBuilder` containing a direct external call,
+/// `func_addr`, `symbol_value`, and conditional trap (`trapz`).
+priv fn build_relocs_and_traps_func(cc: branelift_ir.CallConv) -> branelift_ir.Function {
+    let sig = build_sig(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let func = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("caller_with_traps"),
+        move sig,
+    )
+    let b = branelift_frontend.FunctionBuilder.new(move func)
+
+    let callee_sig = build_sig(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let sig_ref = b.import_signature(move callee_sig)
+    let helper_ref = b.import_function(branelift_ir.ExtFuncData {
+        name: branelift_ir.ExternalName.testcase("helper_fn"),
+        signature: sig_ref,
+        colocated: false,
+    })
+    let table_gv = b.create_global_value(branelift_ir.GlobalValueData.Symbol {
+        name: branelift_ir.ExternalName.testcase("global_sym"),
+        offset: branelift_ir.Imm64.new(16i64),
+        colocated: false,
+        tls: false,
+    })
+
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+
+    let ps = b.block_params(entry).to_vec()
+    let _ = b.ins_trapz(ps[0], branelift_ir.TrapCode.IntegerDivisionByZero)
+    let call_inst = b.ins_call(helper_ref, [ps[0], ps[1]])
+    let call_res = b.inst_results(call_inst)[0]
+    let fn_ptr = b.ins_func_addr(branelift_ir.I64, helper_ref)
+    let gv_ptr = b.ins_global_value(branelift_ir.I64, table_gv)
+    let sum1 = b.ins_iadd(call_res, fn_ptr)
+    let sum2 = b.ins_iadd(sum1, gv_ptr)
+    let _ = b.ins_return([sum2])
+    b.finalize()
+}
+
+/// Counts total inserted instructions across all blocks in `func`.
+priv fn count_insts(func: branelift_ir.Function) -> u64 {
+    let total = 0u64
+    func.layout.for_each_block { block =>
+        func.layout.for_each_inst(block) { _ =>
+            total += 1u64
+        }
+    }
+    total
+}
+
+/// Returns whether `relocs` contains a relocation matching `kind`, `target`, and `addend`.
+priv fn has_reloc(
+    relocs: [CodeReloc],
+    kind: RelocKind,
+    target: branelift_ir.ExternalName,
+    addend: i64,
+) -> bool {
+    for r in relocs {
+        if r.kind == kind && r.target == target && r.addend == addend {
+            return true
+        }
+    }
+    false
+}
+
+test "TargetIsa detects host, parses supported triples, and rejects unsupported targets" {
+    let host = TargetIsa.host()
+    assert host.pointer_type() == branelift_ir.I64
+    assert host.pointer_bits() == 64u32
+    assert host.pointer_bytes() == 8u32
+    assert host.name() == "x86_64" || host.name() == "aarch64"
+
+    let base_flags = branelift_ir.Flags.default()
+    let win_x64 = TargetIsa.from_name("x86_64-pc-windows-msvc", base_flags)?
+    assert win_x64.name() == "x86_64"
+    assert win_x64.pointer_type() == branelift_ir.I64
+    assert win_x64.default_call_conv() == branelift_ir.CallConv.WindowsFastcall
+    assert std.text.show(win_x64) == "x86_64-windows"
+
+    let linux_x64 = TargetIsa.from_name("x86_64-unknown-linux-gnu", base_flags)?
+    assert linux_x64.name() == "x86_64"
+    assert linux_x64.default_call_conv() == branelift_ir.CallConv.SystemV
+
+    let linux_arm = TargetIsa.from_name("aarch64-unknown-linux-gnu", base_flags)?
+    assert linux_arm.name() == "aarch64"
+    assert linux_arm.default_call_conv() == branelift_ir.CallConv.SystemV
+
+    let mac_arm = TargetIsa.from_name("aarch64-apple-darwin", base_flags)?
+    assert mac_arm.name() == "aarch64"
+    assert mac_arm.default_call_conv() == branelift_ir.CallConv.AppleAarch64
+
+    let from_t = TargetIsa.from_triple(
+        branelift_ir.TargetTriple.new(.Aarch64, .MacOS),
+        base_flags.with_opt_level(.Speed),
+    )?
+    assert from_t == mac_arm.with_opt_level(.Speed)
+
+    let bad_arch = try TargetIsa.from_name("riscv64-unknown-linux-gnu", base_flags)
+    assert bad_arch is .Err(.UnsupportedTarget(_))
+
+    let bad_wasm = try TargetIsa.from_triple(
+        branelift_ir.TargetTriple.new(.Wasm32, .Wasi),
+        base_flags,
+    )
+    assert bad_wasm is .Err(.UnsupportedTarget(_))
+
+    let bad_str = try TargetIsa.from_name("not-a-valid-target-triple-string", base_flags)
+    assert bad_str is .Err(.UnsupportedTarget(_))
+}
+
+test "end-to-end CLIF reader functions compile for all 4 triples at None and Speed" {
+    let clif_template = [
+        ("x86_64-pc-windows-msvc", "windows_fastcall"),
+        ("x86_64-unknown-linux-gnu", "system_v"),
+        ("aarch64-unknown-linux-gnu", "system_v"),
+        ("aarch64-apple-darwin", "apple_aarch64"),
+    ]
+    let opt_levels = [branelift_ir.OptLevel.None, branelift_ir.OptLevel.Speed]
+
+    for (triple_str, cc_name) in clif_template {
+        let src = "function %arith(i64, i64) -> i64 ${cc_name} {\nblock0(v0: i64, v1: i64):\n    v2 = iadd v0, v1\n    v3 = iconst.i64 20\n    v4 = iconst.i64 22\n    v5 = iadd v3, v4\n    v6 = iadd v2, v5\n    return v6\n}\n"
+
+        for lvl in opt_levels {
+            let flags = branelift_ir.Flags.default().with_opt_level(lvl).with_verifier(true)
+            let isa = TargetIsa.from_name(triple_str, flags)?
+            let func = parse_single_clif(src)?
+            let ctx = Context.for_function(move func)
+
+            let code = ctx.compile(isa)?
+            assert !code.bytes.is_empty()
+            assert (code.stack_frame_size & 15u32) == 0u32
+            assert code.relocs.is_empty()
+            assert code.traps.is_empty()
+
+            if isa.triple.arch == branelift_ir.Arch.Aarch64 {
+                assert (code.bytes.len() & 3u64) == 0u64
+            }
+            if lvl == branelift_ir.OptLevel.Speed {
+                let .Some(stats) = ctx.opt_stats else {
+                    assert false
+                }
+                assert stats.constants_folded >= 1u64
+            } else {
+                assert ctx.opt_stats is .None
+            }
+        }
+    }
+}
+
+test "OptLevel.Speed folds 20 + 22 into 42 and removes dead instructions across x64 and aarch64" {
+    let targets = [
+        "x86_64-pc-windows-msvc",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+    ]
+
+    for triple_str in targets {
+        let flags_none = branelift_ir.Flags.default().with_opt_level(.None).with_verifier(true)
+        let flags_speed = branelift_ir.Flags.default().with_opt_level(.Speed).with_verifier(true)
+        let isa_none = TargetIsa.from_name(triple_str, flags_none)?
+        let isa_speed = TargetIsa.from_name(triple_str, flags_speed)?
+
+        let ctx_none = Context.for_function(build_const_fold_func(isa_none.default_call_conv()))
+        let insts_before = count_insts(ctx_none.func)
+        let code_none = ctx_none.compile(isa_none)?
+        let bytes_none = code_none.bytes.len()
+        assert bytes_none > 0u64
+
+        let ctx_speed = Context.for_function(build_const_fold_func(isa_speed.default_call_conv()))
+        let code_speed = ctx_speed.compile(isa_speed)?
+        let bytes_speed = code_speed.bytes.len()
+        let insts_after = count_insts(ctx_speed.func)
+
+        assert bytes_speed > 0u64
+        assert bytes_speed <= bytes_none
+        assert insts_after < insts_before
+
+        let .Some(stats) = ctx_speed.opt_stats else {
+            assert false
+        }
+        assert stats.constants_folded >= 1u64
+        assert stats.dead_insts_removed >= 2u64
+
+        // Confirm the optimized IR directly materializes constant 42.
+        let found_42 = false
+        ctx_speed.func.layout.for_each_block { block =>
+            ctx_speed.func.layout.for_each_inst(block) { inst =>
+                if ctx_speed.func.dfg.insts.at(inst) is .UnaryImm { opcode: .Iconst, imm } {
+                    if imm.as_i64() == 42i64 {
+                        found_42 = true
+                    }
+                }
+            }
+        }
+        assert found_42
+    }
+}
+
+test "verifier catches invalid IR before codegen on both x86-64 and AArch64" {
+    let invalid_clif = "function %bad(i64) -> i64 system_v {\nblock0(v0: i64):\n    v1 = iconst.i32 7\n    v2 = iadd v0, v1\n    return v2\n}\n"
+
+    for triple_str in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let isa = TargetIsa.from_name(
+            triple_str,
+            branelift_ir.Flags.default().with_verifier(true).with_opt_level(.None),
+        )?
+
+        let ctx = Context.for_function(parse_single_clif(invalid_clif)?)
+        let ver_res = try ctx.verify(isa.flags)
+        assert ver_res is .Err(.Verifier(_))
+
+        let comp_res = try ctx.compile(isa)
+        assert comp_res is .Err(.Verifier(_))
+        assert ctx.compiled is .None
+    }
+
+    // Missing terminator in basic block must also fail verification before codegen.
+    let sig = build_sig(.SystemV, [branelift_ir.I64], [branelift_ir.I64])
+    let bad_func = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("missing_term"),
+        move sig,
+    )
+    let entry = bad_func.dfg.create_block()
+    let _ = bad_func.dfg.append_block_param(entry, branelift_ir.I64)
+    bad_func.layout.append_block(entry)
+    let _ = branelift_ir.append_inst_iconst(mut bad_func, entry, branelift_ir.I64, 1i64)
+
+    let isa_x64 = TargetIsa.from_name(
+        "x86_64-pc-windows-msvc",
+        branelift_ir.Flags.default().with_verifier(true),
+    )?
+    let res = try compile_function(move bad_func, isa_x64)
+    assert res is .Err(.Verifier(_))
+}
+
+test "x86-64 and AArch64 emit normalized relocations and traps for calls, symbols, and trapz" {
+    let helper_name = branelift_ir.ExternalName.testcase("helper_fn")
+    let global_name = branelift_ir.ExternalName.testcase("global_sym")
+
+    let x64_targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+    for triple_str in x64_targets {
+        for lvl in [branelift_ir.OptLevel.None, branelift_ir.OptLevel.Speed] {
+            let flags = branelift_ir.Flags.default().with_opt_level(lvl).with_verifier(true)
+            let isa = TargetIsa.from_name(triple_str, flags)?
+            let func = build_relocs_and_traps_func(isa.default_call_conv())
+            let code = compile_function(move func, isa)?
+
+            assert !code.bytes.is_empty()
+            assert has_reloc(code.relocs.view_of(), .X86_64CallRel32, helper_name, -4i64)
+            assert has_reloc(code.relocs.view_of(), .Abs64, helper_name, 0i64)
+            assert has_reloc(code.relocs.view_of(), .Abs64, global_name, 16i64)
+
+            assert code.traps.len() == 1u64
+            assert code.traps[0].code == branelift_ir.TrapCode.IntegerDivisionByZero
+            assert code.traps[0].offset.to_u64() < code.bytes.len()
+        }
+    }
+
+    let arm_targets = ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"]
+    for triple_str in arm_targets {
+        for lvl in [branelift_ir.OptLevel.None, branelift_ir.OptLevel.Speed] {
+            let flags = branelift_ir.Flags.default().with_opt_level(lvl).with_verifier(true)
+            let isa = TargetIsa.from_name(triple_str, flags)?
+            let func = build_relocs_and_traps_func(isa.default_call_conv())
+            let code = compile_function(move func, isa)?
+
+            assert !code.bytes.is_empty()
+            assert (code.bytes.len() & 3u64) == 0u64
+            assert has_reloc(code.relocs.view_of(), .Aarch64Call26, helper_name, 0i64)
+            assert has_reloc(code.relocs.view_of(), .Aarch64Adrp21, helper_name, 0i64)
+            assert has_reloc(code.relocs.view_of(), .Aarch64AddLo12, helper_name, 0i64)
+            assert has_reloc(code.relocs.view_of(), .Aarch64Adrp21, global_name, 16i64)
+            assert has_reloc(code.relocs.view_of(), .Aarch64AddLo12, global_name, 16i64)
+
+            assert code.traps.len() == 1u64
+            assert code.traps[0].code == branelift_ir.TrapCode.IntegerDivisionByZero
+            assert code.traps[0].offset.to_u64() < code.bytes.len()
+        }
+    }
+}
+
+test "Context.new, Context.clear, and Context.optimize support reuse across functions" {
+    let ctx = Context.new()
+    assert ctx.compiled is .None
+    assert ctx.opt_stats is .None
+
+    let isa = TargetIsa.from_name(
+        "x86_64-unknown-linux-gnu",
+        branelift_ir.Flags.default().with_opt_level(.Speed).with_verifier(true),
+    )?
+    ctx.func = build_const_fold_func(.SystemV)
+    let stats = ctx.optimize(isa.flags)?
+    assert stats.constants_folded >= 1u64
+    assert ctx.opt_stats == .Some(stats)
+
+    let code1 = ctx.compile(isa.with_opt_level(.None))?
+    assert !code1.bytes.is_empty()
+
+    ctx.clear()
+    assert ctx.compiled is .None
+    assert ctx.opt_stats is .None
+    assert ctx.func.layout.entry_block() is .None
+
+    let clif_add = "function %add(i64, i64) -> i64 apple_aarch64 {\nblock0(v0: i64, v1: i64):\n    v2 = iadd v0, v1\n    return v2\n}\n"
+    ctx.func = parse_single_clif(clif_add)?
+    let arm_isa = TargetIsa.from_name("aarch64-apple-darwin", branelift_ir.Flags.default())?
+    let code2 = ctx.compile(arm_isa)?
+    assert !code2.bytes.is_empty()
+}
+
+test "branching control flow and constant-branch folding compile across all 4 triples" {
+    let clif_const_br = [
+        ("x86_64-pc-windows-msvc", "windows_fastcall"),
+        ("x86_64-unknown-linux-gnu", "system_v"),
+        ("aarch64-unknown-linux-gnu", "system_v"),
+        ("aarch64-apple-darwin", "apple_aarch64"),
+    ]
+
+    for (triple_str, cc_name) in clif_const_br {
+        let src = "function %branch_fold(i64) -> i64 ${cc_name} {\nblock0(v0: i64):\n    v1 = iconst.i64 1\n    brif v1, block1, block2\nblock1:\n    v2 = iadd_imm v0, 10\n    return v2\nblock2:\n    v3 = iadd_imm v0, 99\n    return v3\n}\n"
+
+        let isa_none = TargetIsa.from_name(
+            triple_str,
+            branelift_ir.Flags.default().with_opt_level(.None).with_verifier(true),
+        )?
+        let isa_speed = TargetIsa.from_name(
+            triple_str,
+            branelift_ir.Flags.default().with_opt_level(.Speed).with_verifier(true),
+        )?
+
+        let ctx_none = Context.for_function(parse_single_clif(src)?)
+        let code_none = ctx_none.compile(isa_none)?
+        assert !code_none.bytes.is_empty()
+
+        let ctx_speed = Context.for_function(parse_single_clif(src)?)
+        let code_speed = ctx_speed.compile(isa_speed)?
+        assert !code_speed.bytes.is_empty()
+
+        let .Some(stats) = ctx_speed.opt_stats else {
+            assert false
+        }
+        assert stats.branches_folded >= 1u64
+        assert stats.unreachable_blocks_removed >= 1u64
+    }
+}
+
+test "empty function surfaces Codegen error and CompileError Show formats all variants" {
+    let empty_func = branelift_ir.Function.new()
+    let isa_x64 = TargetIsa.from_name("x86_64-unknown-linux-gnu", branelift_ir.Flags.default())?
+    let res_x64 = try compile_function(move empty_func, isa_x64)
+    assert res_x64 is .Err(.Codegen(_))
+
+    let empty_arm = branelift_ir.Function.new()
+    let isa_arm = TargetIsa.from_name("aarch64-unknown-linux-gnu", branelift_ir.Flags.default())?
+    let res_arm = try compile_function(move empty_arm, isa_arm)
+    assert res_arm is .Err(.Codegen(_))
+
+    assert std.text.show(CompileError.Verifier("bad ir")).starts_with("verifier error:")
+    assert std.text.show(CompileError.Codegen("asm fail")).starts_with("codegen error:")
+    assert std.text.show(CompileError.UnsupportedTarget("sparc")).starts_with("unsupported target:")
+}
+

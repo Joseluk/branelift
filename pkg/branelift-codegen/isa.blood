@@ -1,0 +1,110 @@
+/// Target instruction-set architecture descriptor (`TargetIsa`) pairing a `TargetTriple`,
+/// compiler `Flags`, and default platform `CallConv`.
+namespace branelift_codegen
+
+/// Target ISA configuration used by `Context.compile` and `compile_function` to select the
+/// native backend, optimization settings, and default ABI calling convention.
+@derive(Copy, Eq, Hash)
+pub struct TargetIsa {
+    pub triple: branelift_ir.TargetTriple
+    pub flags: branelift_ir.Flags
+    pub default_call_conv: branelift_ir.CallConv
+}
+
+/// Detects the running host machine's `TargetIsa` with default compiler flags.
+pub fn TargetIsa.host() -> TargetIsa {
+    let host = branelift_native.detect_host()
+    TargetIsa {
+        triple: host.triple,
+        flags: host.flags,
+        default_call_conv: host.call_conv,
+    }
+}
+
+/// Builds a `TargetIsa` for `triple` and `flags`, failing with `CompileError.UnsupportedTarget`
+/// when no native code generator exists for `triple.arch`.
+pub fn TargetIsa.from_triple(
+    triple: branelift_ir.TargetTriple,
+    flags: branelift_ir.Flags,
+) -> TargetIsa fails { CompileError } {
+    match triple.arch {
+        .X86_64 | .Aarch64 => TargetIsa {
+            triple,
+            flags,
+            default_call_conv: triple.default_call_conv(),
+        },
+        .Riscv64 | .Wasm32 | .Wasm64 | .S390x =>
+            fail CompileError.UnsupportedTarget("unsupported target architecture '${triple.arch.name()}'"),
+    }
+}
+
+/// Parses `triple_str` (such as `"x86_64-pc-windows-msvc"`, `"x86_64-unknown-linux-gnu"`,
+/// `"aarch64-unknown-linux-gnu"`, or `"aarch64-apple-darwin"`) and constructs a `TargetIsa`
+/// with `flags`.
+pub fn TargetIsa.from_name(
+    triple_str: str,
+    flags: branelift_ir.Flags,
+) -> TargetIsa fails { CompileError } {
+    let triple = try {
+        branelift_native.parse_triple(triple_str)?
+    } catch {
+        err => fail CompileError.UnsupportedTarget(std.text.show(err))
+    }
+    TargetIsa.from_triple(triple, flags)?
+}
+
+/// Returns the canonical ISA architecture name (`"x86_64"` or `"aarch64"`).
+@inline
+pub fn TargetIsa.name(isa: TargetIsa) -> str {
+    isa.triple.arch.name()
+}
+
+/// Returns the pointer integer `Type` (`I32` or `I64`) for `isa`.
+@inline
+pub fn TargetIsa.pointer_type(isa: TargetIsa) -> branelift_ir.Type {
+    isa.triple.pointer_type()
+}
+
+/// Returns the pointer width in bits for `isa` (e.g. `64`).
+@inline
+pub fn TargetIsa.pointer_bits(isa: TargetIsa) -> u32 {
+    isa.triple.pointer_type().bits()
+}
+
+/// Returns the pointer width in bytes for `isa` (e.g. `8`).
+@inline
+pub fn TargetIsa.pointer_bytes(isa: TargetIsa) -> u32 {
+    isa.triple.pointer_type().bytes()
+}
+
+/// Returns the default platform `CallConv` for `isa`.
+@inline
+pub fn TargetIsa.default_call_conv(isa: TargetIsa) -> branelift_ir.CallConv {
+    isa.default_call_conv
+}
+
+/// Returns a copy of `isa` with compiler `flags` replaced.
+@inline
+pub fn TargetIsa.with_flags(isa: TargetIsa, flags: branelift_ir.Flags) -> TargetIsa {
+    TargetIsa { flags, ..isa }
+}
+
+/// Returns a copy of `isa` with `flags.opt_level` set to `level`.
+@inline
+pub fn TargetIsa.with_opt_level(isa: TargetIsa, level: branelift_ir.OptLevel) -> TargetIsa {
+    TargetIsa { flags: isa.flags.with_opt_level(level), ..isa }
+}
+
+/// Returns a copy of `isa` with `flags.enable_verifier` set to `enabled`.
+@inline
+pub fn TargetIsa.with_verifier(isa: TargetIsa, enabled: bool) -> TargetIsa {
+    TargetIsa { flags: isa.flags.with_verifier(enabled), ..isa }
+}
+
+impl Show for TargetIsa {
+    fn show(x: Self, mut s: str) {
+        s.push(x.triple.arch.name())
+        s.push("-")
+        s.push(x.triple.os.name())
+    }
+}

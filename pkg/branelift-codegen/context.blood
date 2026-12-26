@@ -1,0 +1,334 @@
+/// Unified compilation context (`Context`), normalized machine-code output (`CompiledCode`,
+/// `CodeReloc`, `RelocKind`, `CodeTrap`), error type (`CompileError`), and top-level
+/// `compile_function` entry point dispatching across x86-64 and AArch64 backends.
+namespace branelift_codegen
+
+/// Target-specific or absolute symbolic relocation kind recorded inside `CompiledCode`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RelocKind {
+    X86_64CallRel32,
+    X86_64PcRel32,
+    Aarch64Call26,
+    Aarch64Adrp21,
+    Aarch64AddLo12,
+    Abs64,
+}
+
+/// A symbolic relocation mapping a byte `offset` in `CompiledCode.bytes` to `target + addend`.
+@derive(Eq, Hash, Show)
+pub struct CodeReloc {
+    pub offset: u32
+    pub kind: RelocKind
+    pub target: branelift_ir.ExternalName
+    pub addend: i64
+}
+
+/// A trap-site record mapping a byte `offset` in `CompiledCode.bytes` to its Cranelift `TrapCode`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CodeTrap {
+    pub offset: u32
+    pub code: branelift_ir.TrapCode
+}
+
+/// Target-independent compiled native function artifact produced by `Context.compile`.
+@derive(Eq)
+pub struct CompiledCode {
+    pub bytes: Vec<u8>
+    pub relocs: Vec<CodeReloc>
+    pub traps: Vec<CodeTrap>
+    pub stack_frame_size: u32
+    pub num_spillslots: u32
+    pub clobbered_callee_saves: Vec<u8>
+}
+
+/// Recoverable error returned while configuring a target, verifying, optimizing, or compiling IR.
+@derive(Eq)
+pub enum CompileError {
+    Verifier(str),
+    Codegen(str),
+    UnsupportedTarget(str),
+}
+
+impl Show for CompileError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Verifier(msg) => {
+                s.push("verifier error: ")
+                s.push(msg)
+            }
+            .Codegen(msg) => {
+                s.push("codegen error: ")
+                s.push(msg)
+            }
+            .UnsupportedTarget(msg) => {
+                s.push("unsupported target: ")
+                s.push(msg)
+            }
+        }
+    }
+}
+
+/// Reusable Cranelift compilation `Context` holding a function, its latest optimization stats,
+/// and its compiled native code artifact.
+pub struct Context {
+    pub func: branelift_ir.Function
+    pub compiled: Option<CompiledCode>
+    pub opt_stats: Option<branelift_opt.OptStats>
+}
+
+/// Creates an empty reusable compilation `Context`.
+pub fn Context.new() -> Context {
+    Context {
+        func: branelift_ir.Function.new(),
+        compiled: .None,
+        opt_stats: .None,
+    }
+}
+
+/// Creates a compilation `Context` initialized with `func`.
+pub fn Context.for_function(move func: branelift_ir.Function) -> Context {
+    Context {
+        func: move func,
+        compiled: .None,
+        opt_stats: .None,
+    }
+}
+
+/// Clears `ctx` for reuse on another function while retaining allocated IR capacities.
+pub fn Context.clear(mut ctx: Context) {
+    ctx.func.clear()
+    ctx.compiled = .None
+    ctx.opt_stats = .None
+}
+
+/// Runs the Cranelift IR verifier on `ctx.func` under `flags`.
+pub fn Context.verify(ctx: Context, flags: branelift_ir.Flags) fails { CompileError } {
+    try {
+        branelift_opt.verify_function(ctx.func, flags)?
+    } catch {
+        errs => fail CompileError.Verifier(std.text.show(errs))
+    }
+}
+
+/// Runs the mid-end optimization pipeline on `ctx.func` under `flags`, recording `ctx.opt_stats`.
+pub fn Context.optimize(
+    mut ctx: Context,
+    flags: branelift_ir.Flags,
+) -> branelift_opt.OptStats fails { CompileError } {
+    let stats = try {
+        branelift_opt.optimize_function(mut ctx.func, flags)?
+    } catch {
+        errs => fail CompileError.Verifier(std.text.show(errs))
+    }
+    ctx.opt_stats = .Some(stats)
+    stats
+}
+
+/// Normalizes an x86-64 backend `CompiledCode` into the unified `branelift_codegen.CompiledCode`.
+priv fn normalize_x64_code(move raw: branelift_codegen_x64.CompiledCode) -> CompiledCode {
+    let relocs: Vec<CodeReloc> = Vec.with_capacity<CodeReloc>(raw.relocs.len())
+    for r in move raw.relocs {
+        let kind: RelocKind = match r.kind {
+            .CallRel32 => .X86_64CallRel32,
+            .PcRel32 => .X86_64PcRel32,
+            .Abs64 => .Abs64,
+        }
+        relocs.push(CodeReloc {
+            offset: r.offset,
+            kind,
+            target: move r.target,
+            addend: r.addend,
+        })
+    }
+
+    let traps: Vec<CodeTrap> = Vec.with_capacity<CodeTrap>(raw.traps.len())
+    for t in raw.traps {
+        traps.push(CodeTrap { offset: t.offset, code: t.code })
+    }
+
+    CompiledCode {
+        bytes: move raw.bytes,
+        relocs: move relocs,
+        traps: move traps,
+        stack_frame_size: raw.stack_frame_size,
+        num_spillslots: raw.num_spillslots,
+        clobbered_callee_saves: move raw.clobbered_callee_saves,
+    }
+}
+
+/// Collects which `FuncRef`s are referenced by `func_addr` and which `GlobalValue`s are
+/// referenced by `global_value` in `func` so AArch64 `Adrp21`/`AddLo12` symbol indices resolve
+/// back to their exact `ExternalName`.
+priv fn collect_symbol_uses(
+    func: branelift_ir.Function,
+) -> (branelift_entity.EntitySet<branelift_ir.FuncRef>, branelift_entity.EntitySet<branelift_ir.GlobalValue>) {
+    let func_addrs = branelift_entity.EntitySet.with_capacity<branelift_ir.FuncRef>(func.dfg.ext_funcs.len())
+    let global_syms = branelift_entity.EntitySet.with_capacity<branelift_ir.GlobalValue>(func.global_values.len())
+    func.layout.for_each_block { block =>
+        func.layout.for_each_inst(block) { inst =>
+            match func.dfg.insts.at(inst) {
+                .FuncAddr { func_ref, .. } => {
+                    let _ = func_addrs.insert(func_ref)
+                }
+                .UnaryGlobalValue { global_value, .. } => {
+                    let _ = global_syms.insert(global_value)
+                }
+                _ => {}
+            }
+        }
+    }
+    (move func_addrs, move global_syms)
+}
+
+/// Resolves an AArch64 numeric relocation symbol index back to its `branelift_ir.ExternalName`.
+priv fn resolve_aarch64_reloc_target(
+    func: branelift_ir.Function,
+    func_addrs: branelift_entity.EntitySet<branelift_ir.FuncRef>,
+    global_syms: branelift_entity.EntitySet<branelift_ir.GlobalValue>,
+    reloc: branelift_codegen_aarch64.CodeReloc,
+) -> branelift_ir.ExternalName {
+    let fref = branelift_ir.FuncRef.from_u32(reloc.symbol)
+    if reloc.kind is .Call26 {
+        if func.dfg.ext_funcs.is_valid(fref) {
+            return func.dfg.ext_funcs.at(fref).name.clone()
+        }
+        return branelift_ir.ExternalName.user(0u32, reloc.symbol)
+    }
+
+    let gv = branelift_ir.GlobalValue.from_u32(reloc.symbol)
+    let has_gv = global_syms.contains(gv) && func.global_values.is_valid(gv)
+    let has_fn = func_addrs.contains(fref) && func.dfg.ext_funcs.is_valid(fref)
+
+    if has_gv {
+        if func.global_values.at(gv) is .Symbol { name, offset, .. } {
+            if !has_fn || offset.as_i64() == reloc.addend {
+                return name.clone()
+            }
+        }
+    }
+    if has_fn {
+        return func.dfg.ext_funcs.at(fref).name.clone()
+    }
+    if func.dfg.ext_funcs.is_valid(fref) {
+        return func.dfg.ext_funcs.at(fref).name.clone()
+    }
+    if func.global_values.is_valid(gv) {
+        if func.global_values.at(gv) is .Symbol { name, .. } {
+            return name.clone()
+        }
+    }
+    branelift_ir.ExternalName.user(0u32, reloc.symbol)
+}
+
+/// Normalizes an AArch64 backend `CompiledCode` into the unified `branelift_codegen.CompiledCode`.
+priv fn normalize_aarch64_code(
+    func: branelift_ir.Function,
+    move raw: branelift_codegen_aarch64.CompiledCode,
+) -> CompiledCode {
+    let (func_addrs, global_syms) = if raw.relocs.is_empty() {
+        (
+            branelift_entity.EntitySet.new<branelift_ir.FuncRef>(),
+            branelift_entity.EntitySet.new<branelift_ir.GlobalValue>(),
+        )
+    } else {
+        collect_symbol_uses(func)
+    }
+
+    let relocs: Vec<CodeReloc> = Vec.with_capacity<CodeReloc>(raw.relocs.len())
+    for r in raw.relocs {
+        let kind: RelocKind = match r.kind {
+            .Call26 => .Aarch64Call26,
+            .Adrp21 => .Aarch64Adrp21,
+            .AddLo12 => .Aarch64AddLo12,
+            .Abs64 => .Abs64,
+        }
+        let target = resolve_aarch64_reloc_target(func, func_addrs, global_syms, r)
+        relocs.push(CodeReloc {
+            offset: r.offset,
+            kind,
+            target: move target,
+            addend: r.addend,
+        })
+    }
+
+    let traps: Vec<CodeTrap> = Vec.with_capacity<CodeTrap>(raw.traps.len())
+    for t in raw.traps {
+        traps.push(CodeTrap { offset: t.offset, code: t.code })
+    }
+
+    let clobbered: Vec<u8> = Vec.with_capacity<u8>(raw.clobbered_callee_saves.len())
+    for p in raw.clobbered_callee_saves {
+        clobbered.push(p.raw)
+    }
+
+    CompiledCode {
+        bytes: move raw.bytes,
+        relocs: move relocs,
+        traps: move traps,
+        stack_frame_size: raw.frame_size,
+        num_spillslots: raw.num_spillslots,
+        clobbered_callee_saves: move clobbered,
+    }
+}
+
+/// Runs the full compilation pipeline on `ctx` for `isa` and returns the owned `CompiledCode`.
+priv fn compile_context_owned(
+    mut ctx: Context,
+    isa: TargetIsa,
+) -> CompiledCode fails { CompileError } {
+    ctx.compiled = .None
+    ctx.opt_stats = .None
+
+    if isa.flags.enable_verifier {
+        ctx.verify(isa.flags)?
+    }
+
+    if isa.flags.opt_level != branelift_ir.OptLevel.None {
+        let _ = ctx.optimize(isa.flags)?
+    }
+
+    match isa.triple.arch {
+        .X86_64 => {
+            let raw = try {
+                branelift_codegen_x64.compile_function(ctx.func, isa.flags)?
+            } catch {
+                err => fail CompileError.Codegen(std.text.show(err))
+            }
+            normalize_x64_code(move raw)
+        }
+        .Aarch64 => {
+            let raw = try {
+                branelift_codegen_aarch64.compile_function(ctx.func, isa.flags)?
+            } catch {
+                err => fail CompileError.Codegen(std.text.show(err))
+            }
+            normalize_aarch64_code(ctx.func, move raw)
+        }
+        .Riscv64 | .Wasm32 | .Wasm64 | .S390x =>
+            fail CompileError.UnsupportedTarget("unsupported target architecture '${isa.triple.arch.name()}'"),
+    }
+}
+
+/// Compiles `ctx.func` for `isa` (optional pre-verify -> optional optimize -> native backend
+/// emission -> normalized `CompiledCode`), storing the result in `ctx.compiled` and returning
+/// a read-only view of it.
+pub fn Context.compile(
+    mut ctx: Context,
+    isa: TargetIsa,
+) -> view CompiledCode from { ctx } fails { CompileError } {
+    let code = compile_context_owned(mut ctx, isa)?
+    ctx.compiled = .Some(move code)
+    match ctx.compiled {
+        .Some(c) => c,
+        .None => fail CompileError.Codegen("internal error: compiled code missing after compilation"),
+    }
+}
+
+/// Compiles `func` in one shot for `isa`, returning the owned `CompiledCode`.
+pub fn compile_function(
+    move func: branelift_ir.Function,
+    isa: TargetIsa,
+) -> CompiledCode fails { CompileError } {
+    let ctx = Context.for_function(move func)
+    compile_context_owned(mut ctx, isa)?
+}
