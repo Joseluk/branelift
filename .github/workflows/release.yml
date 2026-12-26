@@ -26,9 +26,6 @@ concurrency:
 
 env:
   BLOOD_VERSION: 0.0.23
-  BLOOD_SHA256_LINUX_X64: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
-  BLOOD_SHA256_MACOS_ARM64: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
-  BLOOD_SHA256_WINDOWS_X64: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
 
 jobs:
   meta:
@@ -62,7 +59,7 @@ jobs:
     timeout-minutes: 45
     env:
       TAG: ${{ needs.meta.outputs.tag }}
-      BLOOD_SHA256: ${{ env.BLOOD_SHA256_LINUX_X64 }}
+      BLOOD_SHA256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Blood 0.0.23
@@ -193,7 +190,7 @@ jobs:
     timeout-minutes: 45
     env:
       TAG: ${{ needs.meta.outputs.tag }}
-      BLOOD_SHA256: ${{ env.BLOOD_SHA256_MACOS_ARM64 }}
+      BLOOD_SHA256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Blood 0.0.23
@@ -273,7 +270,7 @@ jobs:
     timeout-minutes: 45
     env:
       TAG: ${{ needs.meta.outputs.tag }}
-      BLOOD_SHA256: ${{ env.BLOOD_SHA256_WINDOWS_X64 }}
+      BLOOD_SHA256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
     defaults:
       run:
         shell: bash
