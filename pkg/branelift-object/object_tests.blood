@@ -1,0 +1,582 @@
+/// End-to-end AOT object emission tests across ELF64 (x86-64 & AArch64), Windows PE/COFF
+/// (x86-64), and Mach-O 64-bit (AArch64), verifying headers, sections, symbols, and relocations.
+namespace branelift_object
+
+/// Reads a NUL-terminated ASCII string starting at `base + off` within `bytes[..limit]`.
+priv fn read_cstr(bytes: [u8], base: u64, limit: u64, off: u64) -> str {
+    let start = base + off
+    let end = start
+    while end < limit && bytes[end] != 0u8 {
+        end += 1u64
+    }
+    let buf = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        buf.push_byte(bytes[i])
+    }
+    buf.into_str_lossy()
+}
+
+/// Reads a fixed-width NUL-padded ASCII name of up to `width` bytes starting at `at`.
+priv fn read_fixed_str(bytes: [u8], at: u64, width: u64) -> str {
+    let len: u64 = 0u64
+    while len < width && bytes[at + len] != 0u8 {
+        len += 1u64
+    }
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        buf.push_byte(bytes[at + i])
+    }
+    buf.into_str_lossy()
+}
+
+/// Builds a `Signature` with `params`, `returns`, and calling convention `cc`.
+priv fn build_sig(
+    cc: branelift_ir.CallConv,
+    params: [branelift_ir.Type],
+    returns: [branelift_ir.Type],
+) -> branelift_ir.Signature {
+    let sig = branelift_ir.Signature.new(cc)
+    for i in 0u64..params.len {
+        sig.params.push(branelift_ir.AbiParam.new(params[i]))
+    }
+    for i in 0u64..returns.len {
+        sig.returns.push(branelift_ir.AbiParam.new(returns[i]))
+    }
+    sig
+}
+
+/// Builds `add_pair(a: i64, b: i64) -> i64 { return a + b }`.
+priv fn build_add_pair_func(cc: branelift_ir.CallConv) -> branelift_ir.Function {
+    let sig = build_sig(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let func = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("add_pair"),
+        move sig,
+    )
+    let b = branelift_frontend.FunctionBuilder.new(move func)
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let ps = b.block_params(entry).to_vec()
+    let sum = b.ins_iadd(ps[0], ps[1])
+    let _ = b.ins_return([sum])
+    b.finalize()
+}
+
+/// Builds iterative `fib(n: i64) -> i64` calling `helper_id` (`add_pair`) inside the loop,
+/// exercising control flow, loops, and intra-module call relocations.
+priv fn build_fib_calling_helper(
+    m: ObjectModule,
+    cc: branelift_ir.CallConv,
+    helper_id: branelift_module.FuncId,
+) -> branelift_ir.Function {
+    let sig = build_sig(cc, [branelift_ir.I64], [branelift_ir.I64])
+    let func = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("fib"),
+        move sig,
+    )
+    let helper_ref = m.declare_func_in_func(helper_id, mut func)
+
+    let b = branelift_frontend.FunctionBuilder.new(move func)
+    let entry = b.create_block()
+    let loop_hdr = b.create_block()
+    let loop_body = b.create_block()
+    let exit_blk = b.create_block()
+
+    b.append_block_params_for_function_params(entry)
+    let p_i = b.append_block_param(loop_hdr, branelift_ir.I64)
+    let p_a = b.append_block_param(loop_hdr, branelift_ir.I64)
+    let p_b = b.append_block_param(loop_hdr, branelift_ir.I64)
+    let p_res = b.append_block_param(exit_blk, branelift_ir.I64)
+
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let n = b.block_params(entry)[0]
+    let c0 = b.ins_iconst(branelift_ir.I64, 0i64)
+    let c1 = b.ins_iconst(branelift_ir.I64, 1i64)
+    let _ = b.ins_jump(loop_hdr, [c0, c0, c1])
+
+    b.switch_to_block(loop_hdr)
+    let cond = b.ins_icmp(.SignedLessThan, p_i, n)
+    let _ = b.ins_brif(cond, loop_body, [], exit_blk, [p_a])
+
+    b.switch_to_block(loop_body)
+    b.seal_block(loop_body)
+    let call_inst = b.ins_call(helper_ref, [p_a, p_b])
+    let next_b = b.inst_results(call_inst)[0]
+    let next_i = b.ins_iadd_imm(p_i, 1i64)
+    let _ = b.ins_jump(loop_hdr, [next_i, p_b, next_b])
+    b.seal_block(loop_hdr)
+
+    b.switch_to_block(exit_blk)
+    b.seal_block(exit_blk)
+    let _ = b.ins_return([p_res])
+    b.finalize()
+}
+
+/// Builds `read_const() -> i64` loading an `i64` from module data object `data_id`.
+priv fn build_read_data_func(
+    m: ObjectModule,
+    cc: branelift_ir.CallConv,
+    data_id: branelift_module.DataId,
+) -> branelift_ir.Function {
+    let sig = build_sig(cc, [], [branelift_ir.I64])
+    let func = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("read_const"),
+        move sig,
+    )
+    let gv = m.declare_data_in_func(data_id, mut func)
+    let b = branelift_frontend.FunctionBuilder.new(move func)
+    let entry = b.create_block()
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let addr = b.ins_global_value(branelift_ir.I64, gv)
+    let val = b.ins_load(branelift_ir.I64, branelift_ir.MemFlags.trusted(), addr, 0i32)
+    let _ = b.ins_return([val])
+    b.finalize()
+}
+
+/// Encodes a little-endian `u64` into an 8-byte `Vec<u8>`.
+priv fn encode_u64_le(v: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(8u64)
+    buf.push_u64_le(v)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "elf64 x86_64 multi-function fib helper rodata data relocs and bss" {
+    let builder = ObjectBuilder.from_triple_str(
+        "x86_64-unknown-linux-gnu",
+        branelift_ir.Flags.default(),
+    )?
+    let cc = builder.call_conv
+    assert cc == .SystemV
+    assert builder.object_format == .Elf64
+    assert builder.object_arch == .X86_64
+
+    let m = builder.finish()
+
+    let add_sig = build_sig(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let fib_sig = build_sig(cc, [branelift_ir.I64], [branelift_ir.I64])
+    let read_sig = build_sig(cc, [], [branelift_ir.I64])
+
+    let add_id = m.declare_function("add_pair", .Local, move add_sig)?
+    let fib_id = m.declare_function("fib", .Export, move fib_sig)?
+    let read_id = m.declare_function("read_const", .Export, move read_sig)?
+
+    let ro_id = m.declare_data("MAGIC_CONST", .Export, branelift_module.DataFlags.readonly())?
+    let tbl_id = m.declare_data("FN_TABLE", .Export, branelift_module.DataFlags.writable())?
+    let bss_id = m.declare_data("SCRATCH_BSS", .Export, branelift_module.DataFlags.writable())?
+
+    m.define_function(add_id, build_add_pair_func(cc))?
+    m.define_function(fib_id, build_fib_calling_helper(m, cc, add_id))?
+    m.define_function(read_id, build_read_data_func(m, cc, ro_id))?
+
+    let ro_desc = branelift_module.DataDescription.new()
+    ro_desc.define(encode_u64_le(0x1122_3344_5566_7788u64))
+    m.define_data(ro_id, ro_desc)?
+
+    // Writable pointer table containing [ &fib, &MAGIC_CONST + 4 ].
+    let tbl_desc = branelift_module.DataDescription.new()
+    tbl_desc.define(Vec.filled<u8>(16u64, 0u8))
+    tbl_desc.write_function_addr(0u32, fib_id)
+    tbl_desc.write_data_addr(8u32, ro_id, 4i64)
+    m.define_data(tbl_id, tbl_desc)?
+
+    let bss_desc = branelift_module.DataDescription.new()
+    bss_desc.define_zeroinit(128u64)
+    bss_desc.set_align(16u64)
+    m.define_data(bss_id, bss_desc)?
+
+    let product = m.finish()?
+    assert product.format == .Elf64
+    assert product.arch == .X86_64
+    assert !product.is_empty()
+    let view = product.bytes_view()
+
+    // Verify ELF64 header: magic, 64-bit LSB, ET_REL, EM_X86_64 (62).
+    assert view[0u64] == 0x7Fu8 && view[1u64] == 0x45u8 && view[2u64] == 0x4Cu8 && view[3u64] == 0x46u8
+    assert view[4u64] == 2u8
+    assert view[5u64] == 1u8
+    assert std.bytes.load_u16_le(view, 16u64) == 1u16
+    assert std.bytes.load_u16_le(view, 18u64) == 62u16
+
+    let shoff = std.bytes.load_u64_le(view, 40u64)
+    let shnum = std.bytes.load_u16_le(view, 60u64).to_u64()
+    let shstrndx = std.bytes.load_u16_le(view, 62u64).to_u64()
+    assert shnum >= 9u64
+
+    let shstr_hdr = shoff + shstrndx * 64u64
+    let shstr_off = std.bytes.load_u64_le(view, shstr_hdr + 24u64)
+    let shstr_size = std.bytes.load_u64_le(view, shstr_hdr + 32u64)
+
+    let saw_text = false
+    let saw_rodata = false
+    let saw_data = false
+    let saw_bss = false
+    let rela_text_count: u64 = 0u64
+    let rela_data_count: u64 = 0u64
+    let symtab_off: u64 = 0u64
+    let symtab_size: u64 = 0u64
+    let strtab_off: u64 = 0u64
+    let strtab_size: u64 = 0u64
+
+    for i in 1u64..shnum {
+        let sh = shoff + i * 64u64
+        let name_off = std.bytes.load_u32_le(view, sh).to_u64()
+        let sh_type = std.bytes.load_u32_le(view, sh + 4u64)
+        let sec_off = std.bytes.load_u64_le(view, sh + 24u64)
+        let sec_sz = std.bytes.load_u64_le(view, sh + 32u64)
+        let name = read_cstr(view, shstr_off, shstr_off + shstr_size, name_off)
+        if name == ".text" {
+            saw_text = true
+            assert sec_sz > 16u64
+        } else if name == ".rodata" {
+            saw_rodata = true
+            assert sec_sz == 8u64
+            assert std.bytes.load_u64_le(view, sec_off) == 0x1122_3344_5566_7788u64
+        } else if name == ".data" {
+            saw_data = true
+            assert sec_sz == 16u64
+        } else if name == ".bss" {
+            saw_bss = true
+            assert sh_type == 8u32 // SHT_NOBITS
+            assert sec_sz == 128u64
+        } else if name == ".rela.text" {
+            rela_text_count = sec_sz / 24u64
+        } else if name == ".rela.data" {
+            rela_data_count = sec_sz / 24u64
+            // Verify both data relocs use R_X86_64_64 (type 1) and second has addend +4.
+            let r0_type = (std.bytes.load_u64_le(view, sec_off + 8u64) & 0xFFFF_FFFFu64).to_u32()
+            let r1_type = (std.bytes.load_u64_le(view, sec_off + 32u64) & 0xFFFF_FFFFu64).to_u32()
+            let r1_addend = std.bytes.load_i64_le(view, sec_off + 40u64)
+            assert r0_type == 1u32
+            assert r1_type == 1u32
+            assert r1_addend == 4i64
+        } else if name == ".symtab" {
+            symtab_off = sec_off
+            symtab_size = sec_sz
+        } else if name == ".strtab" {
+            strtab_off = sec_off
+            strtab_size = sec_sz
+        }
+    }
+
+    assert saw_text && saw_rodata && saw_data && saw_bss
+    assert rela_text_count == 2u64 // fib->add_pair call + read_const->MAGIC_CONST addr
+    assert rela_data_count == 2u64 // FN_TABLE[0]->fib + FN_TABLE[1]->MAGIC_CONST+4
+
+    // Inspect ELF symbol table entries.
+    let nsyms = symtab_size / 24u64
+    let saw_fib = false
+    let saw_add_pair = false
+    let saw_magic = false
+    let saw_bss_sym = false
+    for i in 1u64..nsyms {
+        let sp = symtab_off + i * 24u64
+        let st_name = std.bytes.load_u32_le(view, sp).to_u64()
+        let st_info = view[sp + 4u64]
+        let st_shndx = std.bytes.load_u16_le(view, sp + 6u64)
+        let st_value = std.bytes.load_u64_le(view, sp + 8u64)
+        let st_size = std.bytes.load_u64_le(view, sp + 16u64)
+        let sname = read_cstr(view, strtab_off, strtab_off + strtab_size, st_name)
+        let bind = st_info >> 4u8
+        let stype = st_info & 0x0Fu8
+        if sname == "fib" {
+            saw_fib = true
+            assert bind == 1u8 && stype == 2u8 // STB_GLOBAL | STT_FUNC
+            assert st_shndx != 0u16 && st_size > 0u64
+            assert (st_value & 15u64) == 0u64 // 16-byte aligned
+        } else if sname == "add_pair" {
+            saw_add_pair = true
+            assert bind == 0u8 && stype == 2u8 // STB_LOCAL | STT_FUNC
+            assert st_shndx != 0u16 && st_size > 0u64
+        } else if sname == "MAGIC_CONST" {
+            saw_magic = true
+            assert bind == 1u8 && stype == 1u8 && st_size == 8u64
+        } else if sname == "SCRATCH_BSS" {
+            saw_bss_sym = true
+            assert bind == 1u8 && stype == 1u8 && st_size == 128u64
+        }
+    }
+    assert saw_fib && saw_add_pair && saw_magic && saw_bss_sym
+
+    let emitted = product.emit()
+    assert emitted.len() > 200u64
+}
+
+test "coff x86_64 exported functions external symbol import call and data" {
+    let builder = ObjectBuilder.from_triple_str(
+        "x86_64-pc-windows-msvc",
+        branelift_ir.Flags.default(),
+    )?
+    let cc = builder.call_conv
+    assert cc == .WindowsFastcall
+    assert builder.object_format == .Coff
+    assert builder.object_arch == .X86_64
+
+    let m = builder.finish()
+
+    let ext_sig = build_sig(cc, [branelift_ir.I64], [branelift_ir.I64])
+    let call_ext_sig = build_sig(cc, [branelift_ir.I64], [branelift_ir.I64])
+    let add_sig = build_sig(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+
+    let ext_id = m.declare_function("ext_scale", .Import, move ext_sig)?
+    let wrap_id = m.declare_function("wrap_scale", .Export, move call_ext_sig)?
+    let add_id = m.declare_function("win_add", .Export, move add_sig)?
+    let ro_id = m.declare_data("WIN_CONST", .Export, branelift_module.DataFlags.readonly())?
+
+    // wrap_scale(x) = ext_scale(x) + load(WIN_CONST)
+    let wsig = build_sig(cc, [branelift_ir.I64], [branelift_ir.I64])
+    let wfunc = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("wrap_scale"),
+        move wsig,
+    )
+    let ext_ref = m.declare_func_in_func(ext_id, mut wfunc)
+    let gv = m.declare_data_in_func(ro_id, mut wfunc)
+    let wb = branelift_frontend.FunctionBuilder.new(move wfunc)
+    let entry = wb.create_block()
+    wb.append_block_params_for_function_params(entry)
+    wb.switch_to_block(entry)
+    wb.seal_block(entry)
+    let p0 = wb.block_params(entry)[0]
+    let cinst = wb.ins_call(ext_ref, [p0])
+    let scaled = wb.inst_results(cinst)[0]
+    let addr = wb.ins_global_value(branelift_ir.I64, gv)
+    let k = wb.ins_load(branelift_ir.I64, branelift_ir.MemFlags.trusted(), addr, 0i32)
+    let sum = wb.ins_iadd(scaled, k)
+    let _ = wb.ins_return([sum])
+    m.define_function(wrap_id, wb.finalize())?
+
+    m.define_function(add_id, build_add_pair_func(cc))?
+
+    let ro_desc = branelift_module.DataDescription.new()
+    ro_desc.define(encode_u64_le(100u64))
+    m.define_data(ro_id, ro_desc)?
+
+    let product = m.finish()?
+    assert product.format == .Coff
+    assert product.arch == .X86_64
+    let view = product.bytes_view()
+
+    // COFF header: IMAGE_FILE_MACHINE_AMD64 (0x8664).
+    assert std.bytes.load_u16_le(view, 0u64) == 0x8664u16
+    let nsecs = std.bytes.load_u16_le(view, 2u64).to_u64()
+    assert nsecs == 2u64 // .text and .rdata
+    let sym_ptr = std.bytes.load_u32_le(view, 8u64).to_u64()
+    let nsyms = std.bytes.load_u32_le(view, 12u64).to_u64()
+    assert nsyms == 4u64
+    let strtab_start = sym_ptr + nsyms * 18u64
+
+    // Section 0: .text with 2 relocations (REL32 for ext_scale, ADDR64 for WIN_CONST).
+    let s0 = 20u64
+    assert read_fixed_str(view, s0, 8u64) == ".text"
+    let text_rel_ptr = std.bytes.load_u32_le(view, s0 + 24u64).to_u64()
+    let text_nrel = std.bytes.load_u16_le(view, s0 + 32u64)
+    assert text_nrel == 2u16
+    let r0_type = std.bytes.load_u16_le(view, text_rel_ptr + 8u64)
+    let r1_type = std.bytes.load_u16_le(view, text_rel_ptr + 18u64)
+    assert (r0_type == 4u16 && r1_type == 1u16) || (r0_type == 1u16 && r1_type == 4u16)
+
+    // Section 1: .rdata containing 100u64.
+    let s1 = 60u64
+    assert read_fixed_str(view, s1, 8u64) == ".rdata"
+    let rdata_ptr = std.bytes.load_u32_le(view, s1 + 20u64).to_u64()
+    assert std.bytes.load_u64_le(view, rdata_ptr) == 100u64
+
+    // Verify symbols: ext_scale is undefined external (sec_num == 0), wrap_scale & win_add defined in .text (1).
+    let saw_ext = false
+    let saw_wrap = false
+    let saw_add = false
+    let saw_const = false
+    for i in 0u64..nsyms {
+        let sp = sym_ptr + i * 18u64
+        let sname = if std.bytes.load_u32_le(view, sp) == 0u32 {
+            let off = std.bytes.load_u32_le(view, sp + 4u64).to_u64()
+            read_cstr(view, strtab_start, view.len(), off)
+        } else {
+            read_fixed_str(view, sp, 8u64)
+        }
+        let sec_num = std.bytes.load_u16_le(view, sp + 12u64)
+        let sym_type = std.bytes.load_u16_le(view, sp + 14u64)
+        let storage = view[sp + 16u64]
+        if sname == "ext_scale" {
+            saw_ext = true
+            assert sec_num == 0u16 && storage == 2u8
+        } else if sname == "wrap_scale" {
+            saw_wrap = true
+            assert sec_num == 1u16 && sym_type == 0x20u16 && storage == 2u8
+        } else if sname == "win_add" {
+            saw_add = true
+            assert sec_num == 1u16 && sym_type == 0x20u16 && storage == 2u8
+        } else if sname == "WIN_CONST" {
+            saw_const = true
+            assert sec_num == 2u16 && storage == 2u8
+        }
+    }
+    assert saw_ext && saw_wrap && saw_add && saw_const
+}
+
+test "macho64 aarch64 apple darwin multi-function data and bss" {
+    let builder = ObjectBuilder.from_triple_str(
+        "aarch64-apple-darwin",
+        branelift_ir.Flags.default(),
+    )?
+    let cc = builder.call_conv
+    assert cc == .AppleAarch64
+    assert builder.object_format == .MachO64
+    assert builder.object_arch == .Aarch64
+
+    let m = builder.finish()
+
+    let add_sig = build_sig(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let fib_sig = build_sig(cc, [branelift_ir.I64], [branelift_ir.I64])
+    let read_sig = build_sig(cc, [], [branelift_ir.I64])
+
+    let add_id = m.declare_function("add_pair", .Local, move add_sig)?
+    let fib_id = m.declare_function("fib", .Export, move fib_sig)?
+    let read_id = m.declare_function("read_const", .Export, move read_sig)?
+    let ro_id = m.declare_data("DARWIN_CONST", .Export, branelift_module.DataFlags.readonly())?
+    let bss_id = m.declare_data("DARWIN_BSS", .Export, branelift_module.DataFlags.writable())?
+
+    m.define_function(add_id, build_add_pair_func(cc))?
+    m.define_function(fib_id, build_fib_calling_helper(m, cc, add_id))?
+    m.define_function(read_id, build_read_data_func(m, cc, ro_id))?
+
+    let ro_desc = branelift_module.DataDescription.new()
+    ro_desc.define(encode_u64_le(0xCAFE_BABE_1234_5678u64))
+    m.define_data(ro_id, ro_desc)?
+
+    let bss_desc = branelift_module.DataDescription.new()
+    bss_desc.define_zeroinit(64u64)
+    m.define_data(bss_id, bss_desc)?
+
+    let product = m.finish()?
+    assert product.format == .MachO64
+    assert product.arch == .Aarch64
+    let view = product.bytes_view()
+
+    // mach_header_64: MH_MAGIC_64, CPU_TYPE_ARM64, MH_OBJECT.
+    assert std.bytes.load_u32_le(view, 0u64) == 0xFEED_FACFu32
+    assert std.bytes.load_u32_le(view, 4u64) == 0x0100_000Cu32
+    assert std.bytes.load_u32_le(view, 12u64) == 1u32
+    assert std.bytes.load_u32_le(view, 16u64) == 2u32 // LC_SEGMENT_64 + LC_SYMTAB
+
+    // LC_SEGMENT_64 starts at offset 32.
+    assert std.bytes.load_u32_le(view, 32u64) == 0x19u32
+    let nsects = std.bytes.load_u32_le(view, 32u64 + 64u64).to_u64()
+    assert nsects == 3u64 // __text, __const, __bss
+
+    // Section 0: __text in __TEXT with 3 relocations (BRANCH26 + PAGE21 + PAGEOFF12).
+    let sect0 = 32u64 + 72u64
+    assert read_fixed_str(view, sect0, 16u64) == "__text"
+    assert read_fixed_str(view, sect0 + 16u64, 16u64) == "__TEXT"
+    let text_nreloc = std.bytes.load_u32_le(view, sect0 + 60u64)
+    assert text_nreloc == 3u32
+
+    // Verify LC_SYMTAB has 5 symbols with leading '_' prefix.
+    let seg_cmd_sz = std.bytes.load_u32_le(view, 32u64 + 4u64).to_u64()
+    let symtab_cmd = 32u64 + seg_cmd_sz
+    assert std.bytes.load_u32_le(view, symtab_cmd) == 0x02u32
+    let symoff = std.bytes.load_u32_le(view, symtab_cmd + 8u64).to_u64()
+    let nsyms = std.bytes.load_u32_le(view, symtab_cmd + 12u64).to_u64()
+    let stroff = std.bytes.load_u32_le(view, symtab_cmd + 16u64).to_u64()
+    let strsize = std.bytes.load_u32_le(view, symtab_cmd + 20u64).to_u64()
+    assert nsyms == 5u64
+
+    let saw_fib = false
+    let saw_const = false
+    for i in 0u64..nsyms {
+        let np = symoff + i * 16u64
+        let n_strx = std.bytes.load_u32_le(view, np).to_u64()
+        let sname = read_cstr(view, stroff, stroff + strsize, n_strx)
+        if sname == "_fib" {
+            saw_fib = true
+        } else if sname == "_DARWIN_CONST" {
+            saw_const = true
+        }
+    }
+    assert saw_fib && saw_const
+}
+
+test "elf64 aarch64 linux multi-function call adrp addlo12 data and bss" {
+    let builder = ObjectBuilder.from_triple_str(
+        "aarch64-unknown-linux-gnu",
+        branelift_ir.Flags.default(),
+    )?
+    let cc = builder.call_conv
+    assert cc == .SystemV
+    assert builder.object_format == .Elf64
+    assert builder.object_arch == .Aarch64
+
+    let m = builder.finish()
+
+    let add_sig = build_sig(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let fib_sig = build_sig(cc, [branelift_ir.I64], [branelift_ir.I64])
+    let read_sig = build_sig(cc, [], [branelift_ir.I64])
+
+    let add_id = m.declare_function("add_pair", .Local, move add_sig)?
+    let fib_id = m.declare_function("fib", .Export, move fib_sig)?
+    let read_id = m.declare_function("read_const", .Export, move read_sig)?
+    let ro_id = m.declare_data("ARM_CONST", .Export, branelift_module.DataFlags.readonly())?
+    let ptr_id = m.declare_data("ARM_FN_PTR", .Export, branelift_module.DataFlags.writable())?
+    let bss_id = m.declare_data("ARM_BSS", .Export, branelift_module.DataFlags.writable())?
+
+    m.define_function(add_id, build_add_pair_func(cc))?
+    m.define_function(fib_id, build_fib_calling_helper(m, cc, add_id))?
+    m.define_function(read_id, build_read_data_func(m, cc, ro_id))?
+
+    let ro_desc = branelift_module.DataDescription.new()
+    ro_desc.define(encode_u64_le(42u64))
+    m.define_data(ro_id, ro_desc)?
+
+    let ptr_desc = branelift_module.DataDescription.new()
+    ptr_desc.define(Vec.filled<u8>(8u64, 0u8))
+    ptr_desc.write_function_addr(0u32, fib_id)
+    m.define_data(ptr_id, ptr_desc)?
+
+    let bss_desc = branelift_module.DataDescription.new()
+    bss_desc.define_zeroinit(32u64)
+    m.define_data(bss_id, bss_desc)?
+
+    let product = m.finish()?
+    let view = product.bytes_view()
+
+    // ELF64 EM_AARCH64 (183).
+    assert std.bytes.load_u16_le(view, 18u64) == 183u16
+
+    let shoff = std.bytes.load_u64_le(view, 40u64)
+    let shnum = std.bytes.load_u16_le(view, 60u64).to_u64()
+    let shstrndx = std.bytes.load_u16_le(view, 62u64).to_u64()
+    let shstr_hdr = shoff + shstrndx * 64u64
+    let shstr_off = std.bytes.load_u64_le(view, shstr_hdr + 24u64)
+    let shstr_size = std.bytes.load_u64_le(view, shstr_hdr + 32u64)
+
+    let saw_call26 = false
+    let saw_adrp21 = false
+    let saw_addlo12 = false
+    let saw_abs64 = false
+
+    for i in 1u64..shnum {
+        let sh = shoff + i * 64u64
+        let name_off = std.bytes.load_u32_le(view, sh).to_u64()
+        let sec_off = std.bytes.load_u64_le(view, sh + 24u64)
+        let sec_sz = std.bytes.load_u64_le(view, sh + 32u64)
+        let name = read_cstr(view, shstr_off, shstr_off + shstr_size, name_off)
+        if name == ".rela.text" {
+            let count = sec_sz / 24u64
+            assert count == 3u64
+            for r in 0u64..count {
+                let r_type = (std.bytes.load_u64_le(view, sec_off + r * 24u64 + 8u64) & 0xFFFF_FFFFu64).to_u32()
+                if r_type == 283u32 { saw_call26 = true }
+                if r_type == 275u32 { saw_adrp21 = true }
+                if r_type == 277u32 { saw_addlo12 = true }
+            }
+        } else if name == ".rela.data" {
+            let count = sec_sz / 24u64
+            assert count == 1u64
+            let r_type = (std.bytes.load_u64_le(view, sec_off + 8u64) & 0xFFFF_FFFFu64).to_u32()
+            if r_type == 257u32 { saw_abs64 = true }
+        }
+    }
+    assert saw_call26 && saw_adrp21 && saw_addlo12 && saw_abs64
+}

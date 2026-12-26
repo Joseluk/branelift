@@ -1,0 +1,247 @@
+/// Target configuration (`ObjectBuilder`), finished artifact (`ObjectProduct`),
+/// linkage/relocation mapping, and AArch64 symbol-address relocation resolution helpers.
+namespace branelift_object
+
+/// Configuration builder for constructing an `ObjectModule` targeting a specific ISA and object format.
+@derive(Copy, Eq)
+pub struct ObjectBuilder {
+    pub triple: branelift_ir.TargetTriple
+    pub flags: branelift_ir.Flags
+    pub object_format: branelift_objfmt.BinaryFormat
+    pub object_arch: branelift_objfmt.Architecture
+    pub call_conv: branelift_ir.CallConv
+}
+
+/// Creates an `ObjectBuilder` for `triple` and `flags`, validating object-format and ISA support.
+pub fn ObjectBuilder.new(
+    triple: branelift_ir.TargetTriple,
+    flags: branelift_ir.Flags,
+) -> ObjectBuilder fails { branelift_module.ModuleError } {
+    let config = try {
+        branelift_native.config_for_triple(triple, flags)?
+    } catch {
+        err => fail branelift_module.ModuleError.Backend(std.text.show(err))
+    }
+    ObjectBuilder.from_host_config(config)
+}
+
+/// Parses `triple_str` (e.g. `"x86_64-unknown-linux-gnu"`) and creates an `ObjectBuilder` with `flags`.
+pub fn ObjectBuilder.from_triple_str(
+    triple_str: str,
+    flags: branelift_ir.Flags,
+) -> ObjectBuilder fails { branelift_module.ModuleError } {
+    let triple = try {
+        branelift_native.parse_triple(triple_str)?
+    } catch {
+        err => fail branelift_module.ModuleError.Backend(std.text.show(err))
+    }
+    ObjectBuilder.new(triple, flags)?
+}
+
+/// Creates an `ObjectBuilder` from an already-resolved `branelift_native.HostConfig`.
+pub fn ObjectBuilder.from_host_config(config: branelift_native.HostConfig) -> ObjectBuilder {
+    ObjectBuilder {
+        triple: config.triple,
+        flags: config.flags,
+        object_format: config.object_format,
+        object_arch: config.object_arch,
+        call_conv: config.call_conv,
+    }
+}
+
+/// Creates an `ObjectBuilder` configured for the current host machine via `branelift_native.detect_host`.
+pub fn ObjectBuilder.host() -> ObjectBuilder {
+    ObjectBuilder.from_host_config(branelift_native.detect_host())
+}
+
+/// Returns a copy of `b` with compiler flags replaced by `flags`.
+@inline
+pub fn ObjectBuilder.with_flags(b: ObjectBuilder, flags: branelift_ir.Flags) -> ObjectBuilder {
+    ObjectBuilder { flags, ..b }
+}
+
+/// Returns a copy of `b` with `flags.opt_level` set to `level`.
+@inline
+pub fn ObjectBuilder.with_opt_level(b: ObjectBuilder, level: branelift_ir.OptLevel) -> ObjectBuilder {
+    ObjectBuilder { flags: b.flags.with_opt_level(level), ..b }
+}
+
+/// Returns a copy of `b` with `flags.enable_verifier` set to `enabled`.
+@inline
+pub fn ObjectBuilder.with_verifier(b: ObjectBuilder, enabled: bool) -> ObjectBuilder {
+    ObjectBuilder { flags: b.flags.with_verifier(enabled), ..b }
+}
+
+/// Returns a copy of `b` with `object_format` overridden to `format`.
+@inline
+pub fn ObjectBuilder.with_format(
+    b: ObjectBuilder,
+    format: branelift_objfmt.BinaryFormat,
+) -> ObjectBuilder {
+    ObjectBuilder { object_format: format, ..b }
+}
+
+/// Returns a copy of `b` with `object_arch` overridden to `arch`.
+@inline
+pub fn ObjectBuilder.with_arch(
+    b: ObjectBuilder,
+    arch: branelift_objfmt.Architecture,
+) -> ObjectBuilder {
+    ObjectBuilder { object_arch: arch, ..b }
+}
+
+/// Returns a copy of `b` with default calling convention overridden to `call_conv`.
+@inline
+pub fn ObjectBuilder.with_call_conv(
+    b: ObjectBuilder,
+    call_conv: branelift_ir.CallConv,
+) -> ObjectBuilder {
+    ObjectBuilder { call_conv, ..b }
+}
+
+/// Consumes the configuration in `b` and returns a new empty `ObjectModule`.
+pub fn ObjectBuilder.finish(b: ObjectBuilder) -> ObjectModule {
+    ObjectModule.from_builder(b)
+}
+
+/// Finished relocatable object file artifact produced by `ObjectModule.finish`.
+pub struct ObjectProduct {
+    pub bytes: Vec<u8>
+    pub format: branelift_objfmt.BinaryFormat
+    pub arch: branelift_objfmt.Architecture
+}
+
+/// Consumes `p` and returns its serialized object file bytes.
+@inline
+pub fn ObjectProduct.emit(move p: ObjectProduct) -> Vec<u8> {
+    p.bytes
+}
+
+/// Returns a borrowed slice view of the serialized object file bytes in `p`.
+@inline
+pub fn ObjectProduct.bytes_view(p: ObjectProduct) -> [u8] from { p } {
+    p.bytes.view_of()
+}
+
+/// Returns the byte length of the emitted object file.
+@inline
+pub fn ObjectProduct.len(p: ObjectProduct) -> u64 {
+    p.bytes.len()
+}
+
+/// Returns `true` if `p` contains zero bytes.
+@inline
+pub fn ObjectProduct.is_empty(p: ObjectProduct) -> bool {
+    p.bytes.is_empty()
+}
+
+/// Validates that `name` does not contain embedded NUL bytes disallowed by object formats.
+priv fn validate_symbol_name(name: str) fails { branelift_module.ModuleError } {
+    let bytes: [u8] = name
+    for i in 0u64..bytes.len {
+        if bytes[i] == 0u8 {
+            fail branelift_module.ModuleError.Backend("symbol name contains embedded NUL byte")
+        }
+    }
+}
+
+/// Translates a `branelift_module.Linkage` into its `branelift_objfmt.SymbolScope`.
+@inline
+priv fn translate_linkage(linkage: branelift_module.Linkage) -> branelift_objfmt.SymbolScope {
+    match linkage {
+        .Local => .Local
+        .Preemptible => .Weak
+        .Import | .Hidden | .Export => .Global
+    }
+}
+
+/// Maps an x86-64 `CodeRelocKind` into `branelift_objfmt.RelocKind`.
+@inline
+priv fn map_x64_reloc_kind(kind: branelift_codegen_x64.CodeRelocKind) -> branelift_objfmt.RelocKind {
+    match kind {
+        .CallRel32 => .X86_64CallRel32
+        .PcRel32 => .X86_64PcRel32
+        .Abs64 => .Abs64
+    }
+}
+
+/// Maps an AArch64 `CodeRelocKind` into `branelift_objfmt.RelocKind`.
+@inline
+priv fn map_aarch64_reloc_kind(
+    kind: branelift_codegen_aarch64.CodeRelocKind,
+) -> branelift_objfmt.RelocKind {
+    match kind {
+        .Call26 => .Aarch64Call26
+        .Adrp21 => .Aarch64Adrp21
+        .AddLo12 => .Aarch64AddLo12
+        .Abs64 => .Abs64
+    }
+}
+
+/// Collects the `ExternalName` targets of `LoadSymbolAddr` instructions (`UnaryGlobalValue` and
+/// `FuncAddr`) in IR layout order so AArch64 `Adrp21`/`AddLo12` relocations resolve unambiguously.
+priv fn collect_aarch64_sym_addr_targets(
+    func: branelift_ir.Function,
+) -> (Map<u32, branelift_ir.ExternalName>, Map<u32, branelift_ir.ExternalName>, Vec<branelift_ir.ExternalName>) {
+    let gv_map = Map.new<u32, branelift_ir.ExternalName>()
+    let func_addr_map = Map.new<u32, branelift_ir.ExternalName>()
+    let ordered = Vec.new<branelift_ir.ExternalName>()
+
+    let blocks = func.layout.blocks_vec()
+    for bi in 0u64..blocks.len() {
+        let insts = func.layout.block_insts_vec(blocks[bi])
+        for ii in 0u64..insts.len() {
+            match func.dfg.insts.at(insts[ii]) {
+                .UnaryGlobalValue { global_value, .. } => {
+                    if func.global_values.at(global_value) is .Symbol { name, .. } {
+                        let owned = name.clone()
+                        gv_map.insert(global_value.as_u32(), owned.clone())
+                        ordered.push(move owned)
+                    }
+                }
+                .FuncAddr { func_ref, .. } => {
+                    let owned = func.dfg.ext_funcs.at(func_ref).name.clone()
+                    func_addr_map.insert(func_ref.as_u32(), owned.clone())
+                    ordered.push(move owned)
+                }
+                _ => {}
+            }
+        }
+    }
+    (move gv_map, move func_addr_map, move ordered)
+}
+
+/// Resolves an AArch64 `CodeReloc`'s raw `symbol` handle back into its `branelift_ir.ExternalName`.
+priv fn resolve_aarch64_reloc_target(
+    func: branelift_ir.Function,
+    reloc: branelift_codegen_aarch64.CodeReloc,
+    gv_map: Map<u32, branelift_ir.ExternalName>,
+    func_addr_map: Map<u32, branelift_ir.ExternalName>,
+    ordered: [branelift_ir.ExternalName],
+    load_pair_idx: u64,
+) -> branelift_ir.ExternalName fails { branelift_module.ModuleError } {
+    if reloc.kind == .Call26 {
+        let fref = branelift_ir.FuncRef.from_u32(reloc.symbol)
+        if !func.dfg.ext_funcs.is_valid(fref) {
+            fail branelift_module.ModuleError.UndeclaredSymbol("invalid aarch64 call FuncRef")
+        }
+        return func.dfg.ext_funcs.at(fref).name.clone()
+    }
+
+    let has_gv = gv_map.contains(reloc.symbol)
+    let has_fa = func_addr_map.contains(reloc.symbol)
+    if has_gv && !has_fa {
+        if gv_map.get_cloned(reloc.symbol) is .Some(name) {
+            return name
+        }
+    }
+    if has_fa && !has_gv {
+        if func_addr_map.get_cloned(reloc.symbol) is .Some(name) {
+            return name
+        }
+    }
+    if load_pair_idx < ordered.len {
+        return ordered[load_pair_idx].clone()
+    }
+    fail branelift_module.ModuleError.UndeclaredSymbol("unresolvable aarch64 symbol relocation")
+}

@@ -1,0 +1,583 @@
+/// AOT compilation module (`ObjectModule`) wiring `branelift-module`, `branelift-opt`,
+/// `branelift-codegen-x64`, `branelift-codegen-aarch64`, and `branelift-objfmt`.
+namespace branelift_object
+
+/// Default alignment in bytes for compiled function bodies in `.text`.
+priv const FUNCTION_ALIGN: u64 = 16u64
+
+/// Default alignment in bytes for data objects when no explicit alignment is specified.
+priv const DEFAULT_DATA_ALIGN: u64 = 8u64
+
+/// Deferred relocation recorded during `define_function` / `define_data` and resolved in `finish`.
+priv struct PendingReloc {
+    priv section: branelift_objfmt.SectionId
+    priv offset: u64
+    priv kind: branelift_objfmt.RelocKind
+    priv target: branelift_ir.ExternalName
+    priv addend: i64
+}
+
+/// AOT compilation module collecting function and data definitions into a relocatable object file.
+pub struct ObjectModule {
+    priv triple: branelift_ir.TargetTriple
+    priv flags: branelift_ir.Flags
+    priv call_conv: branelift_ir.CallConv
+    priv object_format: branelift_objfmt.BinaryFormat
+    priv object_arch: branelift_objfmt.Architecture
+    priv declarations: branelift_module.ModuleDeclarations
+    priv object: branelift_objfmt.ObjectFile
+    priv func_symbols: branelift_entity.SecondaryMap<branelift_module.FuncId, Option<branelift_objfmt.SymbolId>>
+    priv data_symbols: branelift_entity.SecondaryMap<branelift_module.DataId, Option<branelift_objfmt.SymbolId>>
+    priv pending_relocs: Vec<PendingReloc>
+    priv external_symbols: Map<str, branelift_objfmt.SymbolId>
+}
+
+/// Creates a new `ObjectModule` configured from `config`.
+pub fn ObjectModule.new(config: branelift_native.HostConfig) -> ObjectModule {
+    ObjectModule.from_builder(ObjectBuilder.from_host_config(config))
+}
+
+/// Creates a new `ObjectModule` from an `ObjectBuilder`.
+pub fn ObjectModule.from_builder(b: ObjectBuilder) -> ObjectModule {
+    ObjectModule {
+        triple: b.triple,
+        flags: b.flags,
+        call_conv: b.call_conv,
+        object_format: b.object_format,
+        object_arch: b.object_arch,
+        declarations: branelift_module.ModuleDeclarations.new(),
+        object: branelift_objfmt.ObjectFile.new(b.object_format, b.object_arch),
+        func_symbols: branelift_entity.SecondaryMap.new<branelift_module.FuncId, Option<branelift_objfmt.SymbolId>>(.None),
+        data_symbols: branelift_entity.SecondaryMap.new<branelift_module.DataId, Option<branelift_objfmt.SymbolId>>(.None),
+        pending_relocs: Vec.new<PendingReloc>(),
+        external_symbols: Map.new<str, branelift_objfmt.SymbolId>(),
+    }
+}
+
+/// Returns the target triple of `m`.
+@inline
+pub fn ObjectModule.triple(m: ObjectModule) -> branelift_ir.TargetTriple {
+    m.triple
+}
+
+/// Returns the compiler flags of `m`.
+@inline
+pub fn ObjectModule.flags(m: ObjectModule) -> branelift_ir.Flags {
+    m.flags
+}
+
+/// Returns the default calling convention of `m`.
+@inline
+pub fn ObjectModule.call_conv(m: ObjectModule) -> branelift_ir.CallConv {
+    m.call_conv
+}
+
+/// Returns the target object container format of `m`.
+@inline
+pub fn ObjectModule.object_format(m: ObjectModule) -> branelift_objfmt.BinaryFormat {
+    m.object_format
+}
+
+/// Returns the target object architecture of `m`.
+@inline
+pub fn ObjectModule.object_arch(m: ObjectModule) -> branelift_objfmt.Architecture {
+    m.object_arch
+}
+
+/// Borrows the underlying `ModuleDeclarations` table of `m`.
+@inline
+pub fn ObjectModule.declarations(
+    m: ObjectModule,
+) -> view branelift_module.ModuleDeclarations from { m } {
+    m.declarations
+}
+
+/// Declares or redeclares a named function in `m` and allocates or updates its object symbol.
+pub fn ObjectModule.declare_function(
+    mut m: ObjectModule,
+    name: str,
+    linkage: branelift_module.Linkage,
+    move sig: branelift_ir.Signature,
+) -> branelift_module.FuncId fails { branelift_module.ModuleError } {
+    validate_symbol_name(name)?
+    let id = m.declarations.declare_function(name, linkage, move sig)?
+    let decl = m.declarations.get_function_decl(id)
+    let scope = translate_linkage(decl.linkage)
+
+    if m.func_symbols.get_view(id) is .Some(sym_id) {
+        let idx = sym_id.raw.to_u64()
+        m.object.symbols[idx].scope = scope
+    } else {
+        let sym_id = m.object.add_symbol(branelift_objfmt.Symbol {
+            name: decl.name.clone(),
+            kind: .Text,
+            scope,
+            section: .None,
+            offset: 0u64,
+            size: 0u64,
+        })
+        m.func_symbols.set(id, .Some(sym_id))
+    }
+    id
+}
+
+/// Declares an anonymous local function in `m` and allocates its object symbol.
+pub fn ObjectModule.declare_anonymous_function(
+    mut m: ObjectModule,
+    move sig: branelift_ir.Signature,
+) -> branelift_module.FuncId {
+    let id = m.declarations.declare_anonymous_function(move sig)
+    let decl = m.declarations.get_function_decl(id)
+    let sym_id = m.object.add_symbol(branelift_objfmt.Symbol {
+        name: decl.name.clone(),
+        kind: .Text,
+        scope: .Local,
+        section: .None,
+        offset: 0u64,
+        size: 0u64,
+    })
+    m.func_symbols.set(id, .Some(sym_id))
+    id
+}
+
+/// Declares or redeclares a named data object in `m` and allocates or updates its object symbol.
+pub fn ObjectModule.declare_data(
+    mut m: ObjectModule,
+    name: str,
+    linkage: branelift_module.Linkage,
+    flags: branelift_module.DataFlags,
+) -> branelift_module.DataId fails { branelift_module.ModuleError } {
+    validate_symbol_name(name)?
+    let id = m.declarations.declare_data(name, linkage, flags)?
+    let decl = m.declarations.get_data_decl(id)
+    let scope = translate_linkage(decl.linkage)
+
+    if m.data_symbols.get_view(id) is .Some(sym_id) {
+        let idx = sym_id.raw.to_u64()
+        m.object.symbols[idx].scope = scope
+    } else {
+        let sym_id = m.object.add_symbol(branelift_objfmt.Symbol {
+            name: decl.name.clone(),
+            kind: .Data,
+            scope,
+            section: .None,
+            offset: 0u64,
+            size: 0u64,
+        })
+        m.data_symbols.set(id, .Some(sym_id))
+    }
+    id
+}
+
+/// Declares an anonymous local data object in `m` and allocates its object symbol.
+pub fn ObjectModule.declare_anonymous_data(
+    mut m: ObjectModule,
+    flags: branelift_module.DataFlags,
+) -> branelift_module.DataId {
+    let id = m.declarations.declare_anonymous_data(flags)
+    let decl = m.declarations.get_data_decl(id)
+    let sym_id = m.object.add_symbol(branelift_objfmt.Symbol {
+        name: decl.name.clone(),
+        kind: .Data,
+        scope: .Local,
+        section: .None,
+        offset: 0u64,
+        size: 0u64,
+    })
+    m.data_symbols.set(id, .Some(sym_id))
+    id
+}
+
+/// Imports declared module function `id` into IR function `func`, returning its local `FuncRef`.
+pub fn ObjectModule.declare_func_in_func(
+    m: ObjectModule,
+    id: branelift_module.FuncId,
+    mut func: branelift_ir.Function,
+) -> branelift_ir.FuncRef {
+    m.declarations.declare_func_in_func(id, mut func)
+}
+
+/// Imports declared module data object `id` into IR function `func`, returning its local `GlobalValue`.
+pub fn ObjectModule.declare_data_in_func(
+    m: ObjectModule,
+    id: branelift_module.DataId,
+    mut func: branelift_ir.Function,
+) -> branelift_ir.GlobalValue {
+    m.declarations.declare_data_in_func(id, mut func)
+}
+
+/// Validates that function `id` is declared, definable, and not already defined before compiling.
+priv fn check_function_definable(
+    m: ObjectModule,
+    id: branelift_module.FuncId,
+) -> branelift_objfmt.SymbolId fails { branelift_module.ModuleError } {
+    if id.as_u32().to_u64() >= m.declarations.num_functions() {
+        fail branelift_module.ModuleError.UndeclaredSymbol("function id out of range")
+    }
+    let decl = m.declarations.get_function_decl(id)
+    if !decl.linkage.is_definable() {
+        fail branelift_module.ModuleError.InvalidImportDefinition(decl.name.clone())
+    }
+    if decl.defined {
+        fail branelift_module.ModuleError.DuplicateDefinition(decl.name.clone())
+    }
+    let .Some(sym_id) = m.func_symbols.get_view(id) else {
+        fail branelift_module.ModuleError.UndeclaredSymbol(decl.name.clone())
+    }
+    sym_id
+}
+
+/// Verifies (if enabled), optimizes (if `opt_level != .None`), compiles `func` for the module's
+/// target architecture, appends its machine code to `.text` (16-byte aligned), defines its symbol,
+/// and records all emitted relocations.
+pub fn ObjectModule.define_function(
+    mut m: ObjectModule,
+    id: branelift_module.FuncId,
+    move func: branelift_ir.Function,
+) fails { branelift_module.ModuleError } {
+    let sym_id = check_function_definable(m, id)?
+
+    if m.flags.enable_verifier {
+        try {
+            branelift_opt.verify_function(func, m.flags)?
+        } catch {
+            errs => fail branelift_module.ModuleError.Backend(std.text.show(errs))
+        }
+    }
+
+    if m.flags.opt_level != branelift_ir.OptLevel.None {
+        try {
+            let _ = branelift_opt.optimize_function(mut func, m.flags)?
+        } catch {
+            errs => fail branelift_module.ModuleError.Backend(std.text.show(errs))
+        }
+    }
+
+    let text_sec = m.object.standard_section(.Text)
+    match m.object_arch {
+        .X86_64 => define_function_x64(mut m, id, sym_id, text_sec, func)?
+        .Aarch64 => define_function_aarch64(mut m, id, sym_id, text_sec, func)?
+    }
+}
+
+/// Compiles `func` via `branelift_codegen_x64` and appends its code and relocations to `.text`.
+priv fn define_function_x64(
+    mut m: ObjectModule,
+    id: branelift_module.FuncId,
+    sym_id: branelift_objfmt.SymbolId,
+    text_sec: branelift_objfmt.SectionId,
+    func: branelift_ir.Function,
+) fails { branelift_module.ModuleError } {
+    let compiled = try {
+        branelift_codegen_x64.compile_function(func, m.flags)?
+    } catch {
+        err => fail branelift_module.ModuleError.Backend(std.text.show(err))
+    }
+    let code_len = compiled.bytes.len()
+    let base_offset = m.object.append_section_data(
+        text_sec,
+        compiled.bytes.view_of(),
+        FUNCTION_ALIGN,
+    )
+    m.declarations.mark_function_defined(id)?
+    let sym_idx = sym_id.raw.to_u64()
+    m.object.symbols[sym_idx].section = .Some(text_sec)
+    m.object.symbols[sym_idx].offset = base_offset
+    m.object.symbols[sym_idx].size = code_len
+
+    for i in 0u64..compiled.relocs.len() {
+        let r = compiled.relocs[i]
+        m.pending_relocs.push(PendingReloc {
+            section: text_sec,
+            offset: base_offset + r.offset.to_u64(),
+            kind: map_x64_reloc_kind(r.kind),
+            target: r.target.clone(),
+            addend: r.addend,
+        })
+    }
+}
+
+/// Compiles `func` via `branelift_codegen_aarch64` and appends its code and relocations to `.text`.
+priv fn define_function_aarch64(
+    mut m: ObjectModule,
+    id: branelift_module.FuncId,
+    sym_id: branelift_objfmt.SymbolId,
+    text_sec: branelift_objfmt.SectionId,
+    func: branelift_ir.Function,
+) fails { branelift_module.ModuleError } {
+    let compiled = try {
+        branelift_codegen_aarch64.compile_function(func, m.flags)?
+    } catch {
+        err => fail branelift_module.ModuleError.Backend(std.text.show(err))
+    }
+    let (gv_map, func_addr_map, ordered) = collect_aarch64_sym_addr_targets(func)
+    let resolved_relocs = Vec.with_capacity<PendingReloc>(compiled.relocs.len())
+    let load_pair_idx: u64 = 0u64
+
+    for i in 0u64..compiled.relocs.len() {
+        let r = compiled.relocs[i]
+        let pair_idx = if r.kind == .AddLo12 && load_pair_idx > 0u64 {
+            load_pair_idx - 1u64
+        } else {
+            load_pair_idx
+        }
+        let target = resolve_aarch64_reloc_target(
+            func,
+            r,
+            gv_map,
+            func_addr_map,
+            ordered.view_of(),
+            pair_idx,
+        )?
+        if r.kind == .Adrp21 {
+            load_pair_idx += 1u64
+        }
+        resolved_relocs.push(PendingReloc {
+            section: text_sec,
+            offset: r.offset.to_u64(),
+            kind: map_aarch64_reloc_kind(r.kind),
+            target: move target,
+            addend: r.addend,
+        })
+    }
+
+    let code_len = compiled.bytes.len()
+    let base_offset = m.object.append_section_data(
+        text_sec,
+        compiled.bytes.view_of(),
+        FUNCTION_ALIGN,
+    )
+    m.declarations.mark_function_defined(id)?
+    let sym_idx = sym_id.raw.to_u64()
+    m.object.symbols[sym_idx].section = .Some(text_sec)
+    m.object.symbols[sym_idx].offset = base_offset
+    m.object.symbols[sym_idx].size = code_len
+
+    for r in move resolved_relocs {
+        m.pending_relocs.push(PendingReloc {
+            section: r.section,
+            offset: base_offset + r.offset,
+            kind: r.kind,
+            target: move r.target,
+            addend: r.addend,
+        })
+    }
+}
+
+/// Defines data object `id` from `desc`, routing writable data to `.data`, read-only data to
+/// `.rodata`/`.rdata`/`__const`, and zero-initialized data without relocations to `.bss`.
+pub fn ObjectModule.define_data(
+    mut m: ObjectModule,
+    id: branelift_module.DataId,
+    desc: branelift_module.DataDescription,
+) fails { branelift_module.ModuleError } {
+    if id.as_u32().to_u64() >= m.declarations.num_data() {
+        fail branelift_module.ModuleError.UndeclaredSymbol("data id out of range")
+    }
+    let decl = m.declarations.get_data_decl(id)
+    if !decl.linkage.is_definable() {
+        fail branelift_module.ModuleError.InvalidImportDefinition(decl.name.clone())
+    }
+    if decl.defined {
+        fail branelift_module.ModuleError.DuplicateDefinition(decl.name.clone())
+    }
+    let .Some(sym_id) = m.data_symbols.get_view(id) else {
+        fail branelift_module.ModuleError.UndeclaredSymbol(decl.name.clone())
+    }
+
+    let align = match desc.align {
+        .Some(a) => a
+        .None => DEFAULT_DATA_ALIGN
+    }
+    let is_writable = decl.writable
+
+    let (sec_id, base_offset, data_size): (branelift_objfmt.SectionId, u64, u64) = match desc.init {
+        .Uninitialized => {
+            fail branelift_module.ModuleError.IncompatibleDataDefinition(decl.name.clone())
+        }
+        .Zeros(sz) => {
+            if desc.relocs.is_empty() {
+                let sec = m.object.standard_section(.UninitializedData)
+                let off = m.object.append_section_bss(sec, sz, align)
+                (sec, off, sz)
+            } else {
+                let kind: branelift_objfmt.SectionKind = if is_writable { .Data } else { .ReadOnlyData }
+                let sec = m.object.standard_section(kind)
+                let zeros = Vec.filled<u8>(sz, 0u8)
+                let off = m.object.append_section_data(sec, zeros.view_of(), align)
+                (sec, off, sz)
+            }
+        }
+        .Bytes(bytes) => {
+            let kind: branelift_objfmt.SectionKind = if is_writable { .Data } else { .ReadOnlyData }
+            let sec = m.object.standard_section(kind)
+            let off = m.object.append_section_data(sec, bytes.view_of(), align)
+            (sec, off, bytes.len())
+        }
+    }
+
+    m.declarations.mark_data_defined(id)?
+    let sym_idx = sym_id.raw.to_u64()
+    m.object.symbols[sym_idx].section = .Some(sec_id)
+    m.object.symbols[sym_idx].offset = base_offset
+    m.object.symbols[sym_idx].size = data_size
+
+    for i in 0u64..desc.relocs.len() {
+        match desc.relocs[i] {
+            .Func { offset, func } => {
+                m.pending_relocs.push(PendingReloc {
+                    section: sec_id,
+                    offset: base_offset + offset.to_u64(),
+                    kind: .Abs64,
+                    target: func.to_external_name(),
+                    addend: 0i64,
+                })
+            }
+            .Data { offset, data, addend } => {
+                m.pending_relocs.push(PendingReloc {
+                    section: sec_id,
+                    offset: base_offset + offset.to_u64(),
+                    kind: .Abs64,
+                    target: data.to_external_name(),
+                    addend,
+                })
+            }
+        }
+    }
+}
+
+/// Resolves or creates an undefined external symbol by linker `name` and `kind`.
+priv fn get_or_add_external_symbol(
+    mut m: ObjectModule,
+    name: str,
+    kind: branelift_objfmt.SymbolKind,
+) -> branelift_objfmt.SymbolId fails { branelift_module.ModuleError } {
+    if m.declarations.get_name(name) is .Some(found) {
+        match found {
+            .Func(fid) => {
+                if m.func_symbols.get_view(fid) is .Some(sid) {
+                    return sid
+                }
+            }
+            .Data(did) => {
+                if m.data_symbols.get_view(did) is .Some(sid) {
+                    return sid
+                }
+            }
+        }
+    }
+    if m.external_symbols.get_view_str(name) is .Some(sid_view) {
+        return sid_view.to_owned()
+    }
+    validate_symbol_name(name)?
+    let sid = m.object.add_symbol(branelift_objfmt.Symbol {
+        name: name.clone(),
+        kind,
+        scope: .Global,
+        section: .None,
+        offset: 0u64,
+        size: 0u64,
+    })
+    m.external_symbols.insert(name.clone(), sid)
+    sid
+}
+
+/// Resolves a relocation's `ExternalName` into its `branelift_objfmt.SymbolId`.
+priv fn resolve_reloc_symbol(
+    mut m: ObjectModule,
+    target: branelift_ir.ExternalName,
+) -> branelift_objfmt.SymbolId fails { branelift_module.ModuleError } {
+    match target {
+        .User { namespace_, index } => {
+            if namespace_ == 0u32 {
+                if index.to_u64() < m.declarations.num_functions() {
+                    let fid = branelift_module.FuncId.from_u32(index)
+                    if m.func_symbols.get_view(fid) is .Some(sid) {
+                        return sid
+                    }
+                }
+                fail branelift_module.ModuleError.UndeclaredSymbol(std.text.show(target))
+            } else if namespace_ == 1u32 {
+                if index.to_u64() < m.declarations.num_data() {
+                    let did = branelift_module.DataId.from_u32(index)
+                    if m.data_symbols.get_view(did) is .Some(sid) {
+                        return sid
+                    }
+                }
+                fail branelift_module.ModuleError.UndeclaredSymbol(std.text.show(target))
+            } else {
+                fail branelift_module.ModuleError.UndeclaredSymbol(std.text.show(target))
+            }
+        }
+        .LibCall(lc) => {
+            let sym_name = branelift_module.default_libcall_names(lc)
+            get_or_add_external_symbol(mut m, sym_name, .Text)?
+        }
+        .TestCase(sym_name) => {
+            get_or_add_external_symbol(mut m, sym_name, .Unknown)?
+        }
+        .KnownSymbol(ks) => {
+            let sym_name = match ks {
+                .ElfGlobalOffsetTable => "_GLOBAL_OFFSET_TABLE_"
+                .CoffTlsIndex => "_tls_index"
+            }
+            get_or_add_external_symbol(mut m, sym_name, .Data)?
+        }
+    }
+}
+
+/// Verifies all required definitions are present, finalizes all relocations, and emits the
+/// serialized relocatable object file as an `ObjectProduct`.
+pub fn ObjectModule.finish(
+    move m: ObjectModule,
+) -> ObjectProduct fails { branelift_module.ModuleError } {
+    let func_ids = m.declarations.func_ids()
+    for i in 0u64..func_ids.len() {
+        let decl = m.declarations.get_function_decl(func_ids[i])
+        if decl.linkage.requires_definition() && !decl.defined {
+            let msg = "function '"
+            msg.push(decl.name)
+            msg.push("' requires a definition before finish")
+            fail branelift_module.ModuleError.Backend(move msg)
+        }
+    }
+
+    let data_ids = m.declarations.data_ids()
+    for i in 0u64..data_ids.len() {
+        let decl = m.declarations.get_data_decl(data_ids[i])
+        if decl.linkage.requires_definition() && !decl.defined {
+            let msg = "data object '"
+            msg.push(decl.name)
+            msg.push("' requires a definition before finish")
+            fail branelift_module.ModuleError.Backend(move msg)
+        }
+    }
+
+    let relocs = m.pending_relocs
+    m.pending_relocs = Vec.new<PendingReloc>()
+    for r in move relocs {
+        let sym_id = resolve_reloc_symbol(mut m, r.target)?
+        try {
+            m.object.add_relocation(r.section, branelift_objfmt.Relocation {
+                offset: r.offset,
+                symbol: sym_id,
+                kind: r.kind,
+                addend: r.addend,
+            })?
+        } catch {
+            err => fail branelift_module.ModuleError.Backend(std.text.show(err))
+        }
+    }
+
+    let bytes = try {
+        m.object.emit()?
+    } catch {
+        err => fail branelift_module.ModuleError.Backend(std.text.show(err))
+    }
+
+    ObjectProduct {
+        bytes: move bytes,
+        format: m.object_format,
+        arch: m.object_arch,
+    }
+}

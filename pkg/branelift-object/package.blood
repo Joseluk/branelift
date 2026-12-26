@@ -1,0 +1,22 @@
+/// `branelift-object`: AOT compilation module emitting ELF64, PE/COFF, and Mach-O 64-bit object files, ported from `cranelift-object`.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_object"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "branelift_entity" }
+        Dep { name: "branelift_ir" }
+        Dep { name: "branelift_opt" }
+        Dep { name: "branelift_module" }
+        Dep { name: "branelift_objfmt" }
+        Dep { name: "branelift_native" }
+        Dep { name: "branelift_codegen_x64" }
+        Dep { name: "branelift_codegen_aarch64" }
+    ]
+    test_deps: [
+        Dep { name: "branelift_frontend" }
+        Dep { name: "branelift_reader" }
+    ]
+    caps: []
+}

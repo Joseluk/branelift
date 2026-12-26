@@ -1,0 +1,184 @@
+/// Edge-case, optimizer, CLIF reader, external/libcall relocation, and error-handling tests
+/// for `branelift_object`.
+namespace branelift_object
+
+test "optimizer speed level folds constant expressions before codegen" {
+    let clif = "function %fold_me(i64) -> i64 system_v {\nblock0(v0: i64):\n    v1 = iconst.i64 10\n    v2 = iconst.i64 32\n    v3 = iadd v1, v2\n    v4 = iadd v0, v3\n    v5 = imul_imm v4, 1\n    return v5\n}\n"
+    let funcs_none = branelift_reader.parse_functions(clif)?
+    let funcs_opt = branelift_reader.parse_functions(clif)?
+    assert funcs_none.len() == 1u64
+
+    let m_none = ObjectBuilder.from_triple_str(
+        "x86_64-unknown-linux-gnu",
+        branelift_ir.Flags.default().with_opt_level(.None),
+    )?.finish()
+    let id_none = m_none.declare_function("fold_me", .Export, funcs_none[0].signature.clone())?
+    m_none.define_function(id_none, funcs_none[0].clone())?
+    let prod_none = m_none.finish()?
+
+    let m_opt = ObjectBuilder.from_triple_str(
+        "x86_64-unknown-linux-gnu",
+        branelift_ir.Flags.default().with_opt_level(.Speed),
+    )?.finish()
+    let id_opt = m_opt.declare_function("fold_me", .Export, funcs_opt[0].signature.clone())?
+    m_opt.define_function(id_opt, funcs_opt[0].clone())?
+    let prod_opt = m_opt.finish()?
+
+    assert prod_none.len() > 64u64
+    assert prod_opt.len() > 64u64
+    assert prod_opt.len() <= prod_none.len()
+}
+
+test "external libcall and testcase symbol relocations resolve cleanly" {
+    let builder = ObjectBuilder.from_triple_str(
+        "x86_64-unknown-linux-gnu",
+        branelift_ir.Flags.default(),
+    )?
+    let cc = builder.call_conv
+    let m = builder.finish()
+
+    let sig = build_sig(cc, [branelift_ir.F64], [branelift_ir.F64])
+    let caller_id = m.declare_function("call_ceil", .Export, sig.clone())?
+
+    let func = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("call_ceil"),
+        move sig,
+    )
+    let ceil_sig = build_sig(cc, [branelift_ir.F64], [branelift_ir.F64])
+    let ceil_sig_ref = func.dfg.import_signature(move ceil_sig)
+    let ceil_ref = func.dfg.import_function(branelift_ir.ExtFuncData {
+        name: branelift_ir.ExternalName.LibCall(.CeilF64),
+        signature: ceil_sig_ref,
+        colocated: false,
+    })
+
+    let b = branelift_frontend.FunctionBuilder.new(move func)
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let x = b.block_params(entry)[0]
+    let ci = b.ins_call(ceil_ref, [x])
+    let r = b.inst_results(ci)[0]
+    let _ = b.ins_return([r])
+    m.define_function(caller_id, b.finalize())?
+
+    let product = m.finish()?
+    let view = product.bytes_view()
+
+    // Confirm undefined external symbol "ceil" was added to ELF .strtab.
+    let shoff = std.bytes.load_u64_le(view, 40u64)
+    let shnum = std.bytes.load_u16_le(view, 60u64).to_u64()
+    let shstrndx = std.bytes.load_u16_le(view, 62u64).to_u64()
+    let shstr_hdr = shoff + shstrndx * 64u64
+    let shstr_off = std.bytes.load_u64_le(view, shstr_hdr + 24u64)
+    let shstr_size = std.bytes.load_u64_le(view, shstr_hdr + 32u64)
+
+    let symtab_off: u64 = 0u64
+    let symtab_size: u64 = 0u64
+    let strtab_off: u64 = 0u64
+    let strtab_size: u64 = 0u64
+    for i in 1u64..shnum {
+        let sh = shoff + i * 64u64
+        let name_off = std.bytes.load_u32_le(view, sh).to_u64()
+        let name = read_cstr(view, shstr_off, shstr_off + shstr_size, name_off)
+        if name == ".symtab" {
+            symtab_off = std.bytes.load_u64_le(view, sh + 24u64)
+            symtab_size = std.bytes.load_u64_le(view, sh + 32u64)
+        } else if name == ".strtab" {
+            strtab_off = std.bytes.load_u64_le(view, sh + 24u64)
+            strtab_size = std.bytes.load_u64_le(view, sh + 32u64)
+        }
+    }
+
+    let saw_ceil = false
+    let nsyms = symtab_size / 24u64
+    for i in 1u64..nsyms {
+        let sp = symtab_off + i * 24u64
+        let st_name = std.bytes.load_u32_le(view, sp).to_u64()
+        let st_shndx = std.bytes.load_u16_le(view, sp + 6u64)
+        let sname = read_cstr(view, strtab_off, strtab_off + strtab_size, st_name)
+        if sname == "ceil" {
+            saw_ceil = true
+            assert st_shndx == 0u16 // SHN_UNDEF
+        }
+    }
+    assert saw_ceil
+}
+
+test "redeclaration upgrades import to export and anonymous declarations work" {
+    let host = branelift_native.detect_host()
+    let m = ObjectModule.new(host)
+    let cc = m.call_conv()
+
+    let s1 = build_sig(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let s2 = build_sig(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let id1 = m.declare_function("upgraded", .Import, move s1)?
+    let id2 = m.declare_function("upgraded", .Export, move s2)?
+    assert id1 == id2
+
+    let anon_fn = m.declare_anonymous_function(
+        build_sig(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let anon_data = m.declare_anonymous_data(branelift_module.DataFlags.readonly())
+
+    m.define_function(id1, build_add_pair_func(cc))?
+    m.define_function(anon_fn, build_add_pair_func(cc))?
+
+    let dd = branelift_module.DataDescription.new()
+    dd.define(encode_u64_le(99u64))
+    m.define_data(anon_data, dd)?
+
+    let prod = m.finish()?
+    assert prod.len() > 0u64
+}
+
+test "module error checks reject invalid definitions and missing required symbols" {
+    let builder = ObjectBuilder.from_triple_str(
+        "x86_64-unknown-linux-gnu",
+        branelift_ir.Flags.default(),
+    )?
+    let cc = builder.call_conv
+    let m = builder.finish()
+
+    // NUL byte in symbol name rejected.
+    let bad_name = std.bytes.Bytes.with_capacity(4u64)
+    bad_name.push_str("a")
+    bad_name.push_byte(0u8)
+    bad_name.push_str("b")
+    let bad_res = try m.declare_function(
+        bad_name.into_str_lossy(),
+        .Export,
+        build_sig(cc, [], []),
+    )
+    assert bad_res is .Err(.Backend(_))
+
+    // Defining an Import function fails InvalidImportDefinition.
+    let imp_fn = m.declare_function(
+        "imported_fn",
+        .Import,
+        build_sig(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )?
+    let imp_res = try m.define_function(imp_fn, build_add_pair_func(cc))
+    assert imp_res is .Err(.InvalidImportDefinition(_))
+
+    // Duplicate function definition fails DuplicateDefinition.
+    let exp_fn = m.declare_function(
+        "exported_fn",
+        .Export,
+        build_sig(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )?
+    m.define_function(exp_fn, build_add_pair_func(cc))?
+    let dup_res = try m.define_function(exp_fn, build_add_pair_func(cc))
+    assert dup_res is .Err(.DuplicateDefinition(_))
+
+    // Uninitialized DataDescription fails IncompatibleDataDefinition.
+    let d_id = m.declare_data("my_data", .Export, branelift_module.DataFlags.readonly())?
+    let empty_desc = branelift_module.DataDescription.new()
+    let uninit_res = try m.define_data(d_id, empty_desc)
+    assert uninit_res is .Err(.IncompatibleDataDefinition(_))
+
+    // Finishing while an Export data symbol is still undefined fails Backend.
+    let fin_res = try m.finish()
+    assert fin_res is .Err(.Backend(_))
+}
