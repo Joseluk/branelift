@@ -1,0 +1,427 @@
+/// Constant folding, wrapping arithmetic, and Cranelift-style algebraic/strength-reduction rewrites.
+namespace branelift_opt
+
+/// Bit mask for an integer width of `bits` (supports 8, 16, 32, 64).
+@inline
+pub fn type_mask_u64(bits: u32) -> u64 {
+    if bits >= 64u32 {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    } else if bits == 0u32 {
+        0u64
+    } else {
+        (1u64 << bits.to_u64()) - 1u64
+    }
+}
+
+/// Zero-extends the low `bits` of `x` into a `u64`.
+@inline
+pub fn zero_extend_u64(x: i64, bits: u32) -> u64 {
+    x.cast_unsigned() & type_mask_u64(bits)
+}
+
+/// Sign-extends the low `bits` of `x` into an `i64`.
+@inline
+pub fn sign_extend_i64(x: i64, bits: u32) -> i64 {
+    branelift_ir.Imm64.new(x).sign_extend_from_width(bits).as_i64()
+}
+
+/// Returns `true` if `x` represents zero at integer width `bits`.
+@inline
+pub fn is_const_zero(x: i64, bits: u32) -> bool {
+    zero_extend_u64(x, bits) == 0u64
+}
+
+/// Returns `true` if `x` represents `1` at integer width `bits`.
+@inline
+pub fn is_const_one(x: i64, bits: u32) -> bool {
+    zero_extend_u64(x, bits) == 1u64
+}
+
+/// Returns `true` if `x` represents `-1` (all ones) at integer width `bits`.
+@inline
+pub fn is_const_all_ones(x: i64, bits: u32) -> bool {
+    zero_extend_u64(x, bits) == type_mask_u64(bits)
+}
+
+/// If `x` (at width `bits`) is a power of two `2^k` with `k >= 1`, returns `.Some(k)`.
+pub fn exact_power_of_two_shift(x: i64, bits: u32) -> Option<i64> {
+    let u: u64 = zero_extend_u64(x, bits)
+    if u > 1u64 && (u & (u - 1u64)) == 0u64 {
+        .Some(u.trailing_zeros().to_i64())
+    } else {
+        .None
+    }
+}
+
+/// Evaluates an integer comparison `cond(lhs, rhs)` at scalar width `bits`, returning `1` or `0`.
+pub fn fold_int_compare(cond: branelift_ir.IntCC, lhs: i64, rhs: i64, bits: u32) -> i64 {
+    let lu: u64 = zero_extend_u64(lhs, bits)
+    let ru: u64 = zero_extend_u64(rhs, bits)
+    let ls: i64 = sign_extend_i64(lhs, bits)
+    let rs: i64 = sign_extend_i64(rhs, bits)
+    let hit: bool = match cond {
+        .Equal => lu == ru,
+        .NotEqual => lu != ru,
+        .SignedLessThan => ls < rs,
+        .SignedGreaterThanOrEqual => ls >= rs,
+        .SignedGreaterThan => ls > rs,
+        .SignedLessThanOrEqual => ls <= rs,
+        .UnsignedLessThan => lu < ru,
+        .UnsignedGreaterThanOrEqual => lu >= ru,
+        .UnsignedGreaterThan => lu > ru,
+        .UnsignedLessThanOrEqual => lu <= ru,
+    }
+    if hit { 1i64 } else { 0i64 }
+}
+
+/// Evaluates a binary integer operation with exact Cranelift wrapping semantics at width `bits`.
+@overflow(wrap)
+pub fn fold_int_binary(op: branelift_ir.Opcode, lhs: i64, rhs: i64, bits: u32) -> Option<i64> {
+    if bits == 0u32 || bits > 64u32 {
+        return .None
+    }
+    let lu: u64 = zero_extend_u64(lhs, bits)
+    let ru: u64 = zero_extend_u64(rhs, bits)
+    let ls: i64 = sign_extend_i64(lhs, bits)
+    let rs: i64 = sign_extend_i64(rhs, bits)
+    let shift_mask: u64 = (bits - 1u32).to_u64()
+    let sh: u64 = ru & shift_mask
+
+    let raw: u64 = match op {
+        .Iadd | .IaddImm => lu + ru,
+        .Isub => lu - ru,
+        .IrsubImm => ru - lu,
+        .Imul | .ImulImm => lu * ru,
+        .Band | .BandImm => lu & ru,
+        .Bor | .BorImm => lu | ru,
+        .Bxor | .BxorImm => lu ^ ru,
+        .BandNot => lu & (~ru),
+        .BorNot => lu | (~ru),
+        .BxorNot => lu ^ (~ru),
+        .Ishl | .IshlImm => lu << sh,
+        .Ushr | .UshrImm => lu >> sh,
+        .Sshr | .SshrImm => (ls >> sh.to_i64()).cast_unsigned(),
+        .Rotl | .RotlImm => {
+            if sh == 0u64 {
+                lu
+            } else {
+                (lu << sh) | (lu >> (bits.to_u64() - sh))
+            }
+        }
+        .Rotr | .RotrImm => {
+            if sh == 0u64 {
+                lu
+            } else {
+                (lu >> sh) | (lu << (bits.to_u64() - sh))
+            }
+        }
+        .Smin => if ls < rs { lu } else { ru },
+        .Smax => if ls > rs { lu } else { ru },
+        .Umin => if lu < ru { lu } else { ru },
+        .Umax => if lu > ru { lu } else { ru },
+        .Udiv | .UdivImm => {
+            if ru == 0u64 {
+                return .None
+            }
+            lu / ru
+        }
+        .Urem | .UremImm => {
+            if ru == 0u64 {
+                return .None
+            }
+            lu % ru
+        }
+        .Sdiv | .SdivImm => {
+            let min_s: i64 = sign_extend_i64((1u64 << (bits - 1u32).to_u64()).cast_signed(), bits)
+            if rs == 0i64 || (ls == min_s && rs == -1i64) {
+                return .None
+            }
+            (ls / rs).cast_unsigned()
+        }
+        .Srem | .SremImm => {
+            let min_s: i64 = sign_extend_i64((1u64 << (bits - 1u32).to_u64()).cast_signed(), bits)
+            if rs == 0i64 || (ls == min_s && rs == -1i64) {
+                return .None
+            }
+            (ls % rs).cast_unsigned()
+        }
+        _ => {
+            return .None
+        }
+    }
+    .Some(sign_extend_i64(raw.cast_signed(), bits))
+}
+
+/// Evaluates a unary integer or conversion operation with exact wrapping semantics.
+@overflow(wrap)
+pub fn fold_int_unary(
+    op: branelift_ir.Opcode,
+    val: i64,
+    arg_bits: u32,
+    res_bits: u32,
+) -> Option<i64> {
+    if arg_bits == 0u32 || arg_bits > 64u32 || res_bits == 0u32 || res_bits > 64u32 {
+        return .None
+    }
+    let u: u64 = zero_extend_u64(val, arg_bits)
+    let s: i64 = sign_extend_i64(val, arg_bits)
+    match op {
+        .Ineg => .Some(sign_extend_i64((-s), res_bits)),
+        .Bnot => .Some(sign_extend_i64((~u).cast_signed(), res_bits)),
+        .Iabs => {
+            let mag: i64 = if s < 0i64 { -s } else { s }
+            .Some(sign_extend_i64(mag, res_bits))
+        }
+        .Uextend => .Some(sign_extend_i64(u.cast_signed(), res_bits)),
+        .Sextend => .Some(sign_extend_i64(s, res_bits)),
+        .Ireduce => .Some(sign_extend_i64(u.cast_signed(), res_bits)),
+        .Bmask => .Some(if u == 0u64 { 0i64 } else { sign_extend_i64(-1i64, res_bits) }),
+        .Popcnt => .Some(u.popcount().to_i64()),
+        .Clz => {
+            let lz: u64 = if u == 0u64 {
+                arg_bits.to_u64()
+            } else {
+                u.leading_zeros() - (64u32 - arg_bits).to_u64()
+            }
+            .Some(lz.to_i64())
+        }
+        .Ctz => {
+            let tz: u64 = if u == 0u64 { arg_bits.to_u64() } else { u.trailing_zeros() }
+            .Some(tz.to_i64())
+        }
+        _ => .None,
+    }
+}
+
+/// Returns `true` if `op` is a commutative binary opcode whose operands may be swapped freely.
+@inline
+pub fn is_commutative_binary(op: branelift_ir.Opcode) -> bool {
+    op is .Iadd | .Imul | .Band | .Bor | .Bxor | .Smin | .Smax | .Umin | .Umax
+}
+
+/// Outcome of attempting an algebraic or strength-reduction rewrite on an instruction.
+@derive(Copy, Eq)
+pub enum RewriteAction {
+    NoChange,
+    AliasTo(branelift_ir.Value),
+    FoldConst(i64, branelift_ir.Type),
+    ReplaceData(branelift_ir.InstructionData),
+    StrengthShiftLeft(branelift_ir.Value, i64, branelift_ir.Type),
+}
+
+/// Looks up whether `v` is defined by a unary instruction with opcode `want_op`, returning its
+/// inner operand (resolved through aliases).
+priv fn unwrap_unary_def(
+    func: branelift_ir.Function,
+    v: branelift_ir.Value,
+    want_op: branelift_ir.Opcode,
+) -> Option<branelift_ir.Value> {
+    let r: branelift_ir.Value = func.dfg.resolve_aliases(v)
+    if func.dfg.values.at(r).to_owned() is .Inst { inst, .. } {
+        if func.layout.is_inst_inserted(inst) {
+            if func.dfg.insts.at(inst).to_owned() is .Unary { opcode, arg } {
+                if opcode == want_op {
+                    return .Some(func.dfg.resolve_aliases(arg))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Evaluates constant folding and Cranelift `opts/*.isle`-style algebraic/strength-reduction rules
+/// for `data` producing result type `res_ty`.
+pub fn simplify_instruction(
+    func: branelift_ir.Function,
+    data: branelift_ir.InstructionData,
+    res_ty: branelift_ir.Type,
+    const_map: branelift_entity.SecondaryMap<branelift_ir.Value, Option<i64>>,
+) -> RewriteAction {
+    let bits: u32 = res_ty.bits()
+    match data {
+        .Unary { opcode, arg } => {
+            let arg_ty: branelift_ir.Type = func.dfg.value_type(arg)
+            if !arg_ty.is_vector() && !res_ty.is_vector() && arg_ty.is_int() && res_ty.is_int() {
+                if const_map.get_cloned(arg) is .Some(c) {
+                    if fold_int_unary(opcode, c, arg_ty.bits(), bits) is .Some(folded) {
+                        return .FoldConst(folded, res_ty)
+                    }
+                }
+            }
+            if opcode == branelift_ir.Opcode.Bnot {
+                if unwrap_unary_def(func, arg, branelift_ir.Opcode.Bnot) is .Some(inner) {
+                    return .AliasTo(inner)
+                }
+            } else if opcode == branelift_ir.Opcode.Ineg {
+                if unwrap_unary_def(func, arg, branelift_ir.Opcode.Ineg) is .Some(inner) {
+                    return .AliasTo(inner)
+                }
+            }
+            .NoChange
+        }
+        .Binary { opcode, args } => {
+            let a: branelift_ir.Value = args[0]
+            let b: branelift_ir.Value = args[1]
+            let ca: Option<i64> = const_map.get_cloned(a)
+            let cb: Option<i64> = const_map.get_cloned(b)
+
+            // Constant fold when both operands are scalar integer constants.
+            if !res_ty.is_vector() && res_ty.is_int() {
+                if ca is .Some(va) && cb is .Some(vb) {
+                    if fold_int_binary(opcode, va, vb, bits) is .Some(folded) {
+                        return .FoldConst(folded, res_ty)
+                    }
+                }
+            }
+
+            // Same-operand algebraic identities (`x op x`).
+            if a == b {
+                match opcode {
+                    .Isub | .Bxor => {
+                        if !res_ty.is_vector() && res_ty.is_int() {
+                            return .FoldConst(0i64, res_ty)
+                        }
+                    }
+                    .Band | .Bor | .Smin | .Smax | .Umin | .Umax => {
+                        return .AliasTo(a)
+                    }
+                    _ => {}
+                }
+            }
+
+            // Right-hand constant identities & strength reductions (canonicalized so constant is RHS).
+            if !res_ty.is_vector() && res_ty.is_int() {
+                if cb is .Some(c) {
+                    match opcode {
+                        .Iadd | .Isub | .Bor | .Bxor | .Ishl | .Ushr | .Sshr | .Rotl | .Rotr => {
+                            if is_const_zero(c, bits) {
+                                return .AliasTo(a)
+                            }
+                        }
+                        .Imul => {
+                            if is_const_zero(c, bits) {
+                                return .FoldConst(0i64, res_ty)
+                            }
+                            if is_const_one(c, bits) {
+                                return .AliasTo(a)
+                            }
+                            if is_const_all_ones(c, bits) {
+                                return .ReplaceData(branelift_ir.InstructionData.Unary {
+                                    opcode: branelift_ir.Opcode.Ineg,
+                                    arg: a,
+                                })
+                            }
+                            if exact_power_of_two_shift(c, bits) is .Some(shift_k) {
+                                return .StrengthShiftLeft(a, shift_k, res_ty)
+                            }
+                        }
+                        .Band => {
+                            if is_const_zero(c, bits) {
+                                return .FoldConst(0i64, res_ty)
+                            }
+                            if is_const_all_ones(c, bits) {
+                                return .AliasTo(a)
+                            }
+                        }
+                        _ => {}
+                    }
+                    if opcode == branelift_ir.Opcode.Bor && is_const_all_ones(c, bits) {
+                        return .FoldConst(sign_extend_i64(-1i64, bits), res_ty)
+                    }
+                }
+            }
+            .NoChange
+        }
+        .BinaryImm64 { opcode, arg, imm } => {
+            if !res_ty.is_vector() && res_ty.is_int() {
+                let c: i64 = imm.as_i64()
+                if const_map.get_cloned(arg) is .Some(va) {
+                    if fold_int_binary(opcode, va, c, bits) is .Some(folded) {
+                        return .FoldConst(folded, res_ty)
+                    }
+                }
+                match opcode {
+                    .IaddImm | .BorImm | .BxorImm | .IshlImm | .UshrImm | .SshrImm | .RotlImm | .RotrImm => {
+                        if is_const_zero(c, bits) {
+                            return .AliasTo(arg)
+                        }
+                    }
+                    .ImulImm => {
+                        if is_const_zero(c, bits) {
+                            return .FoldConst(0i64, res_ty)
+                        }
+                        if is_const_one(c, bits) {
+                            return .AliasTo(arg)
+                        }
+                        if exact_power_of_two_shift(c, bits) is .Some(shift_k) {
+                            return .StrengthShiftLeft(arg, shift_k, res_ty)
+                        }
+                    }
+                    .BandImm => {
+                        if is_const_zero(c, bits) {
+                            return .FoldConst(0i64, res_ty)
+                        }
+                        if is_const_all_ones(c, bits) {
+                            return .AliasTo(arg)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .NoChange
+        }
+        .IntCompare { cond, args, .. } => {
+            let a: branelift_ir.Value = args[0]
+            let b: branelift_ir.Value = args[1]
+            let arg_ty: branelift_ir.Type = func.dfg.value_type(a)
+            if !arg_ty.is_vector() && arg_ty.is_int() {
+                if const_map.get_cloned(a) is .Some(va) && const_map.get_cloned(b) is .Some(vb) {
+                    let cmp_res: i64 = fold_int_compare(cond, va, vb, arg_ty.bits())
+                    return .FoldConst(cmp_res, branelift_ir.I8)
+                }
+                if a == b {
+                    let refl: i64 = match cond {
+                        .Equal | .SignedGreaterThanOrEqual | .SignedLessThanOrEqual
+                        | .UnsignedGreaterThanOrEqual | .UnsignedLessThanOrEqual => 1i64,
+                        .NotEqual | .SignedLessThan | .SignedGreaterThan
+                        | .UnsignedLessThan | .UnsignedGreaterThan => 0i64,
+                    }
+                    return .FoldConst(refl, branelift_ir.I8)
+                }
+            }
+            .NoChange
+        }
+        .IntCompareImm { cond, arg, imm, .. } => {
+            let arg_ty: branelift_ir.Type = func.dfg.value_type(arg)
+            if !arg_ty.is_vector() && arg_ty.is_int() {
+                if const_map.get_cloned(arg) is .Some(va) {
+                    let cmp_res: i64 = fold_int_compare(cond, va, imm.as_i64(), arg_ty.bits())
+                    return .FoldConst(cmp_res, branelift_ir.I8)
+                }
+            }
+            .NoChange
+        }
+        .Ternary { opcode, args } => {
+            if opcode is .Select | .SelectSpectreGuard {
+                let cond_v: branelift_ir.Value = args[0]
+                let t_val: branelift_ir.Value = args[1]
+                let f_val: branelift_ir.Value = args[2]
+                if t_val == f_val {
+                    return .AliasTo(t_val)
+                }
+                let cond_ty: branelift_ir.Type = func.dfg.value_type(cond_v)
+                if !cond_ty.is_vector() && cond_ty.is_int() {
+                    if const_map.get_cloned(cond_v) is .Some(c) {
+                        if is_const_zero(c, cond_ty.bits()) {
+                            return .AliasTo(f_val)
+                        } else {
+                            return .AliasTo(t_val)
+                        }
+                    }
+                }
+            }
+            .NoChange
+        }
+        _ => .NoChange,
+    }
+}

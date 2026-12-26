@@ -1,0 +1,569 @@
+/// Cranelift-style acyclic e-graph, scoped GVN, alias-analysis store-to-load forwarding, and mid-end optimizer.
+namespace branelift_opt
+
+/// Counters reporting how many transformations `optimize_function` applied.
+@derive(Copy, Eq)
+pub struct OptStats {
+    pub constants_folded: u64
+    pub algebraic_rewrites: u64
+    pub gvn_hits: u64
+    pub forwarded_loads: u64
+    pub branches_folded: u64
+    pub constant_phis_removed: u64
+    pub unreachable_blocks_removed: u64
+    pub dead_insts_removed: u64
+}
+
+/// Returns a zero-initialized `OptStats`.
+pub fn OptStats.zero() -> OptStats {
+    OptStats {
+        constants_folded: 0u64,
+        algebraic_rewrites: 0u64,
+        gvn_hits: 0u64,
+        forwarded_loads: 0u64,
+        branches_folded: 0u64,
+        constant_phis_removed: 0u64,
+        unreachable_blocks_removed: 0u64,
+        dead_insts_removed: 0u64,
+    }
+}
+
+/// Hash key for pure deterministic expressions in the scoped GVN table.
+@derive(Copy, Eq, Hash)
+priv struct GvnKey {
+    priv opcode: branelift_ir.Opcode
+    priv ty: branelift_ir.Type
+    priv arg0: u32
+    priv arg1: u32
+    priv arg2: u32
+    priv imm: u64
+    priv extra: u32
+}
+
+/// Key identifying a stack slot or base+offset memory location for store-to-load forwarding.
+@derive(Copy, Eq, Hash)
+priv struct MemKey {
+    priv is_stack: bool
+    priv base_raw: u32
+    priv offset: i32
+    priv ty: branelift_ir.Type
+    priv alias_tag: u8
+}
+
+/// Encodes `Option<AliasRegion>` into a compact tag (`0=none, 1=heap, 2=table, 3=vmctx`).
+@inline
+priv fn alias_region_tag(flags: branelift_ir.MemFlags) -> u8 {
+    match flags.alias_region() {
+        .None => 0u8,
+        .Some(.Heap) => 1u8,
+        .Some(.Table) => 2u8,
+        .Some(.Vmctx) => 3u8,
+    }
+}
+
+/// Undo log entry for restoring the scoped GVN table when leaving a dominator-tree subtree.
+@derive(Copy, Eq)
+priv struct GvnUndo {
+    priv key: GvnKey
+    priv prev: Option<branelift_ir.Value>
+}
+
+/// Explicit traversal event for iterative pre-order dominator tree walk.
+@derive(Copy, Eq)
+priv enum DomWalkEvent {
+    Enter(branelift_ir.Block),
+    Exit(u64),
+}
+
+/// Builds a canonical `GvnKey` for `data` if it is a pure single-result GVN-eligible instruction.
+priv fn gvn_key_for_inst(
+    data: branelift_ir.InstructionData,
+    res_ty: branelift_ir.Type,
+) -> Option<GvnKey> {
+    let s: u32 = branelift_entity.RESERVED_U32
+    let op: branelift_ir.Opcode = data.opcode()
+    if op.has_side_effects() || op.can_load() || op == branelift_ir.Opcode.Nop {
+        return .None
+    }
+    match data {
+        .UnaryImm { opcode, imm } =>
+            .Some(GvnKey { opcode, ty: res_ty, arg0: s, arg1: s, arg2: s, imm: imm.as_u64(), extra: 0u32 }),
+        .UnaryIeee32 { opcode, imm } =>
+            .Some(GvnKey { opcode, ty: res_ty, arg0: s, arg1: s, arg2: s, imm: imm.bits().to_u64(), extra: 0u32 }),
+        .UnaryIeee64 { opcode, imm } =>
+            .Some(GvnKey { opcode, ty: res_ty, arg0: s, arg1: s, arg2: s, imm: imm.bits(), extra: 0u32 }),
+        .UnaryGlobalValue { opcode, global_value } =>
+            .Some(GvnKey { opcode, ty: res_ty, arg0: global_value.as_u32(), arg1: s, arg2: s, imm: 0u64, extra: 0u32 }),
+        .StackLoad { opcode, stack_slot, offset } => if opcode == branelift_ir.Opcode.StackAddr {
+            .Some(GvnKey {
+                opcode,
+                ty: res_ty,
+                arg0: stack_slot.as_u32(),
+                arg1: s,
+                arg2: s,
+                imm: offset.as_i32().to_i64().cast_unsigned(),
+                extra: 0u32,
+            })
+        } else {
+            .None
+        },
+        .Unary { opcode, arg } =>
+            .Some(GvnKey { opcode, ty: res_ty, arg0: arg.as_u32(), arg1: s, arg2: s, imm: 0u64, extra: 0u32 }),
+        .Binary { opcode, args } => {
+            let a0: u32 = args[0].as_u32()
+            let a1: u32 = args[1].as_u32()
+            let (k0, k1): (u32, u32) = if is_commutative_binary(opcode) && a0 > a1 { (a1, a0) } else { (a0, a1) }
+            .Some(GvnKey { opcode, ty: res_ty, arg0: k0, arg1: k1, arg2: s, imm: 0u64, extra: 0u32 })
+        }
+        .BinaryImm64 { opcode, arg, imm } =>
+            .Some(GvnKey { opcode, ty: res_ty, arg0: arg.as_u32(), arg1: s, arg2: s, imm: imm.as_u64(), extra: 0u32 }),
+        .BinaryImm8 { opcode, arg, imm } =>
+            .Some(GvnKey { opcode, ty: res_ty, arg0: arg.as_u32(), arg1: s, arg2: s, imm: imm.to_u64(), extra: 0u32 }),
+        .Ternary { opcode, args } => .Some(GvnKey {
+            opcode,
+            ty: res_ty,
+            arg0: args[0].as_u32(),
+            arg1: args[1].as_u32(),
+            arg2: args[2].as_u32(),
+            imm: 0u64,
+            extra: 0u32,
+        }),
+        .IntCompare { opcode, cond, args } => {
+            let a0: u32 = args[0].as_u32()
+            let a1: u32 = args[1].as_u32()
+            let (k0, k1, cc): (u32, u32, branelift_ir.IntCC) =
+                if a0 > a1 { (a1, a0, cond.swap_args()) } else { (a0, a1, cond) }
+            .Some(GvnKey { opcode, ty: res_ty, arg0: k0, arg1: k1, arg2: s, imm: 0u64, extra: std.Hash.hash(cc).to_u32() })
+        }
+        .IntCompareImm { opcode, cond, arg, imm } => .Some(GvnKey {
+            opcode,
+            ty: res_ty,
+            arg0: arg.as_u32(),
+            arg1: s,
+            arg2: s,
+            imm: imm.as_u64(),
+            extra: std.Hash.hash(cond).to_u32(),
+        }),
+        _ => .None,
+    }
+}
+
+/// Canonicalizes commutative binary ops and `icmp` so any constant operand sits on the RHS.
+priv fn canonicalize_commutative(
+    mut dfg: branelift_ir.DataFlowGraph,
+    inst: branelift_ir.Inst,
+    const_map: branelift_entity.SecondaryMap<branelift_ir.Value, Option<i64>>,
+) {
+    match dfg.insts.at(inst).to_owned() {
+        .Binary { opcode, args } => {
+            if is_commutative_binary(opcode)
+                && const_map.get_cloned(args[0]).is_some()
+                && const_map.get_cloned(args[1]).is_none() {
+                dfg.replace_inst(
+                    inst,
+                    branelift_ir.InstructionData.Binary { opcode, args: [args[1], args[0]] },
+                )
+            }
+        }
+        .IntCompare { opcode, cond, args } => {
+            if const_map.get_cloned(args[0]).is_some() && const_map.get_cloned(args[1]).is_none() {
+                dfg.replace_inst(
+                    inst,
+                    branelift_ir.InstructionData.IntCompare {
+                        opcode,
+                        cond: cond.swap_args(),
+                        args: [args[1], args[0]],
+                    },
+                )
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects stack slots whose address is taken via `stack_addr` (escaping stack slots).
+priv fn find_escaped_stack_slots(
+    func: branelift_ir.Function,
+) -> branelift_entity.EntitySet<branelift_ir.StackSlot> {
+    let escaped: branelift_entity.EntitySet<branelift_ir.StackSlot> =
+        branelift_entity.EntitySet.with_capacity<branelift_ir.StackSlot>(func.stack_slots.len())
+    func.layout.for_each_block { block =>
+        func.layout.for_each_inst(block) { inst =>
+            if func.dfg.insts.at(inst).to_owned() is .StackLoad {
+                opcode: .StackAddr,
+                stack_slot,
+                ..
+            } {
+                let _ = escaped.insert(stack_slot)
+            }
+        }
+    }
+    escaped
+}
+
+/// Invalidates entries in `mem_table` that may alias a store to `slot` (or all non-disjoint entries).
+priv fn invalidate_stack_slot(
+    mut mem_table: Map<MemKey, branelift_ir.Value>,
+    slot: branelift_ir.StackSlot,
+) {
+    let to_drop: Vec<MemKey> = Vec.new<MemKey>()
+    let slot_raw: u32 = slot.as_u32()
+    mem_table.for_each { k, _ =>
+        if k.is_stack && k.base_raw == slot_raw {
+            to_drop.push(k)
+        }
+    }
+    for i: u64 in 0..to_drop.len() {
+        mem_table.remove(to_drop[i])
+    }
+}
+
+/// Invalidates entries in `mem_table` that may alias a general store with `store_tag` or a call.
+priv fn invalidate_heap_and_escaped(
+    mut mem_table: Map<MemKey, branelift_ir.Value>,
+    escaped: branelift_entity.EntitySet<branelift_ir.StackSlot>,
+    store_tag: u8,
+) {
+    let to_drop: Vec<MemKey> = Vec.new<MemKey>()
+    mem_table.for_each { k, _ =>
+        if k.is_stack {
+            let ss: branelift_ir.StackSlot = branelift_ir.StackSlot.from_u32(k.base_raw)
+            if escaped.contains(ss) {
+                to_drop.push(k)
+            }
+        } else if store_tag == 0u8 || k.alias_tag == 0u8 || k.alias_tag == store_tag {
+            to_drop.push(k)
+        }
+    }
+    for i: u64 in 0..to_drop.len() {
+        mem_table.remove(to_drop[i])
+    }
+}
+
+/// Inserts `(key, val)` into `gvn` and records an undo entry for the active domtree scope.
+priv fn gvn_insert_scoped(
+    mut gvn: Map<GvnKey, branelift_ir.Value>,
+    mut undo: Vec<GvnUndo>,
+    key: GvnKey,
+    val: branelift_ir.Value,
+) {
+    let prev: Option<branelift_ir.Value> = match gvn.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+    undo.push(GvnUndo { key, prev })
+    gvn.insert(key, val)
+}
+
+/// Replays `undo` back down to `mark` when exiting a dominator-tree subtree.
+priv fn gvn_pop_scope(
+    mut gvn: Map<GvnKey, branelift_ir.Value>,
+    mut undo: Vec<GvnUndo>,
+    mark: u64,
+) {
+    while undo.len() > mark {
+        let entry: GvnUndo = try { undo.pop()? } catch { std.NotFound => break }
+        match entry.prev {
+            .Some(old_v) => { gvn.insert(entry.key, old_v) }
+            .None => { gvn.remove(entry.key) }
+        }
+    }
+}
+
+/// Replaces `inst` with `Nop` and aliases its first result `res` to `replacement`.
+priv fn alias_inst_to_value(
+    mut func: branelift_ir.Function,
+    inst: branelift_ir.Inst,
+    res: branelift_ir.Value,
+    replacement: branelift_ir.Value,
+) {
+    let target: branelift_ir.Value = func.dfg.resolve_aliases(replacement)
+    if target != res && func.dfg.value_type(target) == func.dfg.value_type(res) {
+        func.dfg.change_to_alias(res, target)
+        func.dfg.replace_inst(
+            inst,
+            branelift_ir.InstructionData.Nullary { opcode: branelift_ir.Opcode.Nop },
+        )
+    }
+}
+
+/// Runs the scoped dominator-tree GVN, constant folding, algebraic simplification, and
+/// store-to-load forwarding pass over `func`.
+priv fn run_egraph_gvn_pass(
+    mut func: branelift_ir.Function,
+    cfg: ControlFlowGraph,
+    domtree: DominatorTree,
+    enable_alias: bool,
+    mut stats: OptStats,
+) {
+    let .Some(entry) = func.layout.entry_block() else {
+        return
+    }
+    let escaped_slots: branelift_entity.EntitySet<branelift_ir.StackSlot> =
+        find_escaped_stack_slots(func)
+    let const_map: branelift_entity.SecondaryMap<branelift_ir.Value, Option<i64>> =
+        branelift_entity.SecondaryMap.new<branelift_ir.Value, Option<i64>>(.None)
+
+    let gvn: Map<GvnKey, branelift_ir.Value> = Map.new<GvnKey, branelift_ir.Value>()
+    let gvn_undo: Vec<GvnUndo> = Vec.new<GvnUndo>()
+    let mem_stack: Vec<Map<MemKey, branelift_ir.Value>> = Vec.new<Map<MemKey, branelift_ir.Value>>()
+    let walk: Vec<DomWalkEvent> = Vec.new<DomWalkEvent>()
+    walk.push(DomWalkEvent.Enter(entry))
+
+    while true {
+        let ev: DomWalkEvent = try { walk.pop()? } catch { std.NotFound => break }
+        match ev {
+            .Exit(gvn_mark) => {
+                gvn_pop_scope(mut gvn, mut gvn_undo, gvn_mark)
+                let _ = try { mem_stack.pop()? } catch { std.NotFound => Map.new<MemKey, branelift_ir.Value>() }
+            }
+            .Enter(block) => {
+                let gvn_mark: u64 = gvn_undo.len()
+                let mem_table: Map<MemKey, branelift_ir.Value> =
+                    if !enable_alias || cfg.preds_view(block).len != 1u64 || mem_stack.is_empty() {
+                        Map.new<MemKey, branelift_ir.Value>()
+                    } else {
+                        mem_stack[mem_stack.len() - 1u64].clone()
+                    }
+
+                let insts: Vec<branelift_ir.Inst> = func.layout.block_insts_vec(block)
+                for ii: u64 in 0..insts.len() {
+                    let inst: branelift_ir.Inst = insts[ii]
+                    resolve_inst_aliases(mut func.dfg, inst)
+                    canonicalize_commutative(mut func.dfg, inst, const_map)
+
+                    let data: branelift_ir.InstructionData = func.dfg.insts.at(inst).to_owned()
+                    let op: branelift_ir.Opcode = data.opcode()
+                    let results: Vec<branelift_ir.Value> = func.dfg.inst_results(inst).to_vec()
+
+                    // Handle memory alias analysis & store-to-load forwarding.
+                    if enable_alias {
+                        match data {
+                            .StackStore { arg, stack_slot, offset, .. } => {
+                                let vty: branelift_ir.Type = func.dfg.value_type(arg)
+                                invalidate_stack_slot(mut mem_table, stack_slot)
+                                mem_table.insert(
+                                    MemKey {
+                                        is_stack: true,
+                                        base_raw: stack_slot.as_u32(),
+                                        offset: offset.as_i32(),
+                                        ty: vty,
+                                        alias_tag: 0u8,
+                                    },
+                                    arg,
+                                )
+                                continue
+                            }
+                            .StackLoad { opcode: .StackLoad, stack_slot, offset } => {
+                                if results.len() == 1u64 {
+                                    let res: branelift_ir.Value = results[0]
+                                    let rty: branelift_ir.Type = func.dfg.value_type(res)
+                                    let mk = MemKey {
+                                        is_stack: true,
+                                        base_raw: stack_slot.as_u32(),
+                                        offset: offset.as_i32(),
+                                        ty: rty,
+                                        alias_tag: 0u8,
+                                    }
+                                    if mem_table.get_view(mk) is .Some(avail) {
+                                        let avail_v: branelift_ir.Value = avail.to_owned()
+                                        alias_inst_to_value(mut func, inst, res, avail_v)
+                                        if const_map.get_cloned(avail_v) is .Some(c) {
+                                            const_map.set(res, .Some(c))
+                                        }
+                                        stats.forwarded_loads += 1u64
+                                        continue
+                                    }
+                                    mem_table.insert(mk, res)
+                                }
+                                continue
+                            }
+                            .Store { flags, args, offset, .. } => {
+                                let vty: branelift_ir.Type = func.dfg.value_type(args[0])
+                                let tag: u8 = alias_region_tag(flags)
+                                invalidate_heap_and_escaped(mut mem_table, escaped_slots, tag)
+                                mem_table.insert(
+                                    MemKey {
+                                        is_stack: false,
+                                        base_raw: args[1].as_u32(),
+                                        offset: offset.as_i32(),
+                                        ty: vty,
+                                        alias_tag: tag,
+                                    },
+                                    args[0],
+                                )
+                                continue
+                            }
+                            .Load { opcode: .Load, flags, arg, offset } => {
+                                if results.len() == 1u64 {
+                                    let res: branelift_ir.Value = results[0]
+                                    let rty: branelift_ir.Type = func.dfg.value_type(res)
+                                    let mk = MemKey {
+                                        is_stack: false,
+                                        base_raw: arg.as_u32(),
+                                        offset: offset.as_i32(),
+                                        ty: rty,
+                                        alias_tag: alias_region_tag(flags),
+                                    }
+                                    if mem_table.get_view(mk) is .Some(avail) {
+                                        let avail_v: branelift_ir.Value = avail.to_owned()
+                                        alias_inst_to_value(mut func, inst, res, avail_v)
+                                        if const_map.get_cloned(avail_v) is .Some(c) {
+                                            const_map.set(res, .Some(c))
+                                        }
+                                        stats.forwarded_loads += 1u64
+                                        continue
+                                    }
+                                    mem_table.insert(mk, res)
+                                }
+                                continue
+                            }
+                            _ => {
+                                if op.is_call() || op.can_store() || op == branelift_ir.Opcode.Fence {
+                                    invalidate_heap_and_escaped(mut mem_table, escaped_slots, 0u8)
+                                }
+                            }
+                        }
+                    }
+
+                    if results.len() != 1u64 {
+                        continue
+                    }
+                    let res: branelift_ir.Value = results[0]
+                    let res_ty: branelift_ir.Type = func.dfg.value_type(res)
+
+                    // Record existing `iconst` constants before GVN.
+                    if data is .UnaryImm { opcode: .Iconst, imm } {
+                        const_map.set(res, .Some(imm.as_i64()))
+                    }
+
+                    // Apply constant folding and algebraic/strength-reduction rewrites.
+                    let rewritten: bool = false
+                    match simplify_instruction(func, data, res_ty, const_map) {
+                        .NoChange => {}
+                        .AliasTo(target) => {
+                            alias_inst_to_value(mut func, inst, res, target)
+                            if const_map.get_cloned(target) is .Some(c) {
+                                const_map.set(res, .Some(c))
+                            }
+                            stats.algebraic_rewrites += 1u64
+                            continue
+                        }
+                        .FoldConst(cval, cty) => {
+                            func.dfg.replace_inst(
+                                inst,
+                                branelift_ir.InstructionData.UnaryImm {
+                                    opcode: branelift_ir.Opcode.Iconst,
+                                    imm: branelift_ir.Imm64.new(cval),
+                                },
+                            )
+                            func.dfg.ctrl_typevars.set(inst, cty)
+                            const_map.set(res, .Some(cval))
+                            stats.constants_folded += 1u64
+                            rewritten = true
+                        }
+                        .ReplaceData(new_data) => {
+                            func.dfg.replace_inst(inst, new_data)
+                            stats.algebraic_rewrites += 1u64
+                            rewritten = true
+                        }
+                        .StrengthShiftLeft(lhs, shift_k, sty) => {
+                            let k_data = branelift_ir.InstructionData.UnaryImm {
+                                opcode: branelift_ir.Opcode.Iconst,
+                                imm: branelift_ir.Imm64.new(shift_k),
+                            }
+                            let k_val: branelift_ir.Value =
+                                if gvn_key_for_inst(k_data, sty) is .Some(kk)
+                                    && gvn.get_view(kk) is .Some(existing_k) {
+                                    existing_k.to_owned()
+                                } else {
+                                    let k_inst: branelift_ir.Inst = func.dfg.create_inst(k_data)
+                                    func.dfg.create_inst_results(k_inst, sty)
+                                    func.layout.insert_inst(k_inst, inst)
+                                    let kv: branelift_ir.Value = func.dfg.first_result(k_inst)
+                                    const_map.set(kv, .Some(shift_k))
+                                    if gvn_key_for_inst(k_data, sty) is .Some(kk) {
+                                        gvn_insert_scoped(mut gvn, mut gvn_undo, kk, kv)
+                                    }
+                                    kv
+                                }
+                            func.dfg.replace_inst(
+                                inst,
+                                branelift_ir.InstructionData.Binary {
+                                    opcode: branelift_ir.Opcode.Ishl,
+                                    args: [lhs, k_val],
+                                },
+                            )
+                            stats.algebraic_rewrites += 1u64
+                            rewritten = true
+                        }
+                    }
+
+                    let final_data: branelift_ir.InstructionData = if rewritten {
+                        func.dfg.insts.at(inst).to_owned()
+                    } else {
+                        data
+                    }
+                    if gvn_key_for_inst(final_data, res_ty) is .Some(key) {
+                        if gvn.get_view(key) is .Some(existing) {
+                            let existing_v: branelift_ir.Value = existing.to_owned()
+                            alias_inst_to_value(mut func, inst, res, existing_v)
+                            stats.gvn_hits += 1u64
+                        } else {
+                            gvn_insert_scoped(mut gvn, mut gvn_undo, key, res)
+                        }
+                    }
+                }
+
+                mem_stack.push(move mem_table)
+                walk.push(DomWalkEvent.Exit(gvn_mark))
+                let kids: [branelift_ir.Block] = domtree.domtree_children(block)
+                let ki: u64 = kids.len
+                while ki > 0u64 {
+                    ki -= 1u64
+                    walk.push(DomWalkEvent.Enter(kids[ki]))
+                }
+            }
+        }
+    }
+}
+
+/// Runs the full Cranelift-style mid-end optimization pipeline on `func`:
+/// 1. Dominator-tree pre-order acyclic e-graph / GVN / constant folding / algebraic rewrites /
+///    alias-analysis store-to-load forwarding.
+/// 2. Constant branch folding (`fold_constant_branches`).
+/// 3. Constant phi-node removal (`remove_constant_phis`).
+/// 4. Unreachable block elimination (`eliminate_unreachable_code`).
+/// 5. Dead code elimination (`eliminate_dead_code`).
+/// 6. Optional post-pass IR verification when `flags.enable_verifier` is set.
+pub fn optimize_function(
+    mut func: branelift_ir.Function,
+    flags: branelift_ir.Flags,
+) -> OptStats fails { VerifierErrors } {
+    let stats: OptStats = OptStats.zero()
+    if flags.opt_level == branelift_ir.OptLevel.None {
+        if flags.enable_verifier {
+            verify_function(func, flags)?
+        }
+        return stats
+    }
+
+    let cfg: ControlFlowGraph = ControlFlowGraph.with_function(func)
+    let domtree: DominatorTree = DominatorTree.with_function(func, cfg)
+
+    run_egraph_gvn_pass(mut func, cfg, domtree, flags.enable_alias_analysis, mut stats)
+    resolve_all_aliases(mut func)
+
+    stats.branches_folded = fold_constant_branches(mut func)
+    stats.constant_phis_removed = remove_constant_phis(mut func)
+
+    cfg.compute(func)
+    domtree.compute(func, cfg)
+    stats.unreachable_blocks_removed = eliminate_unreachable_code(mut func, mut cfg, domtree)
+    stats.dead_insts_removed = eliminate_dead_code(mut func)
+
+    if flags.enable_verifier {
+        verify_function(func, flags)?
+    }
+    stats
+}

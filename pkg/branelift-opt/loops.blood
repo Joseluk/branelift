@@ -1,0 +1,353 @@
+/// Natural loop analysis (`LoopAnalysis`) and loop tree hierarchy (`Loop`).
+namespace branelift_opt
+
+/// An opaque reference to a natural loop (`loopN`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Loop {
+    pub raw: u32
+}
+
+impl branelift_entity.EntityRef for Loop {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        Loop { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for Loop {
+    @inline
+    fn reserved_value() -> Self {
+        Loop { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for Loop {
+    fn show(x: Self, mut s: str) {
+        s.push("loop")
+        std.text.push_u64(mut s, x.raw.to_u64())
+    }
+}
+
+/// Creates a `Loop` handle from a raw `u32` index.
+@inline
+pub fn Loop.from_u32(x: u32) -> Loop {
+    assert x < branelift_entity.RESERVED_U32
+    Loop { raw: x }
+}
+
+/// Returns the raw `u32` index of `lp`.
+@inline
+pub fn Loop.as_u32(lp: Loop) -> u32 {
+    lp.raw
+}
+
+/// Metadata stored per detected natural loop.
+@derive(Copy, Eq, Hash)
+priv struct LoopData {
+    priv header: branelift_ir.Block
+    priv parent: branelift_entity.PackedOption<Loop>
+    priv level: u32
+    priv preorder: u32
+    priv subtree_end: u32
+}
+
+/// Tree linkage helper used while numbering the loop forest.
+@derive(Copy, Eq)
+priv struct LoopLinks {
+    priv first_child: branelift_entity.PackedOption<Loop>
+    priv next_sibling: branelift_entity.PackedOption<Loop>
+}
+
+/// DFS event for loop forest preorder numbering.
+@derive(Copy, Eq)
+priv enum LoopDfsEvent {
+    Enter(Loop),
+    Exit(Loop),
+}
+
+/// Natural loop tree information for a single `Function`.
+pub struct LoopAnalysis {
+    priv loop_table: branelift_entity.PrimaryMap<Loop, LoopData>
+    priv block_loop_map: branelift_entity.SecondaryMap<branelift_ir.Block, branelift_entity.PackedOption<Loop>>
+    priv valid: bool
+}
+
+/// Allocates a new blank (invalid) `LoopAnalysis`.
+pub fn LoopAnalysis.new() -> LoopAnalysis {
+    LoopAnalysis {
+        loop_table: branelift_entity.PrimaryMap.new<Loop, LoopData>(),
+        block_loop_map: branelift_entity.SecondaryMap.new<branelift_ir.Block, branelift_entity.PackedOption<Loop>>(
+            branelift_entity.PackedOption.none<Loop>(),
+        ),
+        valid: false,
+    }
+}
+
+/// Allocates and computes `LoopAnalysis` for `func` using valid `graph` and `domtree`.
+pub fn LoopAnalysis.with_function(
+    func: branelift_ir.Function,
+    graph: ControlFlowGraph,
+    domtree: DominatorTree,
+) -> LoopAnalysis {
+    let la: LoopAnalysis = LoopAnalysis.new()
+    la.compute(func, graph, domtree)
+    la
+}
+
+/// Clears all detected loops and marks `la` invalid.
+pub fn LoopAnalysis.clear(mut la: LoopAnalysis) {
+    la.loop_table.clear()
+    la.block_loop_map.clear()
+    la.valid = false
+}
+
+/// Returns `true` if `compute()` has been called since the last `clear()`.
+@inline
+pub fn LoopAnalysis.is_valid(la: LoopAnalysis) -> bool {
+    la.valid
+}
+
+/// Returns all natural loops detected in the function in RPO header order.
+pub fn LoopAnalysis.loops(la: LoopAnalysis) -> Vec<Loop> {
+    assert la.valid
+    la.loop_table.keys()
+}
+
+/// Returns the header `Block` of loop `lp`.
+@inline
+pub fn LoopAnalysis.loop_header(la: LoopAnalysis, lp: Loop) -> branelift_ir.Block {
+    assert la.valid
+    la.loop_table.at(lp).header
+}
+
+/// Returns the parent loop enclosing `lp`, or `.None` if `lp` is a top-level loop.
+@inline
+pub fn LoopAnalysis.loop_parent(la: LoopAnalysis, lp: Loop) -> Option<Loop> {
+    assert la.valid
+    la.loop_table.at(lp).parent.expand()
+}
+
+/// Returns the innermost loop containing `block`, or `.None` if `block` is outside all loops.
+@inline
+pub fn LoopAnalysis.innermost_loop(la: LoopAnalysis, block: branelift_ir.Block) -> Option<Loop> {
+    assert la.valid
+    la.block_loop_map.get_cloned(block).expand()
+}
+
+/// Returns `.Some(lp)` if `block` is the header of loop `lp`, else `.None`.
+pub fn LoopAnalysis.is_loop_header(la: LoopAnalysis, block: branelift_ir.Block) -> Option<Loop> {
+    if la.innermost_loop(block) is .Some(lp) {
+        if la.loop_header(lp) == block {
+            return .Some(lp)
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `child` is `parent` or a nested descendant loop of `parent` in O(1).
+@inline
+pub fn LoopAnalysis.is_child_loop(la: LoopAnalysis, child: Loop, parent: Loop) -> bool {
+    assert la.valid
+    let c = la.loop_table.at(child)
+    let p = la.loop_table.at(parent)
+    p.preorder <= c.preorder && c.preorder < p.subtree_end
+}
+
+/// Returns `true` if `block` belongs to loop `lp` (or any loop nested inside `lp`) in O(1).
+pub fn LoopAnalysis.is_in_loop(la: LoopAnalysis, block: branelift_ir.Block, lp: Loop) -> bool {
+    match la.innermost_loop(block) {
+        .None => false,
+        .Some(block_lp) => la.is_child_loop(block_lp, lp),
+    }
+}
+
+/// Returns the loop nesting depth of `block` (`0` outside loops, `1` in an outermost loop, etc.).
+pub fn LoopAnalysis.loop_level(la: LoopAnalysis, block: branelift_ir.Block) -> u32 {
+    match la.innermost_loop(block) {
+        .None => 0u32,
+        .Some(lp) => la.loop_table.at(lp).level,
+    }
+}
+
+/// Returns `true` if `block` dominates at least one of its CFG predecessors (making it a natural
+/// loop header).
+priv fn is_block_loop_header(
+    block: branelift_ir.Block,
+    cfg: ControlFlowGraph,
+    domtree: DominatorTree,
+) -> bool {
+    let preds: [BlockPredecessor] = cfg.preds_view(block)
+    for i: u64 in 0..preds.len {
+        if domtree.dominates_block(block, preds[i].block) {
+            return true
+        }
+    }
+    false
+}
+
+/// Discovers all loop headers in CFG RPO order.
+priv fn LoopAnalysis.find_loop_headers(
+    mut la: LoopAnalysis,
+    cfg: ControlFlowGraph,
+    domtree: DominatorTree,
+) {
+    let rpo: [branelift_ir.Block] = domtree.rpo_blocks()
+    for i: u64 in 0..rpo.len {
+        let block: branelift_ir.Block = rpo[i]
+        if is_block_loop_header(block, cfg, domtree) {
+            let lp: Loop = la.loop_table.push(LoopData {
+                header: block,
+                parent: branelift_entity.PackedOption.none<Loop>(),
+                level: 0u32,
+                preorder: 0u32,
+                subtree_end: 0u32,
+            })
+            la.block_loop_map.set(block, branelift_entity.PackedOption.from<Loop>(lp))
+        }
+    }
+}
+
+/// Walks predecessors backward from every loop backedge to tag loop bodies and link parent loops.
+priv fn LoopAnalysis.discover_loop_blocks(
+    mut la: LoopAnalysis,
+    cfg: ControlFlowGraph,
+    domtree: DominatorTree,
+) {
+    let stack: Vec<branelift_ir.Block> = Vec.new<branelift_ir.Block>()
+    let num_loops: u64 = la.loop_table.len()
+    let idx: u64 = num_loops
+    while idx > 0u64 {
+        idx -= 1u64
+        let lp: Loop = Loop.from_u32(idx.to_u32())
+        let header: branelift_ir.Block = la.loop_table.at(lp).header
+        let header_preds: [BlockPredecessor] = cfg.preds_view(header)
+        for i: u64 in 0..header_preds.len {
+            let pred_block: branelift_ir.Block = header_preds[i].block
+            if domtree.dominates_block(header, pred_block) {
+                stack.push(pred_block)
+            }
+        }
+
+        while true {
+            let node: branelift_ir.Block = try { stack.pop()? } catch { std.NotFound => break }
+            let continue_from: Option<branelift_ir.Block> = .None
+            match la.block_loop_map.get_cloned(node).expand() {
+                .None => {
+                    la.block_loop_map.set(node, branelift_entity.PackedOption.from<Loop>(lp))
+                    continue_from = .Some(node)
+                }
+                .Some(existing) => {
+                    let cur_loop: Loop = existing
+                    let parent_opt: Option<Loop> = la.loop_table.at(cur_loop).parent.expand()
+                    while parent_opt is .Some(p) {
+                        if p == lp {
+                            break
+                        }
+                        cur_loop = p
+                        parent_opt = la.loop_table.at(cur_loop).parent.expand()
+                    }
+                    if parent_opt.is_none() && cur_loop != lp {
+                        let ld: LoopData = la.loop_table.at(cur_loop).to_owned()
+                        la.loop_table.set(cur_loop, LoopData {
+                            parent: branelift_entity.PackedOption.from<Loop>(lp),
+                            ..ld
+                        })
+                        continue_from = .Some(la.loop_table.at(cur_loop).header)
+                    }
+                }
+            }
+            if continue_from is .Some(next_node) {
+                let npreds: [BlockPredecessor] = cfg.preds_view(next_node)
+                for j: u64 in 0..npreds.len {
+                    stack.push(npreds[j].block)
+                }
+            }
+        }
+    }
+}
+
+/// Computes nesting `level`, `preorder`, and `subtree_end` for every loop in the forest.
+priv fn LoopAnalysis.number_loops(mut la: LoopAnalysis) {
+    let n: u64 = la.loop_table.len()
+    let empty_link = LoopLinks {
+        first_child: branelift_entity.PackedOption.none<Loop>(),
+        next_sibling: branelift_entity.PackedOption.none<Loop>(),
+    }
+    let links: branelift_entity.SecondaryMap<Loop, LoopLinks> =
+        branelift_entity.SecondaryMap.new<Loop, LoopLinks>(empty_link)
+    links.resize(n)
+
+    let stack: Vec<LoopDfsEvent> = Vec.new<LoopDfsEvent>()
+    for i: u64 in 0..n {
+        let lp: Loop = Loop.from_u32(i.to_u32())
+        let ld: LoopData = la.loop_table.at(lp).to_owned()
+        match ld.parent.expand() {
+            .Some(parent) => {
+                let p_links: LoopLinks = links.get_cloned(parent)
+                let cur_links: LoopLinks = links.get_cloned(lp)
+                links.set(lp, LoopLinks { next_sibling: p_links.first_child, ..cur_links })
+                links.set(parent, LoopLinks {
+                    first_child: branelift_entity.PackedOption.from<Loop>(lp),
+                    ..p_links
+                })
+                let p_level: u32 = la.loop_table.at(parent).level
+                la.loop_table.set(lp, LoopData { level: p_level + 1u32, ..ld })
+            }
+            .None => {
+                stack.push(LoopDfsEvent.Enter(lp))
+                la.loop_table.set(lp, LoopData { level: 1u32, ..ld })
+            }
+        }
+    }
+
+    let next_pre: u32 = 0u32
+    while true {
+        let ev: LoopDfsEvent = try { stack.pop()? } catch { std.NotFound => break }
+        match ev {
+            .Enter(lp) => {
+                let ld: LoopData = la.loop_table.at(lp).to_owned()
+                la.loop_table.set(lp, LoopData { preorder: next_pre, ..ld })
+                next_pre += 1u32
+                let lk: LoopLinks = links.get_cloned(lp)
+                if lk.next_sibling.expand() is .Some(sib) {
+                    stack.push(LoopDfsEvent.Enter(sib))
+                }
+                stack.push(LoopDfsEvent.Exit(lp))
+                if lk.first_child.expand() is .Some(child) {
+                    stack.push(LoopDfsEvent.Enter(child))
+                }
+            }
+            .Exit(lp) => {
+                let ld: LoopData = la.loop_table.at(lp).to_owned()
+                la.loop_table.set(lp, LoopData { subtree_end: next_pre, ..ld })
+            }
+        }
+    }
+}
+
+/// Detects all natural loops in `func` given a valid `graph` and `domtree`.
+pub fn LoopAnalysis.compute(
+    mut la: LoopAnalysis,
+    func: branelift_ir.Function,
+    graph: ControlFlowGraph,
+    domtree: DominatorTree,
+) {
+    assert graph.is_valid() && domtree.is_valid()
+    la.clear()
+    la.block_loop_map.resize(func.dfg.num_blocks())
+    la.find_loop_headers(graph, domtree)
+    la.discover_loop_blocks(graph, domtree)
+    la.number_loops()
+    la.valid = true
+}

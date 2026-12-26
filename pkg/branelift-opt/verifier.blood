@@ -1,0 +1,549 @@
+/// Complete Cranelift IR verifier (`verify_function`, `verify_context`, `VerifierErrors`).
+namespace branelift_opt
+
+/// A single IR verification error with human-readable location and diagnostic message.
+@derive(Eq)
+pub struct VerifierError {
+    pub location: str
+    pub message: str
+}
+
+/// Creates a `VerifierError` at `location` with `message`.
+pub fn VerifierError.new(move location: str, move message: str) -> VerifierError {
+    VerifierError {
+        location: move location,
+        message: move message,
+    }
+}
+
+impl Show for VerifierError {
+    fn show(x: Self, mut s: str) {
+        s.push(x.location)
+        s.push(": ")
+        s.push(x.message)
+    }
+}
+
+/// Collection of verification diagnostics returned when a function violates IR invariants.
+@derive(Eq)
+pub struct VerifierErrors {
+    pub errors: Vec<VerifierError>
+}
+
+/// Creates an empty `VerifierErrors` list.
+pub fn VerifierErrors.new() -> VerifierErrors {
+    VerifierErrors { errors: Vec.new<VerifierError>() }
+}
+
+/// Returns `true` if no verification errors have been recorded.
+@inline
+pub fn VerifierErrors.is_empty(ve: VerifierErrors) -> bool {
+    ve.errors.is_empty()
+}
+
+/// Returns `true` if at least one verification error has been recorded.
+@inline
+pub fn VerifierErrors.has_error(ve: VerifierErrors) -> bool {
+    !ve.errors.is_empty()
+}
+
+/// Records a verification error at `location` with `message`.
+pub fn VerifierErrors.report(mut ve: VerifierErrors, move location: str, move message: str) {
+    ve.errors.push(VerifierError.new(move location, move message))
+}
+
+impl Show for VerifierErrors {
+    fn show(x: Self, mut s: str) {
+        let errs: [VerifierError] = x.errors.view_of()
+        for i: u64 in 0..errs.len {
+            if i > 0u64 {
+                s.push("\n")
+            }
+            s.push("- ")
+            std.Show.show(errs[i], mut s)
+        }
+    }
+}
+
+/// Resolves value alias chains safely, returning `.None` on out-of-bounds values or alias cycles.
+priv fn resolve_alias_checked(
+    dfg: branelift_ir.DataFlowGraph,
+    v: branelift_ir.Value,
+) -> Option<branelift_ir.Value> {
+    let limit: u64 = dfg.num_values()
+    let cur: branelift_ir.Value = v
+    let steps: u64 = 0u64
+    while steps <= limit {
+        if !dfg.values.is_valid(cur) {
+            return .None
+        }
+        match dfg.values.at(cur).to_owned() {
+            .Alias { original, .. } => {
+                cur = original
+                steps += 1u64
+            }
+            _ => {
+                return .Some(cur)
+            }
+        }
+    }
+    .None
+}
+
+/// Checks global value declarations for invalid base references and cycles.
+priv fn verify_global_values(func: branelift_ir.Function, mut errors: VerifierErrors) {
+    let n: u64 = func.global_values.len()
+    for i: u64 in 0..n {
+        let start: branelift_ir.GlobalValue = branelift_ir.GlobalValue.from_u32(i.to_u32())
+        let cur: branelift_ir.GlobalValue = start
+        let steps: u64 = 0u64
+        while steps <= n {
+            if !func.global_values.is_valid(cur) {
+                errors.report(std.text.show(start), "global value references invalid base global")
+                break
+            }
+            match func.global_values.at(cur) {
+                .VMContext | .Symbol { .. } => { break }
+                .Load { base, .. } => {
+                    cur = base
+                    steps += 1u64
+                }
+                .IAddImm { base, .. } => {
+                    cur = base
+                    steps += 1u64
+                }
+            }
+            if steps > n {
+                errors.report(std.text.show(start), "cycle detected in global value declarations")
+                break
+            }
+        }
+    }
+}
+
+/// Verifies entry block metadata and parameter signature match.
+priv fn verify_entry_block(
+    func: branelift_ir.Function,
+    entry: branelift_ir.Block,
+    mut errors: VerifierErrors,
+) {
+    if !func.dfg.blocks.is_valid(entry) {
+        errors.report(format_block_loc(entry), "entry block does not exist in dfg")
+        return
+    }
+    if func.layout.is_cold(entry) || func.dfg.is_block_cold(entry) {
+        errors.report(format_block_loc(entry), "entry block must not be marked cold")
+    }
+    let bparams: [branelift_ir.Value] = func.dfg.block_params(entry)
+    let sig_params: [branelift_ir.AbiParam] = func.signature.params.view_of()
+    if bparams.len != sig_params.len {
+        errors.report(
+            format_block_loc(entry),
+            "entry block parameter count does not match function signature",
+        )
+        return
+    }
+    for i: u64 in 0..sig_params.len {
+        let pval: branelift_ir.Value = bparams[i]
+        if !func.dfg.values.is_valid(pval) {
+            errors.report(format_block_loc(entry), "entry block parameter value is undefined")
+        } else if func.dfg.value_type(pval) != sig_params[i].value_type {
+            errors.report(
+                format_block_loc(entry),
+                "entry block parameter type does not match function signature",
+            )
+        }
+    }
+}
+
+/// Verifies a single `BlockCall` target block, argument count, and argument types.
+priv fn verify_block_call(
+    func: branelift_ir.Function,
+    inst: branelift_ir.Inst,
+    entry: branelift_ir.Block,
+    bc: branelift_ir.BlockCall,
+    mut errors: VerifierErrors,
+) {
+    if !func.dfg.block_calls.is_valid(bc) {
+        errors.report(format_inst_loc(inst), "references invalid block_call handle")
+        return
+    }
+    let target: branelift_ir.Block = func.dfg.block_call_target(bc)
+    if !func.dfg.blocks.is_valid(target) {
+        errors.report(format_inst_loc(inst), "branches to non-existent block")
+        return
+    }
+    if !func.layout.is_block_inserted(target) {
+        errors.report(format_inst_loc(inst), "branches to block not inserted in layout")
+        return
+    }
+    if target == entry {
+        errors.report(format_inst_loc(inst), "branches to the entry block are forbidden")
+    }
+    let args: [branelift_ir.Value] = func.dfg.block_call_args(bc)
+    let params: [branelift_ir.Value] = func.dfg.block_params(target)
+    if args.len != params.len {
+        errors.report(format_inst_loc(inst), "block argument count mismatch on branch")
+        return
+    }
+    for i: u64 in 0..args.len {
+        let arg_v: branelift_ir.Value = args[i]
+        let param_v: branelift_ir.Value = params[i]
+        if !func.dfg.values.is_valid(arg_v) {
+            errors.report(format_inst_loc(inst), "block call passes undefined value")
+        } else if func.dfg.values.is_valid(param_v) {
+            if func.dfg.value_type(arg_v) != func.dfg.value_type(param_v) {
+                errors.report(format_inst_loc(inst), "block argument type mismatch on branch")
+            }
+        }
+    }
+}
+
+/// Verifies all entity handles referenced by `inst`.
+priv fn verify_inst_entities(
+    func: branelift_ir.Function,
+    inst: branelift_ir.Inst,
+    entry: branelift_ir.Block,
+    mut errors: VerifierErrors,
+) {
+    let data: branelift_ir.InstructionData = func.dfg.insts.at(inst).to_owned()
+    match data {
+        .UnaryConst { constant_handle, .. } => {
+            if branelift_entity.EntityRef.index(constant_handle) >= func.dfg.constants.len() {
+                errors.report(format_inst_loc(inst), "references undefined constant handle")
+            }
+        }
+        .UnaryGlobalValue { global_value, .. } => {
+            if !func.global_values.is_valid(global_value) {
+                errors.report(format_inst_loc(inst), "references undefined global value")
+            }
+        }
+        .StackLoad { stack_slot, .. } | .StackStore { stack_slot, .. } => {
+            if !func.stack_slots.is_valid(stack_slot) {
+                errors.report(format_inst_loc(inst), "references undefined stack slot")
+            }
+        }
+        .Call { func_ref, .. } | .FuncAddr { func_ref, .. } => {
+            if !func.dfg.ext_funcs.is_valid(func_ref) {
+                errors.report(format_inst_loc(inst), "references undefined external function")
+            } else {
+                let sig_ref: branelift_ir.SigRef = func.dfg.ext_funcs.at(func_ref).signature
+                if !func.dfg.signatures.is_valid(sig_ref) {
+                    errors.report(format_inst_loc(inst), "external function references undefined signature")
+                }
+            }
+        }
+        .CallIndirect { sig_ref, .. } => {
+            if !func.dfg.signatures.is_valid(sig_ref) {
+                errors.report(format_inst_loc(inst), "call_indirect references undefined signature")
+            }
+        }
+        .Shuffle { imm, .. } => {
+            if !func.dfg.immediates.is_valid(imm) {
+                errors.report(format_inst_loc(inst), "shuffle references undefined immediate")
+            }
+        }
+        .Jump { destination, .. } => {
+            verify_block_call(func, inst, entry, destination, mut errors)
+        }
+        .Brif { blocks, .. } => {
+            verify_block_call(func, inst, entry, blocks[0], mut errors)
+            verify_block_call(func, inst, entry, blocks[1], mut errors)
+        }
+        .BranchTable { table, .. } => {
+            if !func.jump_tables.is_valid(table) {
+                errors.report(format_inst_loc(inst), "br_table references undefined jump table")
+            } else {
+                let jt = func.jump_tables.at(table)
+                verify_block_call(func, inst, entry, jt.default_block, mut errors)
+                let targets: [branelift_ir.BlockCall] = jt.targets.view_of()
+                for i: u64 in 0..targets.len {
+                    verify_block_call(func, inst, entry, targets[i], mut errors)
+                }
+            }
+        }
+        _ => {}
+    }
+
+    data.for_each_value(func.dfg.value_lists) { v =>
+        if !func.dfg.values.is_valid(v) {
+            errors.report(format_inst_loc(inst), "references undefined SSA value")
+        }
+    }
+}
+
+/// Checks that value `v` is defined and dominates `use_inst` inside `use_block`.
+priv fn verify_value_dominance(
+    func: branelift_ir.Function,
+    domtree: DominatorTree,
+    inst_pos: branelift_entity.SecondaryMap<branelift_ir.Inst, u32>,
+    use_block: branelift_ir.Block,
+    use_inst: branelift_ir.Inst,
+    v: branelift_ir.Value,
+    mut errors: VerifierErrors,
+) {
+    let .Some(resolved) = resolve_alias_checked(func.dfg, v) else {
+        errors.report(format_inst_loc(use_inst), "uses undefined or cyclic-alias SSA value")
+        return
+    }
+    let reachable: bool = domtree.is_reachable(use_block)
+    match func.dfg.values.at(resolved).to_owned() {
+        .Param { block: def_block, .. } => {
+            if !func.layout.is_block_inserted(def_block) {
+                errors.report(format_inst_loc(use_inst), "uses block parameter from uninserted block")
+            } else if reachable && !domtree.dominates_block(def_block, use_block) {
+                errors.report(format_inst_loc(use_inst), "block parameter use is not dominated by its definition")
+            }
+        }
+        .Inst { inst: def_inst, .. } => {
+            let .Some(def_block) = func.layout.inst_block(def_inst) else {
+                errors.report(format_inst_loc(use_inst), "uses result of instruction not inserted in layout")
+                return
+            }
+            if def_inst == use_inst {
+                errors.report(format_inst_loc(use_inst), "instruction uses its own result")
+            } else if def_block == use_block {
+                let dp: u32 = inst_pos.get_cloned(def_inst)
+                let up: u32 = inst_pos.get_cloned(use_inst)
+                if dp == 0u32 || up == 0u32 || dp >= up {
+                    errors.report(format_inst_loc(use_inst), "uses value defined later in the same block")
+                }
+            } else if reachable && !domtree.dominates_block(def_block, use_block) {
+                errors.report(format_inst_loc(use_inst), "value use is not dominated by defining instruction")
+            }
+        }
+        .Union { .. } => {
+            errors.report(format_inst_loc(use_inst), "union value cannot appear in finalized IR")
+        }
+        .Alias { .. } => {}
+    }
+}
+
+/// Checks dominance of all direct operands and `BlockCall` arguments used by `inst`.
+priv fn verify_inst_dominance(
+    func: branelift_ir.Function,
+    domtree: DominatorTree,
+    inst_pos: branelift_entity.SecondaryMap<branelift_ir.Inst, u32>,
+    block: branelift_ir.Block,
+    inst: branelift_ir.Inst,
+    mut errors: VerifierErrors,
+) {
+    let data: branelift_ir.InstructionData = func.dfg.insts.at(inst).to_owned()
+    data.for_each_value(func.dfg.value_lists) { v =>
+        if func.dfg.values.is_valid(v) {
+            verify_value_dominance(func, domtree, inst_pos, block, inst, v, mut errors)
+        }
+    }
+    match data {
+        .Jump { destination, .. } => {
+            if func.dfg.block_calls.is_valid(destination) {
+                let args: [branelift_ir.Value] = func.dfg.block_call_args(destination)
+                for i: u64 in 0..args.len {
+                    if func.dfg.values.is_valid(args[i]) {
+                        verify_value_dominance(func, domtree, inst_pos, block, inst, args[i], mut errors)
+                    }
+                }
+            }
+        }
+        .Brif { blocks, .. } => {
+            for arm: u64 in 0..2u64 {
+                let bc: branelift_ir.BlockCall = blocks[arm]
+                if func.dfg.block_calls.is_valid(bc) {
+                    let args: [branelift_ir.Value] = func.dfg.block_call_args(bc)
+                    for i: u64 in 0..args.len {
+                        if func.dfg.values.is_valid(args[i]) {
+                            verify_value_dominance(func, domtree, inst_pos, block, inst, args[i], mut errors)
+                        }
+                    }
+                }
+            }
+        }
+        .BranchTable { table, .. } => {
+            if func.jump_tables.is_valid(table) {
+                let jt = func.jump_tables.at(table)
+                if func.dfg.block_calls.is_valid(jt.default_block) {
+                    let dargs: [branelift_ir.Value] = func.dfg.block_call_args(jt.default_block)
+                    for i: u64 in 0..dargs.len {
+                        if func.dfg.values.is_valid(dargs[i]) {
+                            verify_value_dominance(func, domtree, inst_pos, block, inst, dargs[i], mut errors)
+                        }
+                    }
+                }
+                let targets: [branelift_ir.BlockCall] = jt.targets.view_of()
+                for t: u64 in 0..targets.len {
+                    if func.dfg.block_calls.is_valid(targets[t]) {
+                        let targs: [branelift_ir.Value] = func.dfg.block_call_args(targets[t])
+                        for i: u64 in 0..targs.len {
+                            if func.dfg.values.is_valid(targs[i]) {
+                                verify_value_dominance(func, domtree, inst_pos, block, inst, targs[i], mut errors)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Verifies all Cranelift IR invariants on `func` under `flags`, failing with `VerifierErrors`
+/// if any invariant is violated.
+pub fn verify_function(
+    func: branelift_ir.Function,
+    _flags: branelift_ir.Flags,
+) fails { VerifierErrors } {
+    let errors: VerifierErrors = VerifierErrors.new()
+    let .Some(entry) = func.layout.entry_block() else {
+        return
+    }
+
+    verify_entry_block(func, entry, mut errors)
+    verify_global_values(func, mut errors)
+
+    let inst_pos: branelift_entity.SecondaryMap<branelift_ir.Inst, u32> =
+        branelift_entity.SecondaryMap.new<branelift_ir.Inst, u32>(0u32)
+
+    func.layout.for_each_block { block =>
+        if !func.dfg.blocks.is_valid(block) {
+            errors.report(format_block_loc(block), "block in layout does not exist in dfg")
+            return
+        }
+        let bparams: [branelift_ir.Value] = func.dfg.block_params(block)
+        for pi: u64 in 0..bparams.len {
+            let pv: branelift_ir.Value = bparams[pi]
+            if !func.dfg.values.is_valid(pv) {
+                errors.report(format_block_loc(block), "block parameter value is undefined")
+            } else {
+                match func.dfg.values.at(pv).to_owned() {
+                    .Param { ty, block: pblock, .. } => {
+                        if pblock != block {
+                            errors.report(format_block_loc(block), "block parameter belongs to a different block")
+                        }
+                        if ty.is_invalid() {
+                            errors.report(format_block_loc(block), "block parameter has invalid type")
+                        }
+                    }
+                    _ => {
+                        errors.report(format_block_loc(block), "block parameter value is not ValueData.Param")
+                    }
+                }
+            }
+        }
+
+        let .Some(last_inst) = func.layout.last_inst(block) else {
+            errors.report(format_block_loc(block), "basic block is empty (missing terminator)")
+            return
+        }
+
+        let pos: u32 = 0u32
+        func.layout.for_each_inst(block) { inst =>
+            pos += 1u32
+            inst_pos.set(inst, pos)
+            if !func.dfg.insts.is_valid(inst) {
+                errors.report(format_inst_loc(inst), "instruction in layout does not exist in dfg")
+                return
+            }
+            if func.layout.inst_block(inst) != .Some(block) {
+                errors.report(format_inst_loc(inst), "instruction layout block backpointer mismatch")
+            }
+            let op: branelift_ir.Opcode = func.dfg.insts.at(inst).opcode()
+            if inst == last_inst {
+                if !op.is_terminator() {
+                    errors.report(format_block_loc(block), "basic block missing terminator instruction")
+                }
+            } else if op.is_terminator() {
+                errors.report(format_inst_loc(inst), "terminator instruction found before end of block")
+            }
+
+            let res_vals: [branelift_ir.Value] = func.dfg.inst_results(inst)
+            for ri: u64 in 0..res_vals.len {
+                let rv: branelift_ir.Value = res_vals[ri]
+                if !func.dfg.values.is_valid(rv) {
+                    errors.report(format_inst_loc(inst), "instruction result value is undefined")
+                } else {
+                    match func.dfg.values.at(rv).to_owned() {
+                        .Inst { ty, inst: def_i, .. } => {
+                            if def_i != inst {
+                                errors.report(format_inst_loc(inst), "result value points to wrong instruction")
+                            }
+                            if ty.is_invalid() {
+                                errors.report(format_inst_loc(inst), "instruction result has invalid type")
+                            }
+                        }
+                        _ => {
+                            errors.report(format_inst_loc(inst), "instruction result is not ValueData.Inst")
+                        }
+                    }
+                }
+            }
+
+            verify_inst_entities(func, inst, entry, mut errors)
+            verify_inst_types(func, inst, mut errors)
+        }
+    }
+
+    let cfg: ControlFlowGraph = ControlFlowGraph.with_function(func)
+    let domtree: DominatorTree = DominatorTree.with_function(func, cfg)
+
+    func.layout.for_each_block { block =>
+        func.layout.for_each_inst(block) { inst =>
+            if func.dfg.insts.is_valid(inst) {
+                verify_inst_dominance(func, domtree, inst_pos, block, inst, mut errors)
+            }
+        }
+    }
+
+    if errors.has_error() {
+        fail errors
+    }
+}
+
+/// Verifies `func` as well as consistency of precomputed `graph` and `domtree` against `func`.
+pub fn verify_context(
+    func: branelift_ir.Function,
+    graph: ControlFlowGraph,
+    domtree: DominatorTree,
+    flags: branelift_ir.Flags,
+) fails { VerifierErrors } {
+    let errors: VerifierErrors = VerifierErrors.new()
+    if graph.is_valid() {
+        let fresh_cfg: ControlFlowGraph = ControlFlowGraph.with_function(func)
+        func.layout.for_each_block { block =>
+            let got_p: [BlockPredecessor] = graph.preds_view(block)
+            let exp_p: [BlockPredecessor] = fresh_cfg.preds_view(block)
+            if got_p.len != exp_p.len {
+                errors.report(format_block_loc(block), "CFG predecessor count does not match function")
+            } else {
+                for i: u64 in 0..got_p.len {
+                    if got_p[i] != exp_p[i] {
+                        errors.report(format_block_loc(block), "CFG predecessor mismatch")
+                    }
+                }
+            }
+            let got_s: [branelift_ir.Block] = graph.succs_view(block)
+            let exp_s: [branelift_ir.Block] = fresh_cfg.succs_view(block)
+            if got_s.len != exp_s.len {
+                errors.report(format_block_loc(block), "CFG successor count does not match function")
+            } else {
+                for i: u64 in 0..got_s.len {
+                    if got_s[i] != exp_s[i] {
+                        errors.report(format_block_loc(block), "CFG successor mismatch")
+                    }
+                }
+            }
+        }
+    }
+    if domtree.is_valid() {
+        let fresh_cfg: ControlFlowGraph = ControlFlowGraph.with_function(func)
+        let fresh_dom: DominatorTree = DominatorTree.with_function(func, fresh_cfg)
+        func.layout.for_each_block { block =>
+            if domtree.idom(block) != fresh_dom.idom(block) {
+                errors.report(format_block_loc(block), "DominatorTree immediate dominator mismatch")
+            }
+        }
+    }
+    if errors.has_error() {
+        fail errors
+    }
+    verify_function(func, flags)?
+}

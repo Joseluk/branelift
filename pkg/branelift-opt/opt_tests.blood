@@ -1,0 +1,595 @@
+/// Comprehensive unit and integration tests for `branelift_opt`.
+namespace branelift_opt
+
+/// Builds a fresh `Function` with parameter types `params` and return types `rets`,
+/// creating and inserting `block0` with matching entry parameters.
+priv fn build_fn(
+    name: str,
+    params: [branelift_ir.Type],
+    rets: [branelift_ir.Type],
+) -> (branelift_ir.Function, branelift_ir.Block) {
+    let sig: branelift_ir.Signature = branelift_ir.Signature.new(branelift_ir.CallConv.Fast)
+    for i: u64 in 0..params.len {
+        sig.params.push(branelift_ir.AbiParam.new(params[i]))
+    }
+    for i: u64 in 0..rets.len {
+        sig.returns.push(branelift_ir.AbiParam.new(rets[i]))
+    }
+    let f: branelift_ir.Function =
+        branelift_ir.Function.with_name_signature(branelift_ir.ExternalName.testcase(name), move sig)
+    let b0: branelift_ir.Block = f.dfg.create_block()
+    f.layout.append_block(b0)
+    for i: u64 in 0..params.len {
+        f.dfg.append_block_param(b0, params[i])
+    }
+    (f, b0)
+}
+
+/// Returns `true` if `verify_function` succeeds on `f`.
+priv fn verifies_ok(f: branelift_ir.Function) -> bool {
+    try {
+        verify_function(f, branelift_ir.Flags.default())?
+        true
+    } catch {
+        VerifierErrors => false
+    }
+}
+
+/// Returns `true` if `verify_function` fails with at least one error containing `needle`.
+priv fn verifies_err_contains(f: branelift_ir.Function, needle: str) -> bool {
+    try {
+        verify_function(f, branelift_ir.Flags.default())?
+        false
+    } catch {
+        errs => {
+            let rendered: str = std.text.show(errs)
+            rendered.contains(needle)
+        }
+    }
+}
+
+test "cfg diamond predecessors successors recompute_block and dot output" {
+    let (f, b0) = build_fn("diamond", [branelift_ir.I32, branelift_ir.I64], [branelift_ir.I64])
+    let cond: branelift_ir.Value = f.dfg.block_params(b0)[0]
+    let x: branelift_ir.Value = f.dfg.block_params(b0)[1]
+    let b1: branelift_ir.Block = f.dfg.create_block()
+    let b2: branelift_ir.Block = f.dfg.create_block()
+    let b3: branelift_ir.Block = f.dfg.create_block()
+    f.layout.append_block(b1)
+    f.layout.append_block(b2)
+    f.layout.append_block(b3)
+    let p3: branelift_ir.Value = f.dfg.append_block_param(b3, branelift_ir.I64)
+
+    let br0: branelift_ir.Inst = branelift_ir.append_inst_brif(mut f, b0, cond, b1, [], b2, [])
+    let c1: branelift_ir.Value = branelift_ir.append_inst_iconst(mut f, b1, branelift_ir.I64, 1i64)
+    let a1: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f, b1, x, c1)
+    let j1: branelift_ir.Inst = branelift_ir.append_inst_jump(mut f, b1, b3, [a1])
+    let c2: branelift_ir.Value = branelift_ir.append_inst_iconst(mut f, b2, branelift_ir.I64, 2i64)
+    let a2: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f, b2, x, c2)
+    let j2: branelift_ir.Inst = branelift_ir.append_inst_jump(mut f, b2, b3, [a2])
+    branelift_ir.append_inst_return(mut f, b3, [p3])
+
+    let cfg: ControlFlowGraph = ControlFlowGraph.with_function(f)
+    assert cfg.is_valid()
+    assert cfg.preds_view(b0).len == 0u64
+    assert cfg.succs_view(b0).len == 2u64
+    assert cfg.succs_view(b0)[0] == b1 && cfg.succs_view(b0)[1] == b2
+    assert cfg.preds_view(b1).len == 1u64
+    assert cfg.preds_view(b1)[0] == BlockPredecessor.new(b0, br0)
+    assert cfg.preds_view(b3).len == 2u64
+    assert cfg.preds_view(b3)[0] == BlockPredecessor.new(b1, j1)
+    assert cfg.preds_view(b3)[1] == BlockPredecessor.new(b2, j2)
+
+    let succ_count: u64 = 0u64
+    cfg.succ_iter(b0) { _ => succ_count += 1u64 }
+    assert succ_count == 2u64
+    let pred_count: u64 = 0u64
+    cfg.pred_iter(b3) { _ => pred_count += 1u64 }
+    assert pred_count == 2u64
+
+    let dot: str = print_cfg_dot(f)
+    assert dot.contains("digraph \"%diamond\"")
+    assert dot.contains("rank=min; block0")
+    assert dot.contains("block0:inst0 -> block1")
+    assert dot.contains("block0:inst0 -> block2")
+    assert dot.contains("-> block3")
+
+    // Recompute block0 after retargeting its brif to unconditional jump to b1.
+    let bc1: branelift_ir.BlockCall = f.dfg.block_call(b1, [])
+    f.dfg.replace_inst(br0, branelift_ir.InstructionData.Jump { opcode: branelift_ir.Opcode.Jump, destination: bc1 })
+    cfg.recompute_block(f, b0)
+    assert cfg.succs_view(b0).len == 1u64 && cfg.succs_view(b0)[0] == b1
+    assert cfg.preds_view(b2).len == 0u64
+}
+
+test "domtree diamond nested loops irreducible multipath and unreachable blocks" {
+    // Irreducible-like multi-path CFG with an unreachable block:
+    // b0 -> b1, b2; b1 <-> b2 (cycle with two entries); b1 -> b3; b2 -> b3; b4 unreachable.
+    let (f, b0) = build_fn("irreducible", [branelift_ir.I32], [])
+    let cond: branelift_ir.Value = f.dfg.block_params(b0)[0]
+    let b1: branelift_ir.Block = f.dfg.create_block()
+    let b2: branelift_ir.Block = f.dfg.create_block()
+    let b3: branelift_ir.Block = f.dfg.create_block()
+    let b4: branelift_ir.Block = f.dfg.create_block()
+    f.layout.append_block(b1)
+    f.layout.append_block(b2)
+    f.layout.append_block(b3)
+    f.layout.append_block(b4)
+
+    let i0: branelift_ir.Inst = branelift_ir.append_inst_brif(mut f, b0, cond, b1, [], b2, [])
+    let i1_nop: branelift_ir.Inst = branelift_ir.append_inst_nop(mut f, b1)
+    let i1_br: branelift_ir.Inst = branelift_ir.append_inst_brif(mut f, b1, cond, b2, [], b3, [])
+    branelift_ir.append_inst_brif(mut f, b2, cond, b1, [], b3, [])
+    branelift_ir.append_inst_return(mut f, b3, [])
+    branelift_ir.append_inst_return(mut f, b4, [])
+
+    let cfg: ControlFlowGraph = ControlFlowGraph.with_function(f)
+    let dom: DominatorTree = DominatorTree.with_function(f, cfg)
+    assert dom.is_valid()
+    assert dom.is_reachable(b0) && dom.is_reachable(b1) && dom.is_reachable(b2) && dom.is_reachable(b3)
+    assert !dom.is_reachable(b4)
+    assert dom.idom(b0) == .None
+    assert dom.idom(b1) == .Some(b0)
+    assert dom.idom(b2) == .Some(b0)
+    assert dom.idom(b3) == .Some(b0)
+    assert dom.idom(b4) == .None
+    assert dom.rpo_blocks().len == 4u64
+    assert dom.rpo_blocks()[0] == b0
+    assert dom.domtree_children(b0).len == 3u64
+    assert dom.dominates_block(b0, b3)
+    assert !dom.dominates_block(b1, b2)
+    assert !dom.dominates_block(b2, b1)
+    assert !dom.dominates_block(b0, b4)
+    assert dom.common_dominator(b1, b2) == b0
+    assert dom.dominates_inst(i0, i1_br, f.layout)
+    assert dom.dominates_inst(i1_nop, i1_br, f.layout)
+    assert !dom.dominates_inst(i1_br, i1_nop, f.layout)
+    assert dom.block_dominates_inst(b0, i1_br, f.layout)
+    assert verifies_ok(f)
+}
+
+test "loop analysis detects nested natural loops headers parents and depths" {
+    // b0 -> b1 (outer header) -> b2 (inner header) -> b3 (inner body) -> b2
+    // b2 -> b4 (outer latch) -> b1; b4 -> b5 (exit)
+    let (f, b0) = build_fn("nested_loops", [branelift_ir.I32], [])
+    let cond: branelift_ir.Value = f.dfg.block_params(b0)[0]
+    let b1: branelift_ir.Block = f.dfg.create_block()
+    let b2: branelift_ir.Block = f.dfg.create_block()
+    let b3: branelift_ir.Block = f.dfg.create_block()
+    let b4: branelift_ir.Block = f.dfg.create_block()
+    let b5: branelift_ir.Block = f.dfg.create_block()
+    f.layout.append_block(b1)
+    f.layout.append_block(b2)
+    f.layout.append_block(b3)
+    f.layout.append_block(b4)
+    f.layout.append_block(b5)
+
+    branelift_ir.append_inst_jump(mut f, b0, b1, [])
+    branelift_ir.append_inst_jump(mut f, b1, b2, [])
+    branelift_ir.append_inst_brif(mut f, b2, cond, b3, [], b4, [])
+    branelift_ir.append_inst_jump(mut f, b3, b2, [])
+    branelift_ir.append_inst_brif(mut f, b4, cond, b1, [], b5, [])
+    branelift_ir.append_inst_return(mut f, b5, [])
+
+    let cfg: ControlFlowGraph = ControlFlowGraph.with_function(f)
+    let dom: DominatorTree = DominatorTree.with_function(f, cfg)
+    let la: LoopAnalysis = LoopAnalysis.with_function(f, cfg, dom)
+    assert la.is_valid()
+    assert dom.idom(b1) == .Some(b0)
+    assert dom.idom(b2) == .Some(b1)
+    assert dom.idom(b3) == .Some(b2)
+    assert dom.idom(b4) == .Some(b2)
+    assert dom.idom(b5) == .Some(b4)
+
+    let all_loops: Vec<Loop> = la.loops()
+    assert all_loops.len() == 2u64
+    let outer: Loop = all_loops[0]
+    let inner: Loop = all_loops[1]
+    assert la.loop_header(outer) == b1
+    assert la.loop_header(inner) == b2
+    assert la.loop_parent(outer) == .None
+    assert la.loop_parent(inner) == .Some(outer)
+    assert la.loop_level(b0) == 0u32
+    assert la.loop_level(b1) == 1u32
+    assert la.loop_level(b2) == 2u32
+    assert la.loop_level(b3) == 2u32
+    assert la.loop_level(b4) == 1u32
+    assert la.loop_level(b5) == 0u32
+    assert la.innermost_loop(b0) == .None
+    assert la.innermost_loop(b1) == .Some(outer)
+    assert la.innermost_loop(b3) == .Some(inner)
+    assert la.is_in_loop(b3, inner) && la.is_in_loop(b3, outer)
+    assert la.is_in_loop(b4, outer) && !la.is_in_loop(b4, inner)
+    assert !la.is_in_loop(b5, outer)
+    assert la.is_loop_header(b1) == .Some(outer)
+    assert la.is_loop_header(b2) == .Some(inner)
+    assert la.is_loop_header(b3) == .None
+    assert verifies_ok(f)
+}
+
+test "verifier catches all four negative fixtures and extra invariants" {
+    // 1. invalid_missing_terminator
+    let (f1, b10) = build_fn("bad_missing_term", [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let p10: branelift_ir.Value = f1.dfg.block_params(b10)[0]
+    let p11: branelift_ir.Value = f1.dfg.block_params(b10)[1]
+    branelift_ir.append_inst_iadd(mut f1, b10, p10, p11)
+    assert verifies_err_contains(f1, "missing terminator")
+
+    // 2. invalid_block_arg_mismatch
+    let (f2, b20) = build_fn("bad_block_arg", [branelift_ir.I64], [branelift_ir.I64])
+    let p20: branelift_ir.Value = f2.dfg.block_params(b20)[0]
+    let b21: branelift_ir.Block = f2.dfg.create_block()
+    f2.layout.append_block(b21)
+    let q1: branelift_ir.Value = f2.dfg.append_block_param(b21, branelift_ir.I64)
+    let q2: branelift_ir.Value = f2.dfg.append_block_param(b21, branelift_ir.I64)
+    branelift_ir.append_inst_jump(mut f2, b20, b21, [p20])
+    let sum2: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f2, b21, q1, q2)
+    branelift_ir.append_inst_return(mut f2, b21, [sum2])
+    assert verifies_err_contains(f2, "block argument count mismatch")
+
+    // 3. invalid_type_mismatch (i32 + i64)
+    let (f3, b30) = build_fn("bad_type", [branelift_ir.I32, branelift_ir.I64], [branelift_ir.I32])
+    let a3: branelift_ir.Value = f3.dfg.block_params(b30)[0]
+    let b3: branelift_ir.Value = f3.dfg.block_params(b30)[1]
+    let bad_add: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f3, b30, a3, b3)
+    branelift_ir.append_inst_return(mut f3, b30, [bad_add])
+    assert verifies_err_contains(f3, "operand type mismatch")
+
+    // 4. invalid_undefined_value (v99)
+    let (f4, b40) = build_fn("bad_undef", [branelift_ir.I64], [branelift_ir.I64])
+    let a4: branelift_ir.Value = f4.dfg.block_params(b40)[0]
+    let bogus_v: branelift_ir.Value = branelift_ir.Value.from_u32(99u32)
+    let bad_u: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f4, b40, a4, bogus_v)
+    branelift_ir.append_inst_return(mut f4, b40, [bad_u])
+    assert verifies_err_contains(f4, "undefined SSA value")
+
+    // 5. Non-dominating value use across sibling diamond branches
+    let (f5, b50) = build_fn("bad_dom", [branelift_ir.I32, branelift_ir.I64], [branelift_ir.I64])
+    let c5: branelift_ir.Value = f5.dfg.block_params(b50)[0]
+    let x5: branelift_ir.Value = f5.dfg.block_params(b50)[1]
+    let b51: branelift_ir.Block = f5.dfg.create_block()
+    let b52: branelift_ir.Block = f5.dfg.create_block()
+    f5.layout.append_block(b51)
+    f5.layout.append_block(b52)
+    branelift_ir.append_inst_brif(mut f5, b50, c5, b51, [], b52, [])
+    let k5: branelift_ir.Value = branelift_ir.append_inst_iconst(mut f5, b51, branelift_ir.I64, 7i64)
+    branelift_ir.append_inst_return(mut f5, b51, [k5])
+    let illegal: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f5, b52, x5, k5)
+    branelift_ir.append_inst_return(mut f5, b52, [illegal])
+    assert verifies_err_contains(f5, "not dominated")
+
+    // 6. Block-arg type mismatch
+    let (f6, b60) = build_fn("bad_barg_ty", [branelift_ir.I32], [branelift_ir.I64])
+    let x6: branelift_ir.Value = f6.dfg.block_params(b60)[0]
+    let b61: branelift_ir.Block = f6.dfg.create_block()
+    f6.layout.append_block(b61)
+    let p61: branelift_ir.Value = f6.dfg.append_block_param(b61, branelift_ir.I64)
+    branelift_ir.append_inst_jump(mut f6, b60, b61, [x6])
+    branelift_ir.append_inst_return(mut f6, b61, [p61])
+    assert verifies_err_contains(f6, "block argument type mismatch")
+
+    // 7. Return type mismatch & entry param mismatch
+    let (f7, b70) = build_fn("bad_ret_ty", [branelift_ir.I32], [branelift_ir.I64])
+    let x7: branelift_ir.Value = f7.dfg.block_params(b70)[0]
+    branelift_ir.append_inst_return(mut f7, b70, [x7])
+    assert verifies_err_contains(f7, "return value type")
+
+    let (f8, b80) = build_fn("bad_entry_params", [branelift_ir.I64], [])
+    f8.dfg.append_block_param(b80, branelift_ir.I64)
+    branelift_ir.append_inst_return(mut f8, b80, [])
+    assert verifies_err_contains(f8, "entry block parameter count")
+}
+
+test "optimizer folds constants and applies algebraic and strength-reduction rewrites" {
+    let (f, b0) = build_fn("alg_opt", [branelift_ir.I64], [branelift_ir.I64])
+    let x: branelift_ir.Value = f.dfg.block_params(b0)[0]
+
+    // Constant fold: (10 + 32) == 42, icmp eq(42, 42) == 1
+    let c10: branelift_ir.Value = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I64, 10i64)
+    let c32: branelift_ir.Value = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I64, 32i64)
+    let sum_c: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f, b0, c10, c32)
+    let cmp_c: branelift_ir.Value =
+        branelift_ir.append_inst_icmp(mut f, b0, branelift_ir.IntCC.Equal, sum_c, sum_c)
+
+    // Algebraic: imul(x, 8) -> ishl(x, 3), bxor(x, x) -> 0, iadd(x, 0) -> x
+    let c8: branelift_ir.Value = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I64, 8i64)
+    let scaled: branelift_ir.Value = branelift_ir.append_inst_imul(mut f, b0, x, c8)
+    let zero_xor: branelift_ir.Value =
+        branelift_ir.append_inst_binary(mut f, b0, branelift_ir.Opcode.Bxor, x, x)
+    let plus_zero: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f, b0, scaled, zero_xor)
+
+    // bnot(bnot(plus_zero)) -> plus_zero
+    let bn1_i: branelift_ir.Inst = branelift_ir.append_inst_with_results(
+        mut f, b0,
+        branelift_ir.InstructionData.Unary { opcode: branelift_ir.Opcode.Bnot, arg: plus_zero },
+        branelift_ir.I64,
+    )
+    let bn1: branelift_ir.Value = f.dfg.first_result(bn1_i)
+    let bn2_i: branelift_ir.Inst = branelift_ir.append_inst_with_results(
+        mut f, b0,
+        branelift_ir.InstructionData.Unary { opcode: branelift_ir.Opcode.Bnot, arg: bn1 },
+        branelift_ir.I64,
+    )
+    let bn2: branelift_ir.Value = f.dfg.first_result(bn2_i)
+
+    // select(cmp_c=1, bn2, sum_c) -> bn2
+    let sel: branelift_ir.Value = branelift_ir.append_inst_select(mut f, b0, cmp_c, bn2, sum_c)
+    branelift_ir.append_inst_return(mut f, b0, [sel])
+
+    assert verifies_ok(f)
+    let flags: branelift_ir.Flags = branelift_ir.Flags.default().with_opt_level(branelift_ir.OptLevel.Speed)
+    let stats: OptStats = try {
+        optimize_function(mut f, flags)?
+    } catch {
+        VerifierErrors => {
+            assert false
+            OptStats.zero()
+        }
+    }
+    assert stats.constants_folded >= 3u64
+    assert stats.algebraic_rewrites >= 4u64
+    assert stats.dead_insts_removed >= 4u64
+    assert verifies_ok(f)
+
+    // After optimization, `imul x, 8` became `ishl x, 3` and dead ops are gone.
+    let found_ishl: bool = false
+    let found_imul: bool = false
+    f.layout.for_each_inst(b0) { inst =>
+        let op: branelift_ir.Opcode = f.dfg.insts.at(inst).opcode()
+        if op == branelift_ir.Opcode.Ishl {
+            found_ishl = true
+        }
+        if op == branelift_ir.Opcode.Imul {
+            found_imul = true
+        }
+    }
+    assert found_ishl && !found_imul
+}
+
+test "optimizer GVN eliminates duplicate subexpressions across dominating blocks only" {
+    let (f, b0) = build_fn("gvn_dom", [branelift_ir.I32, branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let cond: branelift_ir.Value = f.dfg.block_params(b0)[0]
+    let a: branelift_ir.Value = f.dfg.block_params(b0)[1]
+    let b: branelift_ir.Value = f.dfg.block_params(b0)[2]
+
+    let b1: branelift_ir.Block = f.dfg.create_block()
+    let b2: branelift_ir.Block = f.dfg.create_block()
+    f.layout.append_block(b1)
+    f.layout.append_block(b2)
+
+    // Dominating expression in b0: v_dom = iadd a, b
+    let v_dom: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f, b0, a, b)
+    branelift_ir.append_inst_brif(mut f, b0, cond, b1, [], b2, [])
+
+    // In b1: duplicate commutative `iadd b, a` should GVN to `v_dom`!
+    // Plus sibling-local `imul a, b` which must NOT leak to b2.
+    let dup1: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f, b1, b, a)
+    let mul1: branelift_ir.Value = branelift_ir.append_inst_imul(mut f, b1, a, b)
+    let out1: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f, b1, dup1, mul1)
+    branelift_ir.append_inst_return(mut f, b1, [out1])
+
+    // In b2: duplicate `iadd a, b` GVNs to `v_dom`, while `imul a, b` stays distinct (sibling!).
+    let dup2: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f, b2, a, b)
+    let mul2: branelift_ir.Value = branelift_ir.append_inst_imul(mut f, b2, a, b)
+    let out2: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f, b2, dup2, mul2)
+    branelift_ir.append_inst_return(mut f, b2, [out2])
+
+    assert verifies_ok(f)
+    let flags: branelift_ir.Flags = branelift_ir.Flags.default().with_opt_level(branelift_ir.OptLevel.Speed)
+    let stats: OptStats = try {
+        optimize_function(mut f, flags)?
+    } catch {
+        VerifierErrors => {
+            assert false
+            OptStats.zero()
+        }
+    }
+    assert stats.gvn_hits == 2u64
+    assert f.dfg.resolve_aliases(dup1) == v_dom
+    assert f.dfg.resolve_aliases(dup2) == v_dom
+    assert f.dfg.resolve_aliases(mul1) != f.dfg.resolve_aliases(mul2)
+    assert verifies_ok(f)
+}
+
+test "optimizer folds constant branches removes constant phis unreachable blocks and dead code" {
+    let (f, b0) = build_fn("cfg_cleanup", [branelift_ir.I64], [branelift_ir.I64])
+    let x: branelift_ir.Value = f.dfg.block_params(b0)[0]
+    let b_live: branelift_ir.Block = f.dfg.create_block()
+    let b_dead: branelift_ir.Block = f.dfg.create_block()
+    let b_join: branelift_ir.Block = f.dfg.create_block()
+    f.layout.append_block(b_live)
+    f.layout.append_block(b_dead)
+    f.layout.append_block(b_join)
+    let p_join: branelift_ir.Value = f.dfg.append_block_param(b_join, branelift_ir.I64)
+
+    // Constant condition: 5 < 10 -> 1, so brif always jumps to b_live and b_dead is unreachable.
+    let c5: branelift_ir.Value = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I64, 5i64)
+    let c10: branelift_ir.Value = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I64, 10i64)
+    let cond: branelift_ir.Value =
+        branelift_ir.append_inst_icmp(mut f, b0, branelift_ir.IntCC.SignedLessThan, c5, c10)
+    branelift_ir.append_inst_brif(mut f, b0, cond, b_live, [], b_dead, [])
+
+    // b_live passes `x` to b_join (and has a dead computation).
+    branelift_ir.append_inst_imul(mut f, b_live, x, c10)
+    branelift_ir.append_inst_jump(mut f, b_live, b_join, [x])
+
+    // b_dead passes `c5` to b_join, but becomes unreachable after branch folding!
+    branelift_ir.append_inst_jump(mut f, b_dead, b_join, [c5])
+
+    // b_join returns its block parameter (which becomes a constant phi `x` once b_dead is folded away!).
+    branelift_ir.append_inst_return(mut f, b_join, [p_join])
+
+    assert verifies_ok(f)
+    let flags: branelift_ir.Flags = branelift_ir.Flags.default().with_opt_level(branelift_ir.OptLevel.Speed)
+    let stats: OptStats = try {
+        optimize_function(mut f, flags)?
+    } catch {
+        VerifierErrors => {
+            assert false
+            OptStats.zero()
+        }
+    }
+    assert stats.branches_folded >= 1u64
+    assert stats.unreachable_blocks_removed == 1u64
+    assert stats.constant_phis_removed == 1u64
+    assert !f.layout.is_block_inserted(b_dead)
+    assert f.dfg.block_params(b_join).len == 0u64
+    assert verifies_ok(f)
+}
+
+test "optimizer store-to-load forwarding respects aliasing and stack slots" {
+    let (f, b0) = build_fn("mem_fwd", [branelift_ir.I64], [branelift_ir.I64])
+    let x: branelift_ir.Value = f.dfg.block_params(b0)[0]
+    let ss: branelift_ir.StackSlot = f.create_stack_slot(
+        branelift_ir.StackSlotData.new(branelift_ir.StackSlotKind.ExplicitSlot, 8u32, 3u8),
+    )
+
+    branelift_ir.append_inst_stack_store(mut f, b0, x, ss, 0i32)
+    let loaded: branelift_ir.Value = branelift_ir.append_inst_stack_load(mut f, b0, branelift_ir.I64, ss, 0i32)
+    let res: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f, b0, loaded, loaded)
+    branelift_ir.append_inst_return(mut f, b0, [res])
+
+    assert verifies_ok(f)
+    let flags: branelift_ir.Flags = branelift_ir.Flags.default().with_opt_level(branelift_ir.OptLevel.Speed)
+    let stats: OptStats = try {
+        optimize_function(mut f, flags)?
+    } catch {
+        VerifierErrors => {
+            assert false
+            OptStats.zero()
+        }
+    }
+    assert stats.forwarded_loads == 1u64
+    assert f.dfg.resolve_aliases(loaded) == x
+    assert verifies_ok(f)
+}
+
+test "verifier checks context consistency calls extensions floats and intra-block dominance" {
+    // Valid call + extension + float function passes verify_context.
+    let (f, b0) = build_fn("valid_full", [branelift_ir.I32, branelift_ir.F64], [branelift_ir.I64])
+    let x32: branelift_ir.Value = f.dfg.block_params(b0)[0]
+    let f64v: branelift_ir.Value = f.dfg.block_params(b0)[1]
+    let callee_sig: branelift_ir.Signature = branelift_ir.Signature.new(branelift_ir.CallConv.Fast)
+    callee_sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    callee_sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    let sig_ref: branelift_ir.SigRef = f.dfg.import_signature(move callee_sig)
+    let fn_ref: branelift_ir.FuncRef = f.dfg.import_function(branelift_ir.ExtFuncData {
+        name: branelift_ir.ExternalName.testcase("helper"),
+        signature: sig_ref,
+        colocated: true,
+    })
+    let ext_i: branelift_ir.Inst = branelift_ir.append_inst_with_results(
+        mut f, b0,
+        branelift_ir.InstructionData.Unary { opcode: branelift_ir.Opcode.Uextend, arg: x32 },
+        branelift_ir.I64,
+    )
+    let x64: branelift_ir.Value = f.dfg.first_result(ext_i)
+    let fsum: branelift_ir.Value = branelift_ir.append_inst_fadd(mut f, b0, f64v, f64v)
+    let _ = branelift_ir.append_inst_fcmp(mut f, b0, branelift_ir.FloatCC.Equal, fsum, f64v)
+    let call_i: branelift_ir.Inst = branelift_ir.append_inst_call(mut f, b0, fn_ref, [x64])
+    let call_res: branelift_ir.Value = f.dfg.first_result(call_i)
+    branelift_ir.append_inst_return(mut f, b0, [call_res])
+
+    let cfg: ControlFlowGraph = ControlFlowGraph.with_function(f)
+    let dom: DominatorTree = DominatorTree.with_function(f, cfg)
+    let ctx_ok: bool = try {
+        verify_context(f, cfg, dom, branelift_ir.Flags.default())?
+        true
+    } catch {
+        VerifierErrors => false
+    }
+    assert ctx_ok
+
+    // Invalid uextend (not strictly widening: i64 -> i32)
+    let (f_ext, be0) = build_fn("bad_ext", [branelift_ir.I64], [branelift_ir.I32])
+    let px: branelift_ir.Value = f_ext.dfg.block_params(be0)[0]
+    let bad_ext_i: branelift_ir.Inst = branelift_ir.append_inst_with_results(
+        mut f_ext, be0,
+        branelift_ir.InstructionData.Unary { opcode: branelift_ir.Opcode.Uextend, arg: px },
+        branelift_ir.I32,
+    )
+    branelift_ir.append_inst_return(mut f_ext, be0, [f_ext.dfg.first_result(bad_ext_i)])
+    assert verifies_err_contains(f_ext, "strictly widen")
+
+    // Invalid brif with float condition & terminator before end of block
+    let (f_br, bb0) = build_fn("bad_brif", [branelift_ir.F32], [])
+    let fc: branelift_ir.Value = f_br.dfg.block_params(bb0)[0]
+    let bb1: branelift_ir.Block = f_br.dfg.create_block()
+    f_br.layout.append_block(bb1)
+    branelift_ir.append_inst_brif(mut f_br, bb0, fc, bb1, [], bb1, [])
+    branelift_ir.append_inst_return(mut f_br, bb0, [])
+    branelift_ir.append_inst_return(mut f_br, bb1, [])
+    assert verifies_err_contains(f_br, "terminator instruction found before end of block")
+    assert verifies_err_contains(f_br, "brif condition must be a scalar integer")
+
+    // Invalid branch to entry block
+    let (f_ent, bent0) = build_fn("bad_entry_br", [], [])
+    branelift_ir.append_inst_jump(mut f_ent, bent0, bent0, [])
+    assert verifies_err_contains(f_ent, "branches to the entry block are forbidden")
+}
+
+test "optimizer algebraic identities wrapping folding br_table and alias regions" {
+    let (f, b0) = build_fn("alg_full", [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let x: branelift_ir.Value = f.dfg.block_params(b0)[0]
+    let ptr: branelift_ir.Value = f.dfg.block_params(b0)[1]
+
+    // Commutative canonicalization: 0 + x -> x, 1 * x -> x, -1 & x -> x, ineg(ineg(x)) -> x
+    let c0: branelift_ir.Value = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I64, 0i64)
+    let c1: branelift_ir.Value = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I64, 1i64)
+    let cm1: branelift_ir.Value = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I64, -1i64)
+    let a1: branelift_ir.Value = branelift_ir.append_inst_iadd(mut f, b0, c0, x)
+    let a2: branelift_ir.Value = branelift_ir.append_inst_imul(mut f, b0, c1, a1)
+    let a3: branelift_ir.Value = branelift_ir.append_inst_binary(mut f, b0, branelift_ir.Opcode.Band, cm1, a2)
+    let neg1_i: branelift_ir.Inst = branelift_ir.append_inst_with_results(
+        mut f, b0,
+        branelift_ir.InstructionData.Unary { opcode: branelift_ir.Opcode.Ineg, arg: a3 },
+        branelift_ir.I64,
+    )
+    let neg2_i: branelift_ir.Inst = branelift_ir.append_inst_with_results(
+        mut f, b0,
+        branelift_ir.InstructionData.Unary { opcode: branelift_ir.Opcode.Ineg, arg: f.dfg.first_result(neg1_i) },
+        branelift_ir.I64,
+    )
+    let neg2: branelift_ir.Value = f.dfg.first_result(neg2_i)
+
+    // Disjoint alias regions: Heap store does NOT clobber Vmctx load forwarding!
+    let vm_flags: branelift_ir.MemFlags =
+        branelift_ir.MemFlags.trusted().with_alias_region(.Some(.Vmctx))
+    let heap_flags: branelift_ir.MemFlags =
+        branelift_ir.MemFlags.trusted().with_alias_region(.Some(.Heap))
+    branelift_ir.append_inst_store(mut f, b0, vm_flags, neg2, ptr, 0i32)
+    branelift_ir.append_inst_store(mut f, b0, heap_flags, c1, ptr, 8i32)
+    let vm_loaded: branelift_ir.Value =
+        branelift_ir.append_inst_load(mut f, b0, branelift_ir.I64, vm_flags, ptr, 0i32)
+
+    // Constant br_table index -> folds to jump to b_target, removing b_unused!
+    let b_target: branelift_ir.Block = f.dfg.create_block()
+    let b_unused: branelift_ir.Block = f.dfg.create_block()
+    f.layout.append_block(b_target)
+    f.layout.append_block(b_unused)
+    let bc_u: branelift_ir.BlockCall = f.dfg.block_call(b_unused, [])
+    let bc_t: branelift_ir.BlockCall = f.dfg.block_call(b_target, [])
+    let jt: branelift_ir.JumpTable =
+        f.create_jump_table(branelift_ir.JumpTableData.new(bc_u, [bc_u, bc_t]))
+    branelift_ir.append_inst_br_table(mut f, b0, c1, jt)
+    branelift_ir.append_inst_return(mut f, b_target, [vm_loaded])
+    branelift_ir.append_inst_return(mut f, b_unused, [c0])
+
+    assert verifies_ok(f)
+    let flags: branelift_ir.Flags = branelift_ir.Flags.default().with_opt_level(branelift_ir.OptLevel.Speed)
+    let stats: OptStats = try {
+        optimize_function(mut f, flags)?
+    } catch {
+        VerifierErrors => {
+            assert false
+            OptStats.zero()
+        }
+    }
+    assert stats.algebraic_rewrites >= 4u64
+    assert stats.forwarded_loads == 1u64
+    assert stats.branches_folded == 1u64
+    assert stats.unreachable_blocks_removed == 1u64
+    assert !f.layout.is_block_inserted(b_unused)
+    assert f.dfg.resolve_aliases(vm_loaded) == x
+    assert verifies_ok(f)
+}

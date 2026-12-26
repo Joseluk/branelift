@@ -1,0 +1,431 @@
+/// Dominator tree (`DominatorTree`) computed via Cooper-Harvey-Kennedy iterative dominance.
+namespace branelift_opt
+
+/// RPO number spacing matching Cranelift's `STRIDE = 4` (0 reserved for unreachable blocks).
+priv const RPO_STRIDE: u32 = 4u32
+
+/// Per-block metadata inside `DominatorTree`.
+@derive(Copy, Eq, Hash)
+priv struct DomNode {
+    priv rpo_number: u32
+    priv post_number: u32
+    priv idom: branelift_entity.PackedOption<branelift_ir.Block>
+    priv dom_pre_number: u32
+    priv dom_pre_max: u32
+}
+
+/// Returns an unvisited / unreachable `DomNode`.
+@inline
+priv fn empty_dom_node() -> DomNode {
+    DomNode {
+        rpo_number: 0u32,
+        post_number: 0u32,
+        idom: branelift_entity.PackedOption.none<branelift_ir.Block>(),
+        dom_pre_number: 0u32,
+        dom_pre_max: 0u32,
+    }
+}
+
+/// DFS event used during iterative postorder and domtree preorder traversals.
+@derive(Copy, Eq)
+priv enum DfsEvent {
+    Enter(branelift_ir.Block),
+    Exit(branelift_ir.Block),
+}
+
+/// Dominator tree for a single `Function`, computed using Cooper, Harvey, and Kennedy's
+/// "A Simple, Fast Dominance Algorithm" (the classic Cranelift algorithm).
+pub struct DominatorTree {
+    priv nodes: branelift_entity.SecondaryMap<branelift_ir.Block, DomNode>
+    priv postorder: Vec<branelift_ir.Block>
+    priv rpo: Vec<branelift_ir.Block>
+    priv children: Vec<Vec<branelift_ir.Block>>
+    priv empty_children: Vec<branelift_ir.Block>
+    priv valid: bool
+}
+
+/// Allocates a new blank (invalid) `DominatorTree`.
+pub fn DominatorTree.new() -> DominatorTree {
+    DominatorTree {
+        nodes: branelift_entity.SecondaryMap.new<branelift_ir.Block, DomNode>(empty_dom_node()),
+        postorder: Vec.new<branelift_ir.Block>(),
+        rpo: Vec.new<branelift_ir.Block>(),
+        children: Vec.new<Vec<branelift_ir.Block>>(),
+        empty_children: Vec.new<branelift_ir.Block>(),
+        valid: false,
+    }
+}
+
+/// Allocates and computes the `DominatorTree` for `func` given its valid `graph`.
+pub fn DominatorTree.with_function(
+    func: branelift_ir.Function,
+    graph: ControlFlowGraph,
+) -> DominatorTree {
+    let dom: DominatorTree = DominatorTree.new()
+    dom.compute(func, graph)
+    dom
+}
+
+/// Clears all computed dominance information and marks `dom` invalid.
+pub fn DominatorTree.clear(mut dom: DominatorTree) {
+    dom.nodes.clear()
+    dom.postorder.clear()
+    dom.rpo.clear()
+    dom.children.clear()
+    dom.valid = false
+}
+
+/// Returns `true` if `compute()` has been called since the last `clear()`.
+@inline
+pub fn DominatorTree.is_valid(dom: DominatorTree) -> bool {
+    dom.valid
+}
+
+/// Returns `true` if `block` is reachable from the entry block.
+@inline
+pub fn DominatorTree.is_reachable(dom: DominatorTree, block: branelift_ir.Block) -> bool {
+    assert dom.valid
+    dom.nodes.get_cloned(block).rpo_number != 0u32
+}
+
+/// Returns the immediate dominator of `block`, or `.None` for the entry block and unreachable
+/// blocks.
+@inline
+pub fn DominatorTree.idom(
+    dom: DominatorTree,
+    block: branelift_ir.Block,
+) -> Option<branelift_ir.Block> {
+    assert dom.valid
+    dom.nodes.get_cloned(block).idom.expand()
+}
+
+/// Returns the RPO sequence number of `block` (`0` if unreachable, positive stride otherwise).
+@inline
+pub fn DominatorTree.rpo_number(dom: DominatorTree, block: branelift_ir.Block) -> u32 {
+    assert dom.valid
+    dom.nodes.get_cloned(block).rpo_number
+}
+
+/// Borrows the CFG post-order of reachable blocks with zero allocations.
+@inline
+pub fn DominatorTree.cfg_postorder(dom: DominatorTree) -> [branelift_ir.Block] from { dom } {
+    assert dom.valid
+    dom.postorder.view_of()
+}
+
+/// Borrows the CFG reverse post-order (RPO) of reachable blocks with zero allocations.
+@inline
+pub fn DominatorTree.rpo_blocks(dom: DominatorTree) -> [branelift_ir.Block] from { dom } {
+    assert dom.valid
+    dom.rpo.view_of()
+}
+
+/// Borrows the direct children of `block` in the dominator tree (ordered by CFG RPO).
+@inline
+pub fn DominatorTree.domtree_children(
+    dom: DominatorTree,
+    block: branelift_ir.Block,
+) -> [branelift_ir.Block] from { dom } {
+    assert dom.valid
+    let idx: u64 = branelift_entity.EntityRef.index(block)
+    if idx < dom.children.len() {
+        dom.children[idx].view_of()
+    } else {
+        dom.empty_children.view_of()
+    }
+}
+
+/// Returns `true` if `a` dominates `b` in O(1) using dominator-tree DFS preorder intervals.
+///
+/// Every block dominates itself. If `a != b` and either block is unreachable, returns `false`.
+@inline
+pub fn DominatorTree.dominates_block(
+    dom: DominatorTree,
+    a: branelift_ir.Block,
+    b: branelift_ir.Block,
+) -> bool {
+    assert dom.valid
+    if a == b {
+        return true
+    }
+    let na: DomNode = dom.nodes.get_cloned(a)
+    let nb: DomNode = dom.nodes.get_cloned(b)
+    na.dom_pre_number != 0u32
+        && na.dom_pre_number <= nb.dom_pre_number
+        && na.dom_pre_max >= nb.dom_pre_max
+}
+
+/// Returns `true` if `block` dominates `inst` (including when `inst` is inside `block`).
+pub fn DominatorTree.block_dominates_inst(
+    dom: DominatorTree,
+    block: branelift_ir.Block,
+    inst: branelift_ir.Inst,
+    layout: branelift_ir.Layout,
+) -> bool {
+    let .Some(inst_block) = layout.inst_block(inst) else {
+        return false
+    }
+    dom.dominates_block(block, inst_block)
+}
+
+/// Returns `true` if `inst` strictly dominates `block` (its containing block strictly dominates
+/// `block`).
+pub fn DominatorTree.inst_dominates_block(
+    dom: DominatorTree,
+    inst: branelift_ir.Inst,
+    block: branelift_ir.Block,
+    layout: branelift_ir.Layout,
+) -> bool {
+    let .Some(inst_block) = layout.inst_block(inst) else {
+        return false
+    }
+    inst_block != block && dom.dominates_block(inst_block, block)
+}
+
+/// Returns `true` if `a_inst` appears strictly before `b_inst` within the same basic block.
+pub fn inst_precedes_in_block(
+    layout: branelift_ir.Layout,
+    a_inst: branelift_ir.Inst,
+    b_inst: branelift_ir.Inst,
+) -> bool {
+    let cur: Option<branelift_ir.Inst> = layout.next_inst(a_inst)
+    while cur is .Some(i) {
+        if i == b_inst {
+            return true
+        }
+        cur = layout.next_inst(i)
+    }
+    false
+}
+
+/// Returns `true` if `a_inst` dominates `b_inst`.
+///
+/// An instruction dominates itself; within the same block, `a_inst` must appear before or at
+/// `b_inst`. Across different blocks, `block(a_inst)` must dominate `block(b_inst)`.
+pub fn DominatorTree.dominates_inst(
+    dom: DominatorTree,
+    a_inst: branelift_ir.Inst,
+    b_inst: branelift_ir.Inst,
+    layout: branelift_ir.Layout,
+) -> bool {
+    if a_inst == b_inst {
+        return layout.is_inst_inserted(a_inst)
+    }
+    let .Some(block_a) = layout.inst_block(a_inst) else {
+        return false
+    }
+    let .Some(block_b) = layout.inst_block(b_inst) else {
+        return false
+    }
+    if block_a == block_b {
+        inst_precedes_in_block(layout, a_inst, b_inst)
+    } else {
+        dom.dominates_block(block_a, block_b)
+    }
+}
+
+/// Returns `true` if the CFG edge `from -> to` is a retreating edge (both blocks must be
+/// reachable).
+@inline
+pub fn DominatorTree.is_retreating_edge(
+    dom: DominatorTree,
+    from: branelift_ir.Block,
+    to: branelift_ir.Block,
+) -> bool {
+    assert dom.is_reachable(from) && dom.is_reachable(to)
+    dom.nodes.get_cloned(to).post_number >= dom.nodes.get_cloned(from).post_number
+}
+
+/// Computes the lowest common dominator of reachable blocks `a` and `b` using RPO numbers.
+priv fn intersect_dom(
+    nodes: branelift_entity.SecondaryMap<branelift_ir.Block, DomNode>,
+    a_init: branelift_ir.Block,
+    b_init: branelift_ir.Block,
+) -> branelift_ir.Block {
+    let a: branelift_ir.Block = a_init
+    let b: branelift_ir.Block = b_init
+    let rpo_a: u32 = nodes.get_cloned(a).rpo_number
+    let rpo_b: u32 = nodes.get_cloned(b).rpo_number
+    while rpo_a != rpo_b {
+        while rpo_a > rpo_b {
+            let .Some(pa) = nodes.get_cloned(a).idom.expand() else {
+                return a
+            }
+            a = pa
+            rpo_a = nodes.get_cloned(a).rpo_number
+        }
+        while rpo_b > rpo_a {
+            let .Some(pb) = nodes.get_cloned(b).idom.expand() else {
+                return b
+            }
+            b = pb
+            rpo_b = nodes.get_cloned(b).rpo_number
+        }
+    }
+    a
+}
+
+/// Computes the lowest common dominator of two reachable blocks `a` and `b`.
+pub fn DominatorTree.common_dominator(
+    dom: DominatorTree,
+    a: branelift_ir.Block,
+    b: branelift_ir.Block,
+) -> branelift_ir.Block {
+    assert dom.is_reachable(a) && dom.is_reachable(b)
+    intersect_dom(dom.nodes, a, b)
+}
+
+/// Computes the CFG post-order and reverse post-order starting from `entry`.
+priv fn DominatorTree.compute_postorder(
+    mut dom: DominatorTree,
+    func: branelift_ir.Function,
+    entry: branelift_ir.Block,
+) {
+    let visited: branelift_entity.EntitySet<branelift_ir.Block> =
+        branelift_entity.EntitySet.with_capacity<branelift_ir.Block>(func.dfg.num_blocks())
+    let stack: Vec<DfsEvent> = Vec.new<DfsEvent>()
+    stack.push(DfsEvent.Enter(entry))
+
+    while true {
+        let ev: DfsEvent = try { stack.pop()? } catch { std.NotFound => break }
+        match ev {
+            .Enter(block) => {
+                if !visited.insert(block) {
+                    continue
+                }
+                stack.push(DfsEvent.Exit(block))
+                let succs: Vec<branelift_ir.Block> = block_successors(func, block)
+                // Push successors in forward order so the first successor is exited later and
+                // therefore appears earlier in reverse post-order (Cranelift heuristic).
+                for i: u64 in 0..succs.len() {
+                    let s: branelift_ir.Block = succs[i]
+                    if !visited.contains(s) {
+                        stack.push(DfsEvent.Enter(s))
+                    }
+                }
+            }
+            .Exit(block) => {
+                let pnum: u32 = dom.postorder.len().to_u32()
+                dom.postorder.push(block)
+                let cur: DomNode = dom.nodes.get_cloned(block)
+                dom.nodes.set(block, DomNode { post_number: pnum, ..cur })
+            }
+        }
+    }
+
+    let n: u64 = dom.postorder.len()
+    dom.rpo.reserve(n)
+    let rpo_num: u32 = RPO_STRIDE
+    let idx: u64 = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let block: branelift_ir.Block = dom.postorder[idx]
+        dom.rpo.push(block)
+        let cur: DomNode = dom.nodes.get_cloned(block)
+        dom.nodes.set(block, DomNode { rpo_number: rpo_num, ..cur })
+        rpo_num += RPO_STRIDE
+    }
+}
+
+/// Computes `dom_pre_number` and `dom_pre_max` intervals and child adjacency lists.
+priv fn DominatorTree.build_tree_and_preorder(
+    mut dom: DominatorTree,
+    num_blocks: u64,
+    entry: branelift_ir.Block,
+) {
+    dom.children.clear()
+    dom.children.reserve(num_blocks)
+    for _ in 0..num_blocks {
+        dom.children.push(Vec.new<branelift_ir.Block>())
+    }
+    // Insert children in RPO order so `domtree_children` is sorted by RPO.
+    for i: u64 in 1..dom.rpo.len() {
+        let block: branelift_ir.Block = dom.rpo[i]
+        if dom.nodes.get_cloned(block).idom.expand() is .Some(parent) {
+            let pidx: u64 = branelift_entity.EntityRef.index(parent)
+            if pidx < dom.children.len() {
+                dom.children[pidx].push(block)
+            }
+        }
+    }
+
+    let stack: Vec<DfsEvent> = Vec.new<DfsEvent>()
+    stack.push(DfsEvent.Enter(entry))
+    let counter: u32 = 0u32
+    while true {
+        let ev: DfsEvent = try { stack.pop()? } catch { std.NotFound => break }
+        match ev {
+            .Enter(block) => {
+                counter += 1u32
+                let cur: DomNode = dom.nodes.get_cloned(block)
+                dom.nodes.set(block, DomNode { dom_pre_number: counter, ..cur })
+                stack.push(DfsEvent.Exit(block))
+                let idx: u64 = branelift_entity.EntityRef.index(block)
+                if idx < dom.children.len() {
+                    let kids: [branelift_ir.Block] = dom.children[idx].view_of()
+                    let j: u64 = kids.len
+                    while j > 0u64 {
+                        j -= 1u64
+                        stack.push(DfsEvent.Enter(kids[j]))
+                    }
+                }
+            }
+            .Exit(block) => {
+                let cur: DomNode = dom.nodes.get_cloned(block)
+                dom.nodes.set(block, DomNode { dom_pre_max: counter, ..cur })
+            }
+        }
+    }
+}
+
+/// Computes the dominator tree for `func` using `graph` (Cooper-Harvey-Kennedy iterative algorithm).
+pub fn DominatorTree.compute(
+    mut dom: DominatorTree,
+    func: branelift_ir.Function,
+    graph: ControlFlowGraph,
+) {
+    assert graph.is_valid()
+    dom.clear()
+    let num_blocks: u64 = func.dfg.num_blocks()
+    dom.nodes.resize(num_blocks)
+
+    let .Some(entry) = func.layout.entry_block() else {
+        dom.valid = true
+        return
+    }
+
+    dom.compute_postorder(func, entry)
+
+    // Cooper-Harvey-Kennedy fixed-point iteration over RPO (skipping entry block at index 0).
+    let changed: bool = true
+    while changed {
+        changed = false
+        for i: u64 in 1..dom.rpo.len() {
+            let block: branelift_ir.Block = dom.rpo[i]
+            let new_idom: Option<branelift_ir.Block> = .None
+            let preds: [BlockPredecessor] = graph.preds_view(block)
+            for p_idx: u64 in 0..preds.len {
+                let pred: branelift_ir.Block = preds[p_idx].block
+                let pred_node: DomNode = dom.nodes.get_cloned(pred)
+                // Only consider reachable predecessors that already have a computed idom
+                // (or the entry block itself).
+                if pred == entry || pred_node.idom.is_some() {
+                    new_idom = match new_idom {
+                        .None => .Some(pred),
+                        .Some(cur_idom) => .Some(intersect_dom(dom.nodes, cur_idom, pred)),
+                    }
+                }
+            }
+            let cur_node: DomNode = dom.nodes.get_cloned(block)
+            let packed_new: branelift_entity.PackedOption<branelift_ir.Block> =
+                branelift_entity.PackedOption.from_option<branelift_ir.Block>(new_idom)
+            if cur_node.idom != packed_new {
+                dom.nodes.set(block, DomNode { idom: packed_new, ..cur_node })
+                changed = true
+            }
+        }
+    }
+
+    dom.build_tree_and_preorder(num_blocks, entry)
+    dom.valid = true
+}

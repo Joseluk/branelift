@@ -1,0 +1,568 @@
+/// Mid-end cleanup and CFG optimization passes: unreachable code, constant phis, constant branches, and DCE.
+namespace branelift_opt
+
+/// Rewrites every SSA value operand of `inst` to its canonical resolved alias in `dfg`.
+pub fn resolve_inst_aliases(mut dfg: branelift_ir.DataFlowGraph, inst: branelift_ir.Inst) {
+    let data: branelift_ir.InstructionData = dfg.insts.at(inst).to_owned()
+    let updated: branelift_ir.InstructionData = match data {
+        .Unary { opcode, arg } =>
+            branelift_ir.InstructionData.Unary { opcode, arg: dfg.resolve_aliases(arg) },
+        .Binary { opcode, args } =>
+            branelift_ir.InstructionData.Binary { opcode, args: [dfg.resolve_aliases(args[0]), dfg.resolve_aliases(args[1])] },
+        .BinaryImm64 { opcode, arg, imm } =>
+            branelift_ir.InstructionData.BinaryImm64 { opcode, arg: dfg.resolve_aliases(arg), imm },
+        .BinaryImm8 { opcode, arg, imm } =>
+            branelift_ir.InstructionData.BinaryImm8 { opcode, arg: dfg.resolve_aliases(arg), imm },
+        .Ternary { opcode, args } =>
+            branelift_ir.InstructionData.Ternary {
+                opcode,
+                args: [dfg.resolve_aliases(args[0]), dfg.resolve_aliases(args[1]), dfg.resolve_aliases(args[2])],
+            },
+        .TernaryImm8 { opcode, args, imm } =>
+            branelift_ir.InstructionData.TernaryImm8 { opcode, args: [dfg.resolve_aliases(args[0]), dfg.resolve_aliases(args[1])], imm },
+        .IntCompare { opcode, cond, args } =>
+            branelift_ir.InstructionData.IntCompare { opcode, cond, args: [dfg.resolve_aliases(args[0]), dfg.resolve_aliases(args[1])] },
+        .IntCompareImm { opcode, cond, arg, imm } =>
+            branelift_ir.InstructionData.IntCompareImm { opcode, cond, arg: dfg.resolve_aliases(arg), imm },
+        .FloatCompare { opcode, cond, args } =>
+            branelift_ir.InstructionData.FloatCompare { opcode, cond, args: [dfg.resolve_aliases(args[0]), dfg.resolve_aliases(args[1])] },
+        .Load { opcode, flags, arg, offset } =>
+            branelift_ir.InstructionData.Load { opcode, flags, arg: dfg.resolve_aliases(arg), offset },
+        .LoadNoOffset { opcode, flags, arg } =>
+            branelift_ir.InstructionData.LoadNoOffset { opcode, flags, arg: dfg.resolve_aliases(arg) },
+        .Store { opcode, flags, args, offset } =>
+            branelift_ir.InstructionData.Store { opcode, flags, args: [dfg.resolve_aliases(args[0]), dfg.resolve_aliases(args[1])], offset },
+        .StoreNoOffset { opcode, flags, args } =>
+            branelift_ir.InstructionData.StoreNoOffset { opcode, flags, args: [dfg.resolve_aliases(args[0]), dfg.resolve_aliases(args[1])] },
+        .StackStore { opcode, arg, stack_slot, offset } =>
+            branelift_ir.InstructionData.StackStore { opcode, arg: dfg.resolve_aliases(arg), stack_slot, offset },
+        .Brif { opcode, arg, blocks } =>
+            branelift_ir.InstructionData.Brif { opcode, arg: dfg.resolve_aliases(arg), blocks },
+        .BranchTable { opcode, arg, table } =>
+            branelift_ir.InstructionData.BranchTable { opcode, arg: dfg.resolve_aliases(arg), table },
+        .CondTrap { opcode, arg, code } =>
+            branelift_ir.InstructionData.CondTrap { opcode, arg: dfg.resolve_aliases(arg), code },
+        .AtomicRmw { opcode, flags, op, args } =>
+            branelift_ir.InstructionData.AtomicRmw { opcode, flags, op, args: [dfg.resolve_aliases(args[0]), dfg.resolve_aliases(args[1])] },
+        .AtomicCas { opcode, flags, args } =>
+            branelift_ir.InstructionData.AtomicCas {
+                opcode,
+                flags,
+                args: [dfg.resolve_aliases(args[0]), dfg.resolve_aliases(args[1]), dfg.resolve_aliases(args[2])],
+            },
+        .Shuffle { opcode, args, imm } =>
+            branelift_ir.InstructionData.Shuffle { opcode, args: [dfg.resolve_aliases(args[0]), dfg.resolve_aliases(args[1])], imm },
+        .Call { args, .. } | .CallIndirect { args, .. } | .MultiAry { args, .. } => {
+            let n: u64 = args.len(dfg.value_lists)
+            for i: u64 in 0..n {
+                if args.get(i, dfg.value_lists) is .Some(v) {
+                    let r = dfg.resolve_aliases(v)
+                    if r != v {
+                        args.set(i, move r, mut dfg.value_lists)
+                    }
+                }
+            }
+            return
+        }
+        _ => { return }
+    }
+    if updated != data {
+        dfg.replace_inst(inst, updated)
+    }
+}
+
+/// Rewrites all SSA value uses across every inserted instruction and every `BlockCall` in `func`
+/// to their resolved canonical alias targets.
+pub fn resolve_all_aliases(mut func: branelift_ir.Function) {
+    let blocks: Vec<branelift_ir.Block> = func.layout.blocks_vec()
+    for bi: u64 in 0..blocks.len() {
+        let insts: Vec<branelift_ir.Inst> = func.layout.block_insts_vec(blocks[bi])
+        for ii: u64 in 0..insts.len() {
+            resolve_inst_aliases(mut func.dfg, insts[ii])
+        }
+    }
+    let num_bcs: u64 = func.dfg.block_calls.len()
+    for i: u64 in 0..num_bcs {
+        let bc: branelift_ir.BlockCall = branelift_ir.BlockCall.from_u32(i.to_u32())
+        let args: branelift_entity.EntityList<branelift_ir.Value> = func.dfg.block_calls.at(bc).args
+        let n: u64 = args.len(func.dfg.value_lists)
+        for ai: u64 in 0..n {
+            if args.get(ai, func.dfg.value_lists) is .Some(v) {
+                let r = func.dfg.resolve_aliases(v)
+                if r != v {
+                    args.set(ai, move r, mut func.dfg.value_lists)
+                }
+            }
+        }
+    }
+}
+
+/// Removes all basic blocks in `func.layout` that are unreachable according to `domtree`,
+/// updating `graph` in place. Returns the number of removed blocks.
+pub fn eliminate_unreachable_code(
+    mut func: branelift_ir.Function,
+    mut graph: ControlFlowGraph,
+    domtree: DominatorTree,
+) -> u64 {
+    let removed: u64 = 0u64
+    let blocks: Vec<branelift_ir.Block> = func.layout.blocks_vec()
+    for i: u64 in 0..blocks.len() {
+        let block: branelift_ir.Block = blocks[i]
+        if domtree.is_reachable(block) {
+            continue
+        }
+        while func.layout.first_inst(block) is .Some(inst) {
+            func.layout.remove_inst(inst)
+        }
+        if graph.is_valid() {
+            graph.recompute_block(func, block)
+        }
+        func.layout.remove_block(block)
+        removed += 1u64
+    }
+    removed
+}
+
+/// Returns `true` if two `BlockCall`s target the same block with identical resolved arguments.
+priv fn block_calls_equivalent(
+    dfg: branelift_ir.DataFlowGraph,
+    a: branelift_ir.BlockCall,
+    b: branelift_ir.BlockCall,
+) -> bool {
+    if dfg.block_call_target(a) != dfg.block_call_target(b) {
+        return false
+    }
+    let aa: [branelift_ir.Value] = dfg.block_call_args(a)
+    let ba: [branelift_ir.Value] = dfg.block_call_args(b)
+    if aa.len != ba.len {
+        return false
+    }
+    for i: u64 in 0..aa.len {
+        if dfg.resolve_aliases(aa[i]) != dfg.resolve_aliases(ba[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Looks up the constant `i64` value of `v` (resolving aliases) if defined by an inserted `Iconst`.
+priv fn lookup_iconst(func: branelift_ir.Function, v: branelift_ir.Value) -> Option<i64> {
+    let r: branelift_ir.Value = func.dfg.resolve_aliases(v)
+    match func.dfg.values.at(r).to_owned() {
+        .Inst { inst, .. } => {
+            if !func.layout.is_inst_inserted(inst) {
+                return .None
+            }
+            match func.dfg.insts.at(inst).to_owned() {
+                .UnaryImm { opcode: .Iconst, imm } => .Some(imm.as_i64()),
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Folds `brif` and `br_table` on constant conditions/indices into unconditional `jump`
+/// instructions, and simplifies `brif` whose arms target the identical block call.
+/// Returns the number of folded branch/trap instructions.
+pub fn fold_constant_branches(mut func: branelift_ir.Function) -> u64 {
+    let folded: u64 = 0u64
+    let blocks: Vec<branelift_ir.Block> = func.layout.blocks_vec()
+    for bi: u64 in 0..blocks.len() {
+        let block: branelift_ir.Block = blocks[bi]
+        let insts: Vec<branelift_ir.Inst> = func.layout.block_insts_vec(block)
+        for ii: u64 in 0..insts.len() {
+            let inst: branelift_ir.Inst = insts[ii]
+            match func.dfg.insts.at(inst).to_owned() {
+                .CondTrap { opcode, arg, .. } => {
+                    if lookup_iconst(func, arg) is .Some(c) {
+                        let never_traps: bool =
+                            (opcode == branelift_ir.Opcode.Trapz && c != 0i64)
+                            || (opcode == branelift_ir.Opcode.Trapnz && c == 0i64)
+                        if never_traps {
+                            func.dfg.replace_inst(
+                                inst,
+                                branelift_ir.InstructionData.Nullary { opcode: branelift_ir.Opcode.Nop },
+                            )
+                            folded += 1u64
+                        }
+                    }
+                }
+                .Brif { arg, blocks: arms, .. } => {
+                    if lookup_iconst(func, arg) is .Some(c) {
+                        let dest: branelift_ir.BlockCall = if c != 0i64 { arms[0] } else { arms[1] }
+                        func.dfg.replace_inst(
+                            inst,
+                            branelift_ir.InstructionData.Jump {
+                                opcode: branelift_ir.Opcode.Jump,
+                                destination: dest,
+                            },
+                        )
+                        folded += 1u64
+                    } else if block_calls_equivalent(func.dfg, arms[0], arms[1]) {
+                        func.dfg.replace_inst(
+                            inst,
+                            branelift_ir.InstructionData.Jump {
+                                opcode: branelift_ir.Opcode.Jump,
+                                destination: arms[0],
+                            },
+                        )
+                        folded += 1u64
+                    }
+                }
+                .BranchTable { arg, table, .. } => {
+                    if lookup_iconst(func, arg) is .Some(c) && func.jump_tables.is_valid(table) {
+                        let ty: branelift_ir.Type = func.dfg.value_type(arg)
+                        let idx: u64 = branelift_ir.Imm64.new(c)
+                            .zero_extend_from_width(ty.bits())
+                            .as_u64()
+                        let jt = func.jump_tables.at(table)
+                        let dest: branelift_ir.BlockCall = if idx < jt.targets.len() {
+                            jt.targets[idx]
+                        } else {
+                            jt.default_block
+                        }
+                        func.dfg.replace_inst(
+                            inst,
+                            branelift_ir.InstructionData.Jump {
+                                opcode: branelift_ir.Opcode.Jump,
+                                destination: dest,
+                            },
+                        )
+                        folded += 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    folded
+}
+
+/// Abstract lattice element for Cranelift's `remove_constant_phis` forward dataflow analysis.
+@derive(Copy, Eq)
+priv enum PhiLattice {
+    TopNone,
+    One(branelift_ir.Value),
+    BottomMany,
+}
+
+/// Lattice join operator for `PhiLattice`.
+@inline
+priv fn phi_join(a: PhiLattice, b: PhiLattice) -> PhiLattice {
+    match a {
+        .TopNone => b,
+        .BottomMany => .BottomMany,
+        .One(va) => match b {
+            .TopNone => a,
+            .BottomMany => .BottomMany,
+            .One(vb) => if va == vb { a } else { .BottomMany },
+        },
+    }
+}
+
+/// Returns `true` if `val` (resolved) is defined in a block that dominates `target_block`.
+priv fn value_dominates_block(
+    func: branelift_ir.Function,
+    domtree: DominatorTree,
+    val: branelift_ir.Value,
+    target_block: branelift_ir.Block,
+) -> bool {
+    let r: branelift_ir.Value = func.dfg.resolve_aliases(val)
+    match func.dfg.values.at(r).to_owned() {
+        .Param { block, .. } => domtree.dominates_block(block, target_block),
+        .Inst { inst, .. } => match func.layout.inst_block(inst) {
+            .Some(def_b) => domtree.dominates_block(def_b, target_block),
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Collects all `BlockCall` handles emitted by `block`'s terminator instruction.
+priv fn block_terminator_calls(
+    func: branelift_ir.Function,
+    block: branelift_ir.Block,
+) -> Vec<branelift_ir.BlockCall> {
+    let out: Vec<branelift_ir.BlockCall> = Vec.new<branelift_ir.BlockCall>()
+    let .Some(last_i) = func.layout.last_inst(block) else {
+        return out
+    }
+    match func.dfg.insts.at(last_i).to_owned() {
+        .Jump { destination, .. } => {
+            out.push(destination)
+        }
+        .Brif { blocks, .. } => {
+            out.push(blocks[0])
+            out.push(blocks[1])
+        }
+        .BranchTable { table, .. } => {
+            if func.jump_tables.is_valid(table) {
+                let jt = func.jump_tables.at(table)
+                out.push(jt.default_block)
+                let targets: [branelift_ir.BlockCall] = jt.targets.view_of()
+                for i: u64 in 0..targets.len {
+                    out.push(targets[i])
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Replaces non-entry block parameters that receive the exact same SSA value on every incoming
+/// reachable CFG edge with aliases, stripping them from block headers and all incoming
+/// `BlockCall`s. Returns the number of removed parameters.
+pub fn remove_constant_phis(mut func: branelift_ir.Function) -> u64 {
+    let .Some(entry) = func.layout.entry_block() else {
+        return 0u64
+    }
+    let cfg: ControlFlowGraph = ControlFlowGraph.with_function(func)
+    let domtree: DominatorTree = DominatorTree.with_function(func, cfg)
+
+    let group_a: branelift_entity.EntitySet<branelift_ir.Value> =
+        branelift_entity.EntitySet.with_capacity<branelift_ir.Value>(func.dfg.num_values())
+    let abs_vals: branelift_entity.SecondaryMap<branelift_ir.Value, PhiLattice> =
+        branelift_entity.SecondaryMap.new<branelift_ir.Value, PhiLattice>(PhiLattice.TopNone)
+
+    let rpo: Vec<branelift_ir.Block> = domtree.rpo_blocks().to_vec()
+    for i: u64 in 0..rpo.len() {
+        let b: branelift_ir.Block = rpo[i]
+        if b == entry {
+            continue
+        }
+        let params: [branelift_ir.Value] = func.dfg.block_params(b)
+        for pi: u64 in 0..params.len {
+            group_a.insert(params[pi])
+        }
+    }
+    if group_a.is_empty() {
+        return 0u64
+    }
+
+    // Iterative forward dataflow fixed-point over reachable block edges.
+    let changed: bool = true
+    while changed {
+        changed = false
+        for i: u64 in 0..rpo.len() {
+            let calls: Vec<branelift_ir.BlockCall> = block_terminator_calls(func, rpo[i])
+            for ci: u64 in 0..calls.len() {
+                let bc: branelift_ir.BlockCall = calls[ci]
+                let dest: branelift_ir.Block = func.dfg.block_call_target(bc)
+                if dest == entry {
+                    continue
+                }
+                let formals: [branelift_ir.Value] = func.dfg.block_params(dest)
+                let actuals: [branelift_ir.Value] = func.dfg.block_call_args(bc)
+                if formals.len != actuals.len {
+                    continue
+                }
+                for k: u64 in 0..formals.len {
+                    let formal: branelift_ir.Value = formals[k]
+                    let actual: branelift_ir.Value = func.dfg.resolve_aliases(actuals[k])
+                    let incoming: PhiLattice = if group_a.contains(actual) {
+                        abs_vals.get_cloned(actual)
+                    } else {
+                        PhiLattice.One(actual)
+                    }
+                    let old_v: PhiLattice = abs_vals.get_cloned(formal)
+                    let new_v: PhiLattice = phi_join(old_v, incoming)
+                    if new_v != old_v {
+                        abs_vals.set(formal, new_v)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 3: alias constant parameters and record per-block kept parameter masks.
+    let kept_masks: Map<branelift_ir.Block, Vec<bool>> = Map.new<branelift_ir.Block, Vec<bool>>()
+    let removed: u64 = 0u64
+    for i: u64 in 0..rpo.len() {
+        let b: branelift_ir.Block = rpo[i]
+        if b == entry {
+            continue
+        }
+        let params: Vec<branelift_ir.Value> = func.dfg.block_params(b).to_vec()
+        if params.is_empty() {
+            continue
+        }
+        let mask: Vec<bool> = Vec.with_capacity<bool>(params.len())
+        let kept: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(params.len())
+        let any_removed: bool = false
+        for k: u64 in 0..params.len() {
+            let p: branelift_ir.Value = params[k]
+            let can_remove: bool = false
+            if abs_vals.get_cloned(p) is .One(orig) {
+                let resolved_orig: branelift_ir.Value = func.dfg.resolve_aliases(orig)
+                if resolved_orig != p
+                    && func.dfg.value_type(resolved_orig) == func.dfg.value_type(p)
+                    && value_dominates_block(func, domtree, resolved_orig, b) {
+                    func.dfg.change_to_alias(p, resolved_orig)
+                    can_remove = true
+                    any_removed = true
+                    removed += 1u64
+                }
+            }
+            if can_remove {
+                mask.push(false)
+            } else {
+                mask.push(true)
+                kept.push(p)
+            }
+        }
+        if any_removed {
+            let new_list: branelift_entity.EntityList<branelift_ir.Value> =
+                branelift_entity.EntityList.from_slice<branelift_ir.Value>(
+                    mut func.dfg.value_lists,
+                    kept.view_of(),
+                )
+            func.dfg.blocks.update(b) { mut bd =>
+                bd.params = new_list
+            }
+            for ki: u64 in 0..kept.len() {
+                let kv: branelift_ir.Value = kept[ki]
+                let kty: branelift_ir.Type = func.dfg.value_type(kv)
+                func.dfg.values.set(
+                    kv,
+                    branelift_ir.ValueData.Param { ty: kty, num: ki.to_u16(), block: b },
+                )
+            }
+            kept_masks.insert(b, move mask)
+        }
+    }
+
+    if removed > 0u64 {
+        let num_bcs: u64 = func.dfg.block_calls.len()
+        for i: u64 in 0..num_bcs {
+            let bc: branelift_ir.BlockCall = branelift_ir.BlockCall.from_u32(i.to_u32())
+            let dest: branelift_ir.Block = func.dfg.block_call_target(bc)
+            if kept_masks.get_view(dest) is .Some(mask) {
+                let old_args: Vec<branelift_ir.Value> = func.dfg.block_call_args(bc).to_vec()
+                if old_args.len() == mask.len() {
+                    let new_args: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(old_args.len())
+                    for k: u64 in 0..old_args.len() {
+                        if mask[k] {
+                            new_args.push(func.dfg.resolve_aliases(old_args[k]))
+                        }
+                    }
+                    let new_list: branelift_entity.EntityList<branelift_ir.Value> =
+                        branelift_entity.EntityList.from_slice<branelift_ir.Value>(
+                            mut func.dfg.value_lists,
+                            new_args.view_of(),
+                        )
+                    func.dfg.block_calls.set(
+                        bc,
+                        branelift_ir.BlockCallData { block: dest, args: new_list },
+                    )
+                }
+            }
+        }
+        resolve_all_aliases(mut func)
+    }
+
+    removed
+}
+
+/// Returns `true` if `data` has observable side effects and therefore must be kept alive by DCE.
+pub fn inst_has_side_effects(data: branelift_ir.InstructionData) -> bool {
+    let op: branelift_ir.Opcode = data.opcode()
+    if op == branelift_ir.Opcode.Nop || op == branelift_ir.Opcode.StackLoad {
+        return false
+    }
+    match data {
+        .Load { flags, .. } | .LoadNoOffset { flags, .. } => !flags.notrap(),
+        _ => op.has_side_effects(),
+    }
+}
+
+/// Marks the defining instruction of `v` (if any) live and pushes it onto `worklist`.
+priv fn mark_value_live(
+    func: branelift_ir.Function,
+    v: branelift_ir.Value,
+    mut live: branelift_entity.EntitySet<branelift_ir.Inst>,
+    mut worklist: Vec<branelift_ir.Inst>,
+) {
+    let r: branelift_ir.Value = func.dfg.resolve_aliases(v)
+    if func.dfg.values.at(r).to_owned() is .Inst { inst: def_inst, .. } {
+        if func.layout.is_inst_inserted(def_inst) && live.insert(def_inst) {
+            worklist.push(def_inst)
+        }
+    }
+}
+
+/// Removes all pure instructions in `func.layout` whose results are transitively unused.
+/// Returns the number of removed instructions.
+pub fn eliminate_dead_code(mut func: branelift_ir.Function) -> u64 {
+    resolve_all_aliases(mut func)
+
+    let live: branelift_entity.EntitySet<branelift_ir.Inst> =
+        branelift_entity.EntitySet.with_capacity<branelift_ir.Inst>(func.dfg.num_insts())
+    let worklist: Vec<branelift_ir.Inst> = Vec.new<branelift_ir.Inst>()
+
+    func.layout.for_each_block { block =>
+        func.layout.for_each_inst(block) { inst =>
+            let data: branelift_ir.InstructionData = func.dfg.insts.at(inst).to_owned()
+            if inst_has_side_effects(data) && live.insert(inst) {
+                worklist.push(inst)
+            }
+        }
+    }
+
+    while true {
+        let inst: branelift_ir.Inst = try { worklist.pop()? } catch { std.NotFound => break }
+        let data: branelift_ir.InstructionData = func.dfg.insts.at(inst).to_owned()
+        data.for_each_value(func.dfg.value_lists) { v =>
+            mark_value_live(func, v, mut live, mut worklist)
+        }
+        match data {
+            .Jump { destination, .. } => {
+                let args: [branelift_ir.Value] = func.dfg.block_call_args(destination)
+                for i: u64 in 0..args.len {
+                    mark_value_live(func, args[i], mut live, mut worklist)
+                }
+            }
+            .Brif { blocks, .. } => {
+                for arm: u64 in 0..2u64 {
+                    let args: [branelift_ir.Value] = func.dfg.block_call_args(blocks[arm])
+                    for i: u64 in 0..args.len {
+                        mark_value_live(func, args[i], mut live, mut worklist)
+                    }
+                }
+            }
+            .BranchTable { table, .. } => {
+                if func.jump_tables.is_valid(table) {
+                    let jt = func.jump_tables.at(table)
+                    let dargs: [branelift_ir.Value] = func.dfg.block_call_args(jt.default_block)
+                    for i: u64 in 0..dargs.len {
+                        mark_value_live(func, dargs[i], mut live, mut worklist)
+                    }
+                    let targets: [branelift_ir.BlockCall] = jt.targets.view_of()
+                    for t: u64 in 0..targets.len {
+                        let targs: [branelift_ir.Value] = func.dfg.block_call_args(targets[t])
+                        for i: u64 in 0..targs.len {
+                            mark_value_live(func, targs[i], mut live, mut worklist)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let removed: u64 = 0u64
+    let blocks: Vec<branelift_ir.Block> = func.layout.blocks_vec()
+    for bi: u64 in 0..blocks.len() {
+        let insts: Vec<branelift_ir.Inst> = func.layout.block_insts_vec(blocks[bi])
+        for ii: u64 in 0..insts.len() {
+            let inst: branelift_ir.Inst = insts[ii]
+            if !live.contains(inst) {
+                func.layout.remove_inst(inst)
+                removed += 1u64
+            }
+        }
+    }
+    removed
+}

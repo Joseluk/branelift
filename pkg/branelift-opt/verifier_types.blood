@@ -1,0 +1,578 @@
+/// Per-opcode operand and result type checking rules for the Cranelift IR verifier.
+namespace branelift_opt
+
+/// Formats an instruction location string `"instN"`.
+@inline
+pub fn format_inst_loc(inst: branelift_ir.Inst) -> str {
+    std.text.show(inst)
+}
+
+/// Formats a block location string `"blockN"`.
+@inline
+pub fn format_block_loc(block: branelift_ir.Block) -> str {
+    std.text.show(block)
+}
+
+/// Checks that `val` is valid in `dfg.values`, returning `.Some(ty)` or `.None` if out of bounds.
+@inline
+priv fn checked_val_type(dfg: branelift_ir.DataFlowGraph, v: branelift_ir.Value) -> Option<branelift_ir.Type> {
+    if !dfg.values.is_valid(v) {
+        return .None
+    }
+    .Some(dfg.value_type(v))
+}
+
+/// Verifies that an instruction produces `expected` results, reporting an error otherwise.
+priv fn check_result_count(
+    inst: branelift_ir.Inst,
+    op: branelift_ir.Opcode,
+    results: [branelift_ir.Value],
+    expected: u64,
+    mut errors: VerifierErrors,
+) -> bool {
+    if results.len != expected {
+        let msg = std.bytes.Bytes.with_capacity(64u64)
+        msg.push_str(op.name())
+        msg.push_str(" expected ")
+        msg.push_u64(expected)
+        msg.push_str(" result(s), found ")
+        msg.push_u64(results.len)
+        errors.report(format_inst_loc(inst), msg.into_str_lossy())
+        return false
+    }
+    true
+}
+
+/// Reports a type mismatch error at `inst`.
+priv fn report_type_err(inst: branelift_ir.Inst, msg: str, mut errors: VerifierErrors) {
+    errors.report(format_inst_loc(inst), msg.clone())
+}
+
+/// Checks that `v` (if valid) has type equal to `expected`, reporting `msg` on mismatch.
+priv fn check_val_eq(
+    dfg: branelift_ir.DataFlowGraph,
+    inst: branelift_ir.Inst,
+    v: branelift_ir.Value,
+    expected: branelift_ir.Type,
+    msg: str,
+    mut errors: VerifierErrors,
+) {
+    if checked_val_type(dfg, v) is .Some(t) && t != expected {
+        report_type_err(inst, msg, mut errors)
+    }
+}
+
+/// Checks that `v` (if valid) is a scalar integer, reporting `msg` otherwise.
+priv fn check_scalar_int(
+    dfg: branelift_ir.DataFlowGraph,
+    inst: branelift_ir.Inst,
+    v: branelift_ir.Value,
+    msg: str,
+    mut errors: VerifierErrors,
+) {
+    if checked_val_type(dfg, v) is .Some(t) && (!t.is_int() || t.is_vector()) {
+        report_type_err(inst, msg, mut errors)
+    }
+}
+
+/// Verifies type rules for binary integer/bitwise/saturating arithmetic ops (`args[0] == args[1] == res`, int).
+priv fn verify_int_binary(
+    func: branelift_ir.Function,
+    inst: branelift_ir.Inst,
+    op: branelift_ir.Opcode,
+    args: [branelift_ir.Value; 2],
+    results: [branelift_ir.Value],
+    mut errors: VerifierErrors,
+) {
+    let .Some(t0) = checked_val_type(func.dfg, args[0]) else { return }
+    let .Some(t1) = checked_val_type(func.dfg, args[1]) else { return }
+    if !t0.is_int() { report_type_err(inst, "integer binary op requires integer operand 0", mut errors) }
+    if t0 != t1 { report_type_err(inst, "operand type mismatch in integer binary op", mut errors) }
+    if check_result_count(inst, op, results, 1u64, mut errors) {
+        check_val_eq(func.dfg, inst, results[0], t0, "result type mismatch in integer binary op", mut errors)
+    }
+}
+
+/// Verifies type rules for shift and rotate ops (`arg0` int, `arg1` scalar int, `res == arg0`).
+priv fn verify_shift_op(
+    func: branelift_ir.Function,
+    inst: branelift_ir.Inst,
+    op: branelift_ir.Opcode,
+    args: [branelift_ir.Value; 2],
+    results: [branelift_ir.Value],
+    mut errors: VerifierErrors,
+) {
+    let .Some(t0) = checked_val_type(func.dfg, args[0]) else { return }
+    if !t0.is_int() { report_type_err(inst, "shift/rotate value operand must be integer", mut errors) }
+    check_scalar_int(func.dfg, inst, args[1], "shift/rotate amount must be scalar integer", mut errors)
+    if check_result_count(inst, op, results, 1u64, mut errors) {
+        check_val_eq(func.dfg, inst, results[0], t0, "shift/rotate result type must match operand 0", mut errors)
+    }
+}
+
+/// Verifies type rules for binary floating-point ops (`args[0] == args[1] == res`, float).
+priv fn verify_float_binary(
+    func: branelift_ir.Function,
+    inst: branelift_ir.Inst,
+    op: branelift_ir.Opcode,
+    args: [branelift_ir.Value; 2],
+    results: [branelift_ir.Value],
+    mut errors: VerifierErrors,
+) {
+    let .Some(t0) = checked_val_type(func.dfg, args[0]) else { return }
+    let .Some(t1) = checked_val_type(func.dfg, args[1]) else { return }
+    if !t0.is_float() { report_type_err(inst, "floating-point binary op requires float operand 0", mut errors) }
+    if t0 != t1 { report_type_err(inst, "operand type mismatch in floating-point binary op", mut errors) }
+    if check_result_count(inst, op, results, 1u64, mut errors) {
+        check_val_eq(func.dfg, inst, results[0], t0, "result type mismatch in floating-point binary op", mut errors)
+    }
+}
+
+/// Verifies type rules for integer widening/narrowing/conversion unary ops.
+priv fn verify_unary_op(
+    func: branelift_ir.Function,
+    inst: branelift_ir.Inst,
+    op: branelift_ir.Opcode,
+    arg: branelift_ir.Value,
+    results: [branelift_ir.Value],
+    mut errors: VerifierErrors,
+) {
+    let .Some(aty) = checked_val_type(func.dfg, arg) else { return }
+    if op == branelift_ir.Opcode.Isplit {
+        if !aty.is_int() || aty.is_vector() { report_type_err(inst, "isplit requires scalar integer operand", mut errors) }
+        if check_result_count(inst, op, results, 2u64, mut errors) {
+            if aty.half_width() is .Some(half) {
+                check_val_eq(func.dfg, inst, results[0], half, "isplit result 0 must be half width", mut errors)
+                check_val_eq(func.dfg, inst, results[1], half, "isplit result 1 must be half width", mut errors)
+            } else {
+                report_type_err(inst, "isplit operand has no half-width type", mut errors)
+            }
+        }
+        return
+    }
+    if !check_result_count(inst, op, results, 1u64, mut errors) { return }
+    let .Some(rty) = checked_val_type(func.dfg, results[0]) else { return }
+
+    match op {
+        .Ineg | .Iabs | .Bnot | .Clz | .Cls | .Ctz | .Popcnt | .Bitrev | .Bswap => {
+            if !aty.is_int() { report_type_err(inst, "integer unary op requires integer operand", mut errors) }
+            if rty != aty { report_type_err(inst, "integer unary op result must match operand type", mut errors) }
+        }
+        .Sqrt | .Fneg | .Fabs | .Ceil | .Floor | .Trunc | .Nearest => {
+            if !aty.is_float() { report_type_err(inst, "float unary op requires float operand", mut errors) }
+            if rty != aty { report_type_err(inst, "float unary op result must match operand type", mut errors) }
+        }
+        .Uextend | .Sextend => {
+            if !aty.is_int() || aty.is_vector() || !rty.is_int() || rty.is_vector() {
+                report_type_err(inst, "uextend/sextend require scalar integer types", mut errors)
+            } else if rty.bits() <= aty.bits() {
+                report_type_err(inst, "uextend/sextend must strictly widen operand type", mut errors)
+            }
+        }
+        .Ireduce => {
+            if !aty.is_int() || aty.is_vector() || !rty.is_int() || rty.is_vector() {
+                report_type_err(inst, "ireduce requires scalar integer types", mut errors)
+            } else if rty.bits() >= aty.bits() {
+                report_type_err(inst, "ireduce must strictly narrow operand type", mut errors)
+            }
+        }
+        .Fpromote => {
+            if !aty.is_float() || !rty.is_float() || rty.bits() <= aty.bits() {
+                report_type_err(inst, "fpromote must strictly widen float type", mut errors)
+            }
+        }
+        .Fdemote => {
+            if !aty.is_float() || !rty.is_float() || rty.bits() >= aty.bits() {
+                report_type_err(inst, "fdemote must strictly narrow float type", mut errors)
+            }
+        }
+        .FcvtFromUint | .FcvtFromSint => {
+            if !aty.is_int() || !rty.is_float() {
+                report_type_err(inst, "fcvt_from_int requires integer input and float result", mut errors)
+            }
+        }
+        .FcvtToUint | .FcvtToSint | .FcvtToUintSat | .FcvtToSintSat => {
+            if !aty.is_float() || !rty.is_int() {
+                report_type_err(inst, "fcvt_to_int requires float input and integer result", mut errors)
+            }
+        }
+        .Bitcast => {
+            if aty.bits() != rty.bits() {
+                report_type_err(inst, "bitcast operand and result must have equal bit width", mut errors)
+            }
+        }
+        .Bmask => {
+            if !aty.is_int() || !rty.is_int() {
+                report_type_err(inst, "bmask requires integer types", mut errors)
+            }
+        }
+        .Splat => {
+            if !rty.is_vector() || rty.lane_type() != aty {
+                report_type_err(inst, "splat operand must match vector result lane type", mut errors)
+            }
+        }
+        .VanyTrue | .VallTrue => {
+            if !aty.is_vector() || rty != branelift_ir.I8 {
+                report_type_err(inst, "vany_true/vall_true require vector input and i8 result", mut errors)
+            }
+        }
+        .VhighBits => {
+            if !aty.is_vector() || !rty.is_int() || rty.is_vector() {
+                report_type_err(inst, "vhigh_bits requires vector input and scalar int result", mut errors)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Verifies call arguments and result types against `sig`.
+priv fn verify_call_sig(
+    func: branelift_ir.Function,
+    inst: branelift_ir.Inst,
+    sig: branelift_ir.Signature,
+    call_args: [branelift_ir.Value],
+    results: [branelift_ir.Value],
+    is_tail_call: bool,
+    mut errors: VerifierErrors,
+) {
+    let params: [branelift_ir.AbiParam] = sig.params.view_of()
+    if call_args.len != params.len {
+        report_type_err(inst, "call argument count does not match callee signature", mut errors)
+    } else {
+        for i: u64 in 0..params.len {
+            if checked_val_type(func.dfg, call_args[i]) is .Some(aty) {
+                if aty != params[i].value_type {
+                    report_type_err(inst, "call argument type does not match callee signature", mut errors)
+                }
+            }
+        }
+    }
+    let rets: [branelift_ir.AbiParam] = sig.returns.view_of()
+    if is_tail_call {
+        if results.len != 0u64 {
+            report_type_err(inst, "tail call must not produce result values", mut errors)
+        }
+        let fn_rets: [branelift_ir.AbiParam] = func.signature.returns.view_of()
+        if rets.len != fn_rets.len {
+            report_type_err(inst, "tail call return count does not match caller signature", mut errors)
+        } else {
+            for i: u64 in 0..rets.len {
+                if rets[i].value_type != fn_rets[i].value_type {
+                    report_type_err(inst, "tail call return type does not match caller signature", mut errors)
+                }
+            }
+        }
+    } else {
+        if results.len != rets.len {
+            report_type_err(inst, "call result count does not match callee signature", mut errors)
+        } else {
+            for i: u64 in 0..rets.len {
+                if checked_val_type(func.dfg, results[i]) is .Some(rty) {
+                    if rty != rets[i].value_type {
+                        report_type_err(inst, "call result type does not match callee signature", mut errors)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Verifies operand and result type constraints for `inst` in `func`.
+pub fn verify_inst_types(
+    func: branelift_ir.Function,
+    inst: branelift_ir.Inst,
+    mut errors: VerifierErrors,
+) {
+    let data: branelift_ir.InstructionData = func.dfg.insts.at(inst).to_owned()
+    let op: branelift_ir.Opcode = data.opcode()
+    let results: [branelift_ir.Value] = func.dfg.inst_results(inst)
+
+    match data {
+        .Nullary { .. } => {
+            match op {
+                .Nop | .Debugtrap | .Fence => {
+                    let _ = check_result_count(inst, op, results, 0u64, mut errors)
+                }
+                .Null | .GetPinnedReg => {
+                    let _ = check_result_count(inst, op, results, 1u64, mut errors)
+                }
+                _ => {}
+            }
+        }
+        .UnaryImm { .. } => {
+            if check_result_count(inst, op, results, 1u64, mut errors) && op == branelift_ir.Opcode.Iconst {
+                check_scalar_int(func.dfg, inst, results[0], "iconst result must be a scalar integer type", mut errors)
+            }
+        }
+        .UnaryIeee32 { .. } => {
+            if check_result_count(inst, op, results, 1u64, mut errors) {
+                check_val_eq(func.dfg, inst, results[0], branelift_ir.F32, "f32const result must have type f32", mut errors)
+            }
+        }
+        .UnaryIeee64 { .. } => {
+            if check_result_count(inst, op, results, 1u64, mut errors) {
+                check_val_eq(func.dfg, inst, results[0], branelift_ir.F64, "f64const result must have type f64", mut errors)
+            }
+        }
+        .UnaryConst { .. } => {
+            if check_result_count(inst, op, results, 1u64, mut errors) {
+                if checked_val_type(func.dfg, results[0]) is .Some(rty) && !rty.is_vector() {
+                    report_type_err(inst, "vconst result must be a vector type", mut errors)
+                }
+            }
+        }
+        .UnaryGlobalValue { .. } | .FuncAddr { .. } => {
+            if check_result_count(inst, op, results, 1u64, mut errors) {
+                check_scalar_int(func.dfg, inst, results[0], "address instruction result must be scalar integer", mut errors)
+            }
+        }
+        .Unary { arg, .. } => {
+            verify_unary_op(func, inst, op, arg, results, mut errors)
+        }
+        .Binary { args, .. } => {
+            match op {
+                .Iadd | .Isub | .Imul | .Umulhi | .Smulhi | .Udiv | .Sdiv | .Urem | .Srem
+                | .Smin | .Smax | .Umin | .Umax | .Band | .Bor | .Bxor | .BandNot | .BorNot
+                | .BxorNot | .UaddSat | .SaddSat | .UsubSat | .SsubSat => {
+                    verify_int_binary(func, inst, op, args, results, mut errors)
+                }
+                .Ishl | .Ushr | .Sshr | .Rotl | .Rotr => {
+                    verify_shift_op(func, inst, op, args, results, mut errors)
+                }
+                .Fadd | .Fsub | .Fmul | .Fdiv | .Fmin | .Fmax | .Fcopysign => {
+                    verify_float_binary(func, inst, op, args, results, mut errors)
+                }
+                .IaddCout | .UaddOverflow | .SaddOverflow | .UsubOverflow | .SsubOverflow
+                | .UmulOverflow | .SmulOverflow => {
+                    let .Some(t0) = checked_val_type(func.dfg, args[0]) else { return }
+                    let .Some(t1) = checked_val_type(func.dfg, args[1]) else { return }
+                    if !t0.is_int() || t0 != t1 {
+                        report_type_err(inst, "overflow arithmetic requires matching integer operands", mut errors)
+                    }
+                    if check_result_count(inst, op, results, 2u64, mut errors) {
+                        check_val_eq(func.dfg, inst, results[0], t0, "overflow op result 0 must match operand type", mut errors)
+                        check_val_eq(func.dfg, inst, results[1], branelift_ir.I8, "overflow op flag result must be i8", mut errors)
+                    }
+                }
+                .Iconcat => {
+                    let .Some(t0) = checked_val_type(func.dfg, args[0]) else { return }
+                    let .Some(t1) = checked_val_type(func.dfg, args[1]) else { return }
+                    if !t0.is_int() || t0.is_vector() || t0 != t1 {
+                        report_type_err(inst, "iconcat requires matching scalar integer operands", mut errors)
+                    }
+                    if check_result_count(inst, op, results, 1u64, mut errors) {
+                        if t0.double_width() is .Some(dbl) {
+                            check_val_eq(func.dfg, inst, results[0], dbl, "iconcat result must be double width", mut errors)
+                        } else {
+                            report_type_err(inst, "iconcat operand has no double-width type", mut errors)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .BinaryImm64 { arg, .. } => {
+            if checked_val_type(func.dfg, arg) is .Some(aty) {
+                if !aty.is_int() || aty.is_vector() {
+                    report_type_err(inst, "immediate integer op requires scalar integer operand", mut errors)
+                }
+                if check_result_count(inst, op, results, 1u64, mut errors) {
+                    check_val_eq(func.dfg, inst, results[0], aty, "immediate integer op result must match operand type", mut errors)
+                }
+            }
+        }
+        .BinaryImm8 { arg, imm, .. } => {
+            if op == branelift_ir.Opcode.Extractlane && checked_val_type(func.dfg, arg) is .Some(aty) {
+                if !aty.is_vector() {
+                    report_type_err(inst, "extractlane requires vector operand", mut errors)
+                } else if imm.to_u32() >= aty.lane_count() {
+                    report_type_err(inst, "extractlane lane index out of range", mut errors)
+                }
+                if check_result_count(inst, op, results, 1u64, mut errors) {
+                    check_val_eq(func.dfg, inst, results[0], aty.lane_type(), "extractlane result must match vector lane type", mut errors)
+                }
+            }
+        }
+        .Ternary { args, .. } => {
+            let .Some(t0) = checked_val_type(func.dfg, args[0]) else { return }
+            let .Some(t1) = checked_val_type(func.dfg, args[1]) else { return }
+            let .Some(t2) = checked_val_type(func.dfg, args[2]) else { return }
+            if !check_result_count(inst, op, results, 1u64, mut errors) { return }
+            let .Some(rty) = checked_val_type(func.dfg, results[0]) else { return }
+            match op {
+                .Select | .SelectSpectreGuard => {
+                    if !t0.is_int() { report_type_err(inst, "select condition must be integer", mut errors) }
+                    if t1 != t2 || rty != t1 { report_type_err(inst, "select arms and result must have identical types", mut errors) }
+                }
+                .Bitselect => {
+                    if t0 != t1 || t1 != t2 || rty != t0 { report_type_err(inst, "bitselect operands and result must have identical types", mut errors) }
+                }
+                .Fma => {
+                    if !t0.is_float() || t0 != t1 || t1 != t2 || rty != t0 { report_type_err(inst, "fma operands and result must be matching float types", mut errors) }
+                }
+                .IaddCin => {
+                    if !t0.is_int() || t0 != t1 || t2 != branelift_ir.I8 || rty != t0 {
+                        report_type_err(inst, "iadd_cin requires matching ints, i8 carry, and matching result", mut errors)
+                    }
+                }
+                _ => {}
+            }
+        }
+        .TernaryImm8 { args, imm, .. } => {
+            if op == branelift_ir.Opcode.Insertlane {
+                let .Some(t0) = checked_val_type(func.dfg, args[0]) else { return }
+                let .Some(t1) = checked_val_type(func.dfg, args[1]) else { return }
+                if !t0.is_vector() {
+                    report_type_err(inst, "insertlane arg 0 must be vector", mut errors)
+                } else {
+                    if t1 != t0.lane_type() { report_type_err(inst, "insertlane scalar must match vector lane type", mut errors) }
+                    if imm.to_u32() >= t0.lane_count() { report_type_err(inst, "insertlane lane index out of range", mut errors) }
+                }
+                if check_result_count(inst, op, results, 1u64, mut errors) {
+                    check_val_eq(func.dfg, inst, results[0], t0, "insertlane result must match vector type", mut errors)
+                }
+            }
+        }
+        .IntCompare { args, .. } => {
+            let .Some(t0) = checked_val_type(func.dfg, args[0]) else { return }
+            let .Some(t1) = checked_val_type(func.dfg, args[1]) else { return }
+            if !t0.is_int() || t0 != t1 {
+                report_type_err(inst, "icmp requires matching integer operands", mut errors)
+            }
+            if check_result_count(inst, op, results, 1u64, mut errors) {
+                check_val_eq(func.dfg, inst, results[0], t0.as_truthy(), "icmp result must be i8 (or matching vector bool)", mut errors)
+            }
+        }
+        .IntCompareImm { arg, .. } => {
+            check_scalar_int(func.dfg, inst, arg, "icmp_imm requires scalar integer operand", mut errors)
+            if check_result_count(inst, op, results, 1u64, mut errors) {
+                check_val_eq(func.dfg, inst, results[0], branelift_ir.I8, "icmp_imm result must have type i8", mut errors)
+            }
+        }
+        .FloatCompare { args, .. } => {
+            let .Some(t0) = checked_val_type(func.dfg, args[0]) else { return }
+            let .Some(t1) = checked_val_type(func.dfg, args[1]) else { return }
+            if !t0.is_float() || t0 != t1 {
+                report_type_err(inst, "fcmp requires matching float operands", mut errors)
+            }
+            if check_result_count(inst, op, results, 1u64, mut errors) {
+                check_val_eq(func.dfg, inst, results[0], t0.as_truthy(), "fcmp result must be i8 (or matching vector bool)", mut errors)
+            }
+        }
+        .Load { arg, .. } | .LoadNoOffset { arg, .. } => {
+            check_scalar_int(func.dfg, inst, arg, "load address must be scalar integer", mut errors)
+            if check_result_count(inst, op, results, 1u64, mut errors) {
+                if checked_val_type(func.dfg, results[0]) is .Some(rty) {
+                    let min_bits: u32 = match op {
+                        .Uload8 | .Sload8 => 8u32,
+                        .Uload16 | .Sload16 => 16u32,
+                        .Uload32 | .Sload32 => 32u32,
+                        _ => 0u32,
+                    }
+                    if min_bits > 0u32 && (!rty.is_int() || rty.is_vector() || rty.bits() <= min_bits) {
+                        report_type_err(inst, "narrowing load result must be wider scalar integer", mut errors)
+                    }
+                }
+            }
+        }
+        .Store { args, .. } | .StoreNoOffset { args, .. } => {
+            check_scalar_int(func.dfg, inst, args[1], "store address must be scalar integer", mut errors)
+            let _ = check_result_count(inst, op, results, 0u64, mut errors)
+        }
+        .StackLoad { .. } => { let _ = check_result_count(inst, op, results, 1u64, mut errors) }
+        .StackStore { .. } | .Jump { .. } | .Trap { .. } => {
+            let _ = check_result_count(inst, op, results, 0u64, mut errors)
+        }
+        .Brif { arg, .. } => {
+            check_scalar_int(func.dfg, inst, arg, "brif condition must be a scalar integer", mut errors)
+            let _ = check_result_count(inst, op, results, 0u64, mut errors)
+        }
+        .BranchTable { arg, .. } => {
+            check_scalar_int(func.dfg, inst, arg, "br_table index must be a scalar integer", mut errors)
+            let _ = check_result_count(inst, op, results, 0u64, mut errors)
+        }
+        .CondTrap { arg, .. } => {
+            check_scalar_int(func.dfg, inst, arg, "conditional trap condition must be a scalar integer", mut errors)
+            let _ = check_result_count(inst, op, results, 0u64, mut errors)
+        }
+        .Call { func_ref, args, .. } => {
+            if func.dfg.ext_funcs.is_valid(func_ref) {
+                let sig_ref: branelift_ir.SigRef = func.dfg.ext_funcs.at(func_ref).signature
+                if func.dfg.signatures.is_valid(sig_ref) {
+                    let sig = func.dfg.signatures.at(sig_ref)
+                    let arg_slice: [branelift_ir.Value] = args.as_slice(func.dfg.value_lists)
+                    verify_call_sig(func, inst, sig, arg_slice, results, op == branelift_ir.Opcode.ReturnCall, mut errors)
+                }
+            }
+        }
+        .CallIndirect { sig_ref, args, .. } => {
+            if func.dfg.signatures.is_valid(sig_ref) {
+                let sig = func.dfg.signatures.at(sig_ref)
+                let all_args: [branelift_ir.Value] = args.as_slice(func.dfg.value_lists)
+                if all_args.len == 0u64 {
+                    report_type_err(inst, "call_indirect requires callee address operand", mut errors)
+                } else {
+                    if checked_val_type(func.dfg, all_args[0]) is .Some(callee_ty) {
+                        if !callee_ty.is_int() || callee_ty.is_vector() {
+                            report_type_err(inst, "call_indirect callee address must be scalar integer", mut errors)
+                        }
+                    }
+                    verify_call_sig(
+                        func,
+                        inst,
+                        sig,
+                        all_args[1u64..all_args.len],
+                        results,
+                        op == branelift_ir.Opcode.ReturnCallIndirect,
+                        mut errors,
+                    )
+                }
+            }
+        }
+        .MultiAry { args, .. } => {
+            if op == branelift_ir.Opcode.Return {
+                let _ = check_result_count(inst, op, results, 0u64, mut errors)
+                let ret_vals: [branelift_ir.Value] = args.as_slice(func.dfg.value_lists)
+                let expected: [branelift_ir.AbiParam] = func.signature.returns.view_of()
+                if ret_vals.len != expected.len {
+                    report_type_err(inst, "return value count does not match function signature", mut errors)
+                } else {
+                    for i: u64 in 0..expected.len {
+                        if checked_val_type(func.dfg, ret_vals[i]) is .Some(vty) {
+                            if vty != expected[i].value_type {
+                                report_type_err(inst, "return value type does not match function signature", mut errors)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Shuffle { args, .. } => {
+            let .Some(t0) = checked_val_type(func.dfg, args[0]) else { return }
+            let .Some(t1) = checked_val_type(func.dfg, args[1]) else { return }
+            if !t0.is_vector() || t0 != t1 {
+                report_type_err(inst, "shuffle requires matching vector operands", mut errors)
+            }
+            if check_result_count(inst, op, results, 1u64, mut errors) {
+                check_val_eq(func.dfg, inst, results[0], t0, "shuffle result must match operand vector type", mut errors)
+            }
+        }
+        .AtomicRmw { args, .. } => {
+            check_scalar_int(func.dfg, inst, args[0], "atomic_rmw address must be scalar integer", mut errors)
+            if check_result_count(inst, op, results, 1u64, mut errors) {
+                if checked_val_type(func.dfg, args[1]) is .Some(vty) {
+                    check_val_eq(func.dfg, inst, results[0], vty, "atomic_rmw result must match value operand type", mut errors)
+                }
+            }
+        }
+        .AtomicCas { args, .. } => {
+            check_scalar_int(func.dfg, inst, args[0], "atomic_cas address must be scalar integer", mut errors)
+            if check_result_count(inst, op, results, 1u64, mut errors) {
+                if checked_val_type(func.dfg, args[1]) is .Some(t1) {
+                    check_val_eq(func.dfg, inst, args[2], t1, "atomic_cas expected and replacement types must match", mut errors)
+                    check_val_eq(func.dfg, inst, results[0], t1, "atomic_cas result must match operand type", mut errors)
+                }
+            }
+        }
+    }
+}

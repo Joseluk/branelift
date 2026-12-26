@@ -1,0 +1,422 @@
+/// Control flow graph (`ControlFlowGraph`) and Graphviz DOT printer (`print_cfg`).
+namespace branelift_opt
+
+/// A CFG predecessor edge identified by its source `Block` and terminating branch `Inst`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct BlockPredecessor {
+    pub block: branelift_ir.Block
+    pub inst: branelift_ir.Inst
+}
+
+/// Creates a `BlockPredecessor` pairing `block` with its branching `inst`.
+@inline
+pub fn BlockPredecessor.new(block: branelift_ir.Block, inst: branelift_ir.Inst) -> BlockPredecessor {
+    BlockPredecessor { block, inst }
+}
+
+impl Show for BlockPredecessor {
+    fn show(x: Self, mut s: str) {
+        std.Show.show(x.block, mut s)
+        s.push(":")
+        std.Show.show(x.inst, mut s)
+    }
+}
+
+/// Per-block adjacency lists inside `ControlFlowGraph`.
+priv struct CfgNode {
+    priv preds: Vec<BlockPredecessor>
+    priv succs: Vec<branelift_ir.Block>
+}
+
+/// Creates an empty `CfgNode`.
+@inline
+priv fn empty_cfg_node() -> CfgNode {
+    CfgNode {
+        preds: Vec.new<BlockPredecessor>(),
+        succs: Vec.new<branelift_ir.Block>(),
+    }
+}
+
+/// Inserts `item` into sorted deduplicated `xs` ordered by `inst` (then `block`).
+priv fn insert_pred_sorted(mut xs: Vec<BlockPredecessor>, item: BlockPredecessor) {
+    let n: u64 = xs.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let cur: BlockPredecessor = xs[pos]
+        if cur.inst == item.inst {
+            if cur.block != item.block {
+                xs.items.set(pos, item)
+            }
+            return
+        }
+        if cur.inst > item.inst {
+            break
+        }
+        pos += 1u64
+    }
+    xs.push(item)
+    let j: u64 = n
+    while j > pos {
+        xs.items.set(j, xs[j - 1u64])
+        j -= 1u64
+    }
+    xs.items.set(pos, item)
+}
+
+/// Inserts `target` into sorted deduplicated `xs` ordered by `Block` index.
+priv fn insert_succ_sorted(mut xs: Vec<branelift_ir.Block>, target: branelift_ir.Block) {
+    let n: u64 = xs.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let cur: branelift_ir.Block = xs[pos]
+        if cur == target {
+            return
+        }
+        if cur > target {
+            break
+        }
+        pos += 1u64
+    }
+    xs.push(target)
+    let j: u64 = n
+    while j > pos {
+        xs.items.set(j, xs[j - 1u64])
+        j -= 1u64
+    }
+    xs.items.set(pos, target)
+}
+
+/// Removes all predecessors originating from `source_block` in `xs`.
+priv fn remove_preds_from_block(mut xs: Vec<BlockPredecessor>, source_block: branelift_ir.Block) {
+    let write_idx: u64 = 0u64
+    let n: u64 = xs.len()
+    for i: u64 in 0..n {
+        let cur: BlockPredecessor = xs[i]
+        if cur.block != source_block {
+            if write_idx != i {
+                xs.items.set(write_idx, cur)
+            }
+            write_idx += 1u64
+        }
+    }
+    if write_idx < n {
+        xs.truncate(write_idx)
+    }
+}
+
+/// Visits every outgoing CFG successor edge `(inst, dest_block)` of `block` in `func`.
+pub fn visit_block_succs(
+    func: branelift_ir.Function,
+    block: branelift_ir.Block,
+    f: |branelift_ir.Inst, branelift_ir.Block| -> () fails E,
+) fails E {
+    let .Some(inst) = func.layout.last_inst(block) else {
+        return
+    }
+    if !func.dfg.insts.is_valid(inst) {
+        return
+    }
+    match func.dfg.insts.at(inst).to_owned() {
+        .Jump { destination, .. } => {
+            if func.dfg.block_calls.is_valid(destination) {
+                f(inst, func.dfg.block_call_target(destination))?
+            }
+        }
+        .Brif { blocks, .. } => {
+            if func.dfg.block_calls.is_valid(blocks[0]) {
+                f(inst, func.dfg.block_call_target(blocks[0]))?
+            }
+            if func.dfg.block_calls.is_valid(blocks[1]) {
+                f(inst, func.dfg.block_call_target(blocks[1]))?
+            }
+        }
+        .BranchTable { table, .. } => {
+            if func.jump_tables.is_valid(table) {
+                let jt = func.jump_tables.at(table)
+                if func.dfg.block_calls.is_valid(jt.default_block) {
+                    f(inst, func.dfg.block_call_target(jt.default_block))?
+                }
+                let targets: [branelift_ir.BlockCall] = jt.targets.view_of()
+                for i: u64 in 0..targets.len {
+                    let bc: branelift_ir.BlockCall = targets[i]
+                    if func.dfg.block_calls.is_valid(bc) {
+                        f(inst, func.dfg.block_call_target(bc))?
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects the ordered list of successor blocks of `block` from its terminator instruction.
+pub fn block_successors(func: branelift_ir.Function, block: branelift_ir.Block) -> Vec<branelift_ir.Block> {
+    let out: Vec<branelift_ir.Block> = Vec.new<branelift_ir.Block>()
+    visit_block_succs(func, block) { _, dest =>
+        out.push(dest)
+    }
+    out
+}
+
+/// Control Flow Graph storing sorted, deduplicated predecessors and successors for each `Block`.
+pub struct ControlFlowGraph {
+    priv nodes: Vec<CfgNode>
+    priv empty_preds: Vec<BlockPredecessor>
+    priv empty_succs: Vec<branelift_ir.Block>
+    priv valid: bool
+}
+
+/// Allocates a new blank (invalid) `ControlFlowGraph`.
+pub fn ControlFlowGraph.new() -> ControlFlowGraph {
+    ControlFlowGraph {
+        nodes: Vec.new<CfgNode>(),
+        empty_preds: Vec.new<BlockPredecessor>(),
+        empty_succs: Vec.new<branelift_ir.Block>(),
+        valid: false,
+    }
+}
+
+/// Allocates and computes the `ControlFlowGraph` for `func`.
+pub fn ControlFlowGraph.with_function(func: branelift_ir.Function) -> ControlFlowGraph {
+    let cfg: ControlFlowGraph = ControlFlowGraph.new()
+    cfg.compute(func)
+    cfg
+}
+
+/// Clears all edges and marks `graph` invalid.
+pub fn ControlFlowGraph.clear(mut graph: ControlFlowGraph) {
+    graph.nodes.clear()
+    graph.valid = false
+}
+
+/// Ensures `graph.nodes` has storage for at least `count` blocks.
+priv fn ControlFlowGraph.ensure_blocks(mut graph: ControlFlowGraph, count: u64) {
+    let cur: u64 = graph.nodes.len()
+    if count > cur {
+        graph.nodes.reserve(count - cur)
+        for _ in cur..count {
+            graph.nodes.push(empty_cfg_node())
+        }
+    }
+}
+
+/// Adds a directed edge `from -(from_inst)-> to` into `graph`.
+priv fn ControlFlowGraph.add_edge(
+    mut graph: ControlFlowGraph,
+    from: branelift_ir.Block,
+    from_inst: branelift_ir.Inst,
+    to: branelift_ir.Block,
+) {
+    let from_idx: u64 = branelift_entity.EntityRef.index(from)
+    let to_idx: u64 = branelift_entity.EntityRef.index(to)
+    let need: u64 = if from_idx > to_idx { from_idx + 1u64 } else { to_idx + 1u64 }
+    graph.ensure_blocks(need)
+    insert_succ_sorted(mut graph.nodes[from_idx].succs, to)
+    insert_pred_sorted(mut graph.nodes[to_idx].preds, BlockPredecessor.new(from, from_inst))
+}
+
+/// Computes outgoing edges of `block` from `func` and inserts them into `graph`.
+priv fn ControlFlowGraph.compute_block(
+    mut graph: ControlFlowGraph,
+    func: branelift_ir.Function,
+    block: branelift_ir.Block,
+) {
+    visit_block_succs(func, block) { inst, dest =>
+        graph.add_edge(block, inst, dest)
+    }
+}
+
+/// Computes the full `ControlFlowGraph` of `func`, overwriting any prior state.
+pub fn ControlFlowGraph.compute(mut graph: ControlFlowGraph, func: branelift_ir.Function) {
+    graph.clear()
+    graph.ensure_blocks(func.dfg.num_blocks())
+    func.layout.for_each_block { block =>
+        graph.compute_block(func, block)
+    }
+    graph.valid = true
+}
+
+/// Recomputes all outgoing edges from `block` after its terminator changed, keeping incoming
+/// edges to `block` intact.
+pub fn ControlFlowGraph.recompute_block(
+    mut graph: ControlFlowGraph,
+    func: branelift_ir.Function,
+    block: branelift_ir.Block,
+) {
+    assert graph.valid
+    let idx: u64 = branelift_entity.EntityRef.index(block)
+    graph.ensure_blocks(idx + 1u64)
+    let old_succs: Vec<branelift_ir.Block> = graph.nodes[idx].succs.clone()
+    graph.nodes[idx].succs.clear()
+    for i: u64 in 0..old_succs.len() {
+        let succ: branelift_ir.Block = old_succs[i]
+        let sidx: u64 = branelift_entity.EntityRef.index(succ)
+        if sidx < graph.nodes.len() {
+            remove_preds_from_block(mut graph.nodes[sidx].preds, block)
+        }
+    }
+    graph.compute_block(func, block)
+}
+
+/// Returns `true` if `compute()` has been called since the last `clear()`.
+@inline
+pub fn ControlFlowGraph.is_valid(graph: ControlFlowGraph) -> bool {
+    graph.valid
+}
+
+/// Returns the number of block slots stored in `graph`.
+@inline
+pub fn ControlFlowGraph.num_blocks(graph: ControlFlowGraph) -> u64 {
+    graph.nodes.len()
+}
+
+/// Borrows the sorted slice of CFG predecessors of `block` with zero allocations.
+@inline
+pub fn ControlFlowGraph.preds_view(
+    graph: ControlFlowGraph,
+    block: branelift_ir.Block,
+) -> [BlockPredecessor] from { graph } {
+    assert graph.valid
+    let idx: u64 = branelift_entity.EntityRef.index(block)
+    if idx < graph.nodes.len() {
+        graph.nodes[idx].preds.view_of()
+    } else {
+        graph.empty_preds.view_of()
+    }
+}
+
+/// Borrows the sorted slice of CFG successors of `block` with zero allocations.
+@inline
+pub fn ControlFlowGraph.succs_view(
+    graph: ControlFlowGraph,
+    block: branelift_ir.Block,
+) -> [branelift_ir.Block] from { graph } {
+    assert graph.valid
+    let idx: u64 = branelift_entity.EntityRef.index(block)
+    if idx < graph.nodes.len() {
+        graph.nodes[idx].succs.view_of()
+    } else {
+        graph.empty_succs.view_of()
+    }
+}
+
+/// Visits every CFG predecessor of `block` in ascending branch instruction order.
+pub fn ControlFlowGraph.pred_iter(
+    graph: ControlFlowGraph,
+    block: branelift_ir.Block,
+    f: |BlockPredecessor| -> () fails E,
+) fails E {
+    let ps: [BlockPredecessor] = graph.preds_view(block)
+    for i: u64 in 0..ps.len {
+        f(ps[i])?
+    }
+}
+
+/// Visits every CFG successor of `block` in ascending block order.
+pub fn ControlFlowGraph.succ_iter(
+    graph: ControlFlowGraph,
+    block: branelift_ir.Block,
+    f: |branelift_ir.Block| -> () fails E,
+) fails E {
+    let ss: [branelift_ir.Block] = graph.succs_view(block)
+    for i: u64 in 0..ss.len {
+        f(ss[i])?
+    }
+}
+
+/// Writes the terminator instruction summary for a DOT node label.
+priv fn write_dot_terminator(
+    func: branelift_ir.Function,
+    inst: branelift_ir.Inst,
+    mut out: std.bytes.Bytes,
+) {
+    let data = func.dfg.insts.at(inst)
+    out.push_str(data.opcode().name())
+    match data.to_owned() {
+        .Jump { destination, .. } => {
+            out.push_byte(' ')
+            func.dfg.block_call_target(destination).write_into(mut out)
+        }
+        .Brif { arg, blocks, .. } => {
+            out.push_byte(' ')
+            arg.write_into(mut out)
+            out.push_str(", ")
+            func.dfg.block_call_target(blocks[0]).write_into(mut out)
+            out.push_str(", ")
+            func.dfg.block_call_target(blocks[1]).write_into(mut out)
+        }
+        .BranchTable { arg, table, .. } => {
+            out.push_byte(' ')
+            arg.write_into(mut out)
+            out.push_str(", ")
+            table.write_into(mut out)
+        }
+        .Trap { code, .. } => {
+            out.push_byte(' ')
+            code.write_into(mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Writes a Graphviz DOT representation of `func`'s control flow graph directly into `out`.
+pub fn print_cfg_into(func: branelift_ir.Function, mut out: std.bytes.Bytes) {
+    let cfg: ControlFlowGraph = ControlFlowGraph.with_function(func)
+    out.push_str("digraph \"")
+    func.name.write_into(mut out)
+    out.push_str("\" {\n")
+    if func.layout.entry_block() is .Some(entry) {
+        out.push_str("    {rank=min; ")
+        entry.write_into(mut out)
+        out.push_str("}\n")
+    }
+
+    func.layout.for_each_block { block =>
+        out.push_str("    ")
+        block.write_into(mut out)
+        out.push_str(" [shape=record, label=\"{")
+        block.write_into(mut out)
+        let params: [branelift_ir.Value] = func.dfg.block_params(block)
+        if params.len > 0u64 {
+            out.push_byte('(')
+            for i: u64 in 0..params.len {
+                if i > 0u64 {
+                    out.push_str(", ")
+                }
+                params[i].write_into(mut out)
+                out.push_str(": ")
+                func.dfg.value_type(params[i]).write_into(mut out)
+            }
+            out.push_byte(')')
+        }
+        out.push_byte(':')
+        if func.layout.last_inst(block) is .Some(last_i) {
+            out.push_str(" | <")
+            last_i.write_into(mut out)
+            out.push_str("> ")
+            write_dot_terminator(func, last_i, mut out)
+        }
+        out.push_str("}\"]\n")
+    }
+
+    func.layout.for_each_block { block =>
+        let ps: [BlockPredecessor] = cfg.preds_view(block)
+        for i: u64 in 0..ps.len {
+            out.push_str("    ")
+            ps[i].block.write_into(mut out)
+            out.push_byte(':')
+            ps[i].inst.write_into(mut out)
+            out.push_str(" -> ")
+            block.write_into(mut out)
+            out.push_byte('\n')
+        }
+    }
+    out.push_str("}\n")
+}
+
+/// Renders the Graphviz DOT control flow graph of `func` as an owned `str`.
+pub fn print_cfg_dot(func: branelift_ir.Function) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    print_cfg_into(func, mut out)
+    out.into_str_lossy()
+}

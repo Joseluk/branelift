@@ -1,0 +1,13 @@
+/// `branelift-opt`: Cranelift IR verifier, CFG/dominator/loop/alias analyses, and mid-end e-graph/GVN/peephole optimizer.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_opt"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "branelift_entity" }
+        Dep { name: "branelift_bitset" }
+        Dep { name: "branelift_ir" }
+    ]
+    caps: []
+}
