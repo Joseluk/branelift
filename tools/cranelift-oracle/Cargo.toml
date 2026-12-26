@@ -17,7 +17,7 @@ cranelift-interpreter = "0.139.1"
 cranelift-module = "0.139.1"
 cranelift-object = "0.139.1"
 cranelift-reader = "0.139.1"
-object = { version = "0.40.0", features = ["read", "std"] }
+object = { version = "0.41.1", features = ["read", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smallvec = "1"
