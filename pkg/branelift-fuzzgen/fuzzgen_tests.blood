@@ -1,0 +1,229 @@
+/// Differential verification tests for `branelift_fuzzgen` across verifier, printer/reader, optimizer, and interpreter.
+namespace branelift_fuzzgen
+
+/// Generates deterministic typed `DataValue` inputs matching `sig.params` from `seed`.
+priv fn build_typed_inputs(
+    seed: u64,
+    sig: branelift_ir.Signature,
+) -> Vec<branelift_interpreter.DataValue> {
+    let rng: FuzzRng = FuzzRng.from_seed(seed ^ 0x517C_C1B7_2722_0A95u64)
+    let params: [branelift_ir.AbiParam] = sig.params.view_of()
+    let args: Vec<branelift_interpreter.DataValue> =
+        Vec.with_capacity<branelift_interpreter.DataValue>(params.len)
+    for i: u64 in 0..params.len {
+        let ty: branelift_ir.Type = params[i].value_type
+        let dv: branelift_interpreter.DataValue = if ty == branelift_ir.I32 {
+            branelift_interpreter.DataValue.i32(rng.next_interesting_i32())
+        } else if ty == branelift_ir.I64 {
+            branelift_interpreter.DataValue.i64(rng.next_interesting_i64())
+        } else if ty == branelift_ir.F32 {
+            branelift_interpreter.DataValue.f32(rng.next_interesting_f32())
+        } else if ty == branelift_ir.F64 {
+            branelift_interpreter.DataValue.f64(rng.next_interesting_f64())
+        } else {
+            branelift_interpreter.DataValue.i64(rng.next_interesting_i64())
+        }
+        args.push(dv)
+    }
+    args
+}
+
+/// Converts a slice of `i64` inputs into `DataValue.I64` arguments for `branelift_interpreter`.
+priv fn i64_inputs_to_data_values(inputs: [i64]) -> Vec<branelift_interpreter.DataValue> {
+    let out: Vec<branelift_interpreter.DataValue> =
+        Vec.with_capacity<branelift_interpreter.DataValue>(inputs.len)
+    for i: u64 in 0..inputs.len {
+        out.push(branelift_interpreter.DataValue.i64(inputs[i]))
+    }
+    out
+}
+
+/// Executes `func` on `args` with a generous step limit, returning its `ControlFlow`.
+priv fn run_interpreter(
+    func: branelift_ir.Function,
+    args: [branelift_interpreter.DataValue],
+) -> branelift_interpreter.ControlFlow fails { branelift_interpreter.InterpError } {
+    let store: branelift_interpreter.FunctionStore = branelift_interpreter.FunctionStore.new()
+    let interp: branelift_interpreter.Interpreter = branelift_interpreter.Interpreter.new(move store)
+    interp.with_step_limit(200_000u64)
+    interp.call_function(func, args)?
+}
+
+/// Verifies `func`, round-trips it through CLIF print/parse, optimizes a clone, re-verifies,
+/// and asserts bit-identical `DataValue` return values across original, parsed, and optimized IR.
+priv fn check_full_differential_pipeline(
+    func: branelift_ir.Function,
+    args: [branelift_interpreter.DataValue],
+) needs { std.test.Asserts } fails {
+    branelift_opt.VerifierErrors,
+    branelift_reader.ParseError,
+    branelift_interpreter.InterpError,
+} {
+    let flags: branelift_ir.Flags = branelift_ir.Flags.default()
+        .with_opt_level(branelift_ir.OptLevel.Speed)
+
+    // 1. Verify original generated function.
+    branelift_opt.verify_function(func, flags)?
+
+    // 2. Print -> parse roundtrip -> re-verify.
+    let clif_text: str = branelift_ir.write_function(func)
+    let parsed_list: Vec<branelift_ir.Function> = branelift_reader.parse_functions(clif_text)?
+    assert parsed_list.len() == 1u64
+    branelift_opt.verify_function(parsed_list[0u64], flags)?
+
+    // 3. Interpret original function and round-tripped function.
+    let pre_cf: branelift_interpreter.ControlFlow = run_interpreter(func, args)?
+    let rt_cf: branelift_interpreter.ControlFlow = run_interpreter(parsed_list[0u64], args)?
+    assert pre_cf.is_return()
+    assert rt_cf == pre_cf
+
+    // 4. Optimize a fresh clone (via round-tripped IR) -> re-verify -> interpret post-opt.
+    let opt_func: branelift_ir.Function = func.clone()
+    let _ = branelift_opt.optimize_function(mut opt_func, flags)?
+    branelift_opt.verify_function(opt_func, flags)?
+
+    let post_cf: branelift_interpreter.ControlFlow = run_interpreter(opt_func, args)?
+    assert post_cf.is_return()
+    assert post_cf == pre_cf
+}
+
+test "FuzzRng is deterministic and respects range bounds" {
+    let r1: FuzzRng = FuzzRng.from_seed(42u64)
+    let r2: FuzzRng = FuzzRng.from_seed(42u64)
+    let r3: FuzzRng = FuzzRng.from_seed(43u64)
+
+    let same_count: u64 = 0u64
+    let diff_count: u64 = 0u64
+    for _: u64 in 0..64u64 {
+        let a: u64 = r1.next_u64()
+        let b: u64 = r2.next_u64()
+        let c: u64 = r3.next_u64()
+        assert a == b
+        if a == b { same_count = same_count + 1u64 }
+        if a != c { diff_count = diff_count + 1u64 }
+    }
+    assert same_count == 64u64
+    assert diff_count > 60u64
+
+    for _: u64 in 0..100u64 {
+        let v: u64 = r1.next_range(3u64, 17u64)
+        assert v >= 3u64 && v <= 17u64
+        let idx: u64 = r1.pick_index(7u64)
+        assert idx < 7u64
+    }
+    assert r1.next_range(10u64, 5u64) == 10u64
+    assert r1.pick_index(0u64) == 0u64
+    assert r1.pick_index(1u64) == 0u64
+    assert !r1.next_ratio(0u64, 10u64)
+    assert r1.next_ratio(10u64, 10u64)
+}
+
+test "FuzzConfig defaults and fluent builders" {
+    let cfg: FuzzConfig = FuzzConfig.default()
+    assert cfg.max_params == 4u64
+    assert cfg.max_blocks == 6u64
+    assert cfg.max_insts_per_block == 12u64
+    assert cfg.max_stack_slots == 3u64
+    assert cfg.enable_loops
+    assert cfg.enable_floats
+    assert !cfg.enable_traps
+    assert cfg.call_conv == branelift_ir.CallConv.SystemV
+
+    let custom: FuzzConfig = cfg
+        .with_max_params(2u64)
+        .with_max_blocks(8u64)
+        .with_max_insts_per_block(16u64)
+        .with_max_stack_slots(2u64)
+        .with_loops(false)
+        .with_floats(false)
+        .with_traps(true)
+        .with_call_conv(branelift_ir.CallConv.Fast)
+
+    assert custom.max_params == 2u64
+    assert custom.max_blocks == 8u64
+    assert custom.max_insts_per_block == 16u64
+    assert custom.max_stack_slots == 2u64
+    assert !custom.enable_loops
+    assert !custom.enable_floats
+    assert custom.enable_traps
+    assert custom.call_conv == branelift_ir.CallConv.Fast
+}
+
+test "generate_i64_function is deterministic across identical seeds" {
+    let cfg: FuzzConfig = FuzzConfig.default()
+    let tc1: GeneratedTestCase = generate_i64_function(12345u64, cfg)
+    let tc2: GeneratedTestCase = generate_i64_function(12345u64, cfg)
+    assert tc1.inputs == tc2.inputs
+    assert branelift_ir.write_function(tc1.func) == branelift_ir.write_function(tc2.func)
+}
+
+test "100 i64 functions verify, print/parse roundtrip, and match interpreter pre/post opt" {
+    let cfg: FuzzConfig = FuzzConfig.default()
+    let verified_count: u64 = 0u64
+
+    for seed: u64 in 0..100u64 {
+        let tc: GeneratedTestCase = generate_i64_function(seed, cfg)
+        assert tc.func.signature.params.len() <= 4u64
+        assert tc.func.signature.returns.len() == 1u64
+        assert tc.func.signature.returns[0u64].value_type == branelift_ir.I64
+        assert tc.inputs.len() == tc.func.signature.params.len()
+
+        let args: Vec<branelift_interpreter.DataValue> = i64_inputs_to_data_values(tc.inputs.view_of())
+        check_full_differential_pipeline(tc.func, args.view_of())?
+        verified_count = verified_count + 1u64
+    }
+
+    assert verified_count == 100u64
+}
+
+test "50 mixed-type functions verify, roundtrip, optimize, and match interpreter" {
+    let cfg: FuzzConfig = FuzzConfig.default()
+    let verified_count: u64 = 0u64
+
+    for seed: u64 in 0..50u64 {
+        let func: branelift_ir.Function = generate_mixed_function(seed, cfg)
+        let args: Vec<branelift_interpreter.DataValue> = build_typed_inputs(seed, func.signature)
+        check_full_differential_pipeline(func, args.view_of())?
+        verified_count = verified_count + 1u64
+    }
+
+    assert verified_count == 50u64
+}
+
+test "seeded i64 function differential equivalence" (seed: u64) {
+    let cfg: FuzzConfig = FuzzConfig.default()
+    let tc: GeneratedTestCase = generate_i64_function(seed + 1000u64, cfg)
+    let args: Vec<branelift_interpreter.DataValue> = i64_inputs_to_data_values(tc.inputs.view_of())
+    check_full_differential_pipeline(tc.func, args.view_of())?
+}
+
+test "seeded mixed-type function differential equivalence" (seed: u64) {
+    let cfg: FuzzConfig = FuzzConfig.default()
+    let func: branelift_ir.Function = generate_mixed_function(seed + 1000u64, cfg)
+    let args: Vec<branelift_interpreter.DataValue> = build_typed_inputs(seed + 1000u64, func.signature)
+    check_full_differential_pipeline(func, args.view_of())?
+}
+
+test "trapping-enabled config still produces valid roundtrippable IR" {
+    let cfg: FuzzConfig = FuzzConfig.default().with_traps(true)
+    let flags: branelift_ir.Flags = branelift_ir.Flags.default()
+        .with_opt_level(branelift_ir.OptLevel.Speed)
+
+    for seed: u64 in 0..10u64 {
+        let tc: GeneratedTestCase = generate_i64_function(seed + 500u64, cfg)
+        branelift_opt.verify_function(tc.func, flags)?
+        let text: str = branelift_ir.write_function(tc.func)
+        let parsed: Vec<branelift_ir.Function> = branelift_reader.parse_functions(text)?
+        assert parsed.len() == 1u64
+        branelift_opt.verify_function(parsed[0u64], flags)?
+
+        let opt_func: branelift_ir.Function = tc.func.clone()
+        let _ = branelift_opt.optimize_function(mut opt_func, flags)?
+        branelift_opt.verify_function(opt_func, flags)?
+
+        let args: Vec<branelift_interpreter.DataValue> = i64_inputs_to_data_values(tc.inputs.view_of())
+        let pre_cf: branelift_interpreter.ControlFlow = run_interpreter(tc.func, args.view_of())?
+        let post_cf: branelift_interpreter.ControlFlow = run_interpreter(opt_func, args.view_of())?
+        assert pre_cf == post_cf
+    }
+}

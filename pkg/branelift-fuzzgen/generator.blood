@@ -1,0 +1,416 @@
+/// Deterministic Cranelift IR function generator producing verified SSA functions with loops, diamonds, and stack slots.
+namespace branelift_fuzzgen
+
+/// A generated `i64 -> i64` Cranelift IR function paired with deterministic test inputs.
+pub struct GeneratedTestCase {
+    /// The generated Cranelift IR function taking `0..=4` `i64` parameters and returning `i64`.
+    pub func: branelift_ir.Function
+    /// Deterministic `i64` argument values matching `func.signature.params`.
+    pub inputs: Vec<i64>
+}
+
+/// Controls which scalar value types are populated in a generated function's SSA variable pools.
+@derive(Copy, Eq)
+priv enum TypeProfile {
+    /// Integer-focused profile (`i64` ABI with internal `i32` width conversions).
+    I64Abi,
+    /// Mixed-type profile (`i32`, `i64`, and optional `f32`/`f64`).
+    MixedAbi,
+}
+
+/// Picks a random scalar ABI type according to `cfg.enable_floats`.
+priv fn pick_mixed_type(mut rng: FuzzRng, cfg: FuzzConfig) -> branelift_ir.Type {
+    if cfg.enable_floats {
+        let tys: [branelift_ir.Type; 4] = [
+            branelift_ir.I32,
+            branelift_ir.I64,
+            branelift_ir.F32,
+            branelift_ir.F64,
+        ]
+        tys[rng.pick_index(4u64)]
+    } else if rng.next_bool() {
+        branelift_ir.I64
+    } else {
+        branelift_ir.I32
+    }
+}
+
+/// Emits a deterministic constant value of type `ty` into the current block of `b`.
+priv fn emit_initial_const(
+    mut b: branelift_frontend.FunctionBuilder,
+    mut rng: FuzzRng,
+    ty: branelift_ir.Type,
+) -> branelift_ir.Value {
+    if ty == branelift_ir.I32 {
+        b.ins_iconst(branelift_ir.I32, rng.next_interesting_i32().to_i64())
+    } else if ty == branelift_ir.I64 {
+        b.ins_iconst(branelift_ir.I64, rng.next_interesting_i64())
+    } else if ty == branelift_ir.F32 {
+        b.ins_f32const(rng.next_interesting_f32())
+    } else {
+        b.ins_f64const(rng.next_interesting_f64())
+    }
+}
+
+/// Creates the entry block, binds function parameters to SSA variables, initializes scratch
+/// variables and explicit stack slots, and seals the entry block.
+priv fn setup_entry(
+    mut b: branelift_frontend.FunctionBuilder,
+    mut rng: FuzzRng,
+    cfg: FuzzConfig,
+    profile: TypeProfile,
+) -> GenEnv {
+    let entry: branelift_ir.Block = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+
+    let i64_vars: Vec<branelift_frontend.Variable> = Vec.new<branelift_frontend.Variable>()
+    let i32_vars: Vec<branelift_frontend.Variable> = Vec.new<branelift_frontend.Variable>()
+    let f32_vars: Vec<branelift_frontend.Variable> = Vec.new<branelift_frontend.Variable>()
+    let f64_vars: Vec<branelift_frontend.Variable> = Vec.new<branelift_frontend.Variable>()
+
+    // Bind every function parameter to its own SSA variable in the entry block.
+    let param_vals: Vec<branelift_ir.Value> = b.block_params(entry).to_vec()
+    for i: u64 in 0..param_vals.len() {
+        let pval: branelift_ir.Value = param_vals[i]
+        let pty: branelift_ir.Type = b.func.dfg.value_type(pval)
+        let var: branelift_frontend.Variable = b.declare_var(pty)
+        b.def_var(var, pval)
+        if pty == branelift_ir.I64 {
+            i64_vars.push(var)
+        } else if pty == branelift_ir.I32 {
+            i32_vars.push(var)
+        } else if pty == branelift_ir.F32 {
+            f32_vars.push(var)
+        } else if pty == branelift_ir.F64 {
+            f64_vars.push(var)
+        }
+    }
+
+    // Ensure at least 2 variables per active integer type and float type (when enabled).
+    let target_i64: u64 = rng.next_range(2u64, 4u64)
+    while i64_vars.len() < target_i64 {
+        let var: branelift_frontend.Variable = b.declare_var(branelift_ir.I64)
+        let init: branelift_ir.Value = emit_initial_const(mut b, mut rng, branelift_ir.I64)
+        b.def_var(var, init)
+        i64_vars.push(var)
+    }
+
+    let target_i32: u64 = rng.next_range(2u64, 3u64)
+    while i32_vars.len() < target_i32 {
+        let var: branelift_frontend.Variable = b.declare_var(branelift_ir.I32)
+        let init: branelift_ir.Value = emit_initial_const(mut b, mut rng, branelift_ir.I32)
+        b.def_var(var, init)
+        i32_vars.push(var)
+    }
+
+    let want_floats: bool = profile == TypeProfile.MixedAbi && cfg.enable_floats
+    if want_floats {
+        let target_f32: u64 = rng.next_range(2u64, 3u64)
+        while f32_vars.len() < target_f32 {
+            let var: branelift_frontend.Variable = b.declare_var(branelift_ir.F32)
+            let init: branelift_ir.Value = emit_initial_const(mut b, mut rng, branelift_ir.F32)
+            b.def_var(var, init)
+            f32_vars.push(var)
+        }
+        let target_f64: u64 = rng.next_range(2u64, 3u64)
+        while f64_vars.len() < target_f64 {
+            let var: branelift_frontend.Variable = b.declare_var(branelift_ir.F64)
+            let init: branelift_ir.Value = emit_initial_const(mut b, mut rng, branelift_ir.F64)
+            b.def_var(var, init)
+            f64_vars.push(var)
+        }
+    }
+
+    // Allocate and zero-initialize explicit stack slots so every stack_load reads valid bytes.
+    let slots: Vec<SlotInfo> = Vec.new<SlotInfo>()
+    let num_slots: u64 = if cfg.max_stack_slots == 0u64 {
+        0u64
+    } else {
+        rng.next_range(0u64, cfg.max_stack_slots)
+    }
+    for _: u64 in 0..num_slots {
+        let words: u32 = if rng.next_bool() { 2u32 } else { 1u32 }
+        let size: u32 = words * 8u32
+        let slot: branelift_ir.StackSlot = b.create_sized_stack_slot(
+            branelift_ir.StackSlotData.new(branelift_ir.StackSlotKind.ExplicitSlot, size, 3u8),
+        )
+        for w: u32 in 0..words {
+            let init_word: branelift_ir.Value = b.use_var(pick_var(i64_vars.view_of(), mut rng))
+            let _ = b.ins_stack_store(init_word, slot, (w * 8u32).to_i32())
+        }
+        slots.push(SlotInfo { slot, size })
+    }
+
+    let eff_cfg: FuzzConfig = if want_floats {
+        cfg
+    } else {
+        cfg.with_floats(false)
+    }
+
+    GenEnv {
+        cfg: eff_cfg,
+        i64_vars: move i64_vars,
+        i32_vars: move i32_vars,
+        f32_vars: move f32_vars,
+        f64_vars: move f64_vars,
+        slots: move slots,
+    }
+}
+
+/// Emits a structured diamond (`brif -> then / else -> merge`) costing 3 basic blocks,
+/// exercising both SSA variable merging and explicit block parameters.
+priv fn emit_diamond(
+    mut b: branelift_frontend.FunctionBuilder,
+    mut rng: FuzzRng,
+    env: GenEnv,
+    max_insts: u64,
+) {
+    let then_blk: branelift_ir.Block = b.create_block()
+    let else_blk: branelift_ir.Block = b.create_block()
+    let merge_blk: branelift_ir.Block = b.create_block()
+
+    let use_merge_param: bool = !env.i64_vars.is_empty() && rng.next_bool()
+    let merge_param: Option<branelift_ir.Value> = if use_merge_param {
+        .Some(b.append_block_param(merge_blk, branelift_ir.I64))
+    } else {
+        .None
+    }
+
+    let cond: branelift_ir.Value = emit_branch_cond(mut b, mut rng, env)
+    let _ = b.ins_brif(cond, then_blk, [], else_blk, [])
+    b.seal_block(then_blk)
+    b.seal_block(else_blk)
+
+    // Emit then-arm.
+    b.switch_to_block(then_blk)
+    let then_count: u64 = rng.next_range(1u64, max_insts)
+    emit_block_instructions(mut b, mut rng, env, then_count)
+    if use_merge_param {
+        let arg: branelift_ir.Value = b.use_var(pick_var(env.i64_vars.view_of(), mut rng))
+        let _ = b.ins_jump(merge_blk, [arg])
+    } else {
+        let _ = b.ins_jump(merge_blk, [])
+    }
+
+    // Emit else-arm.
+    b.switch_to_block(else_blk)
+    let else_count: u64 = rng.next_range(1u64, max_insts)
+    emit_block_instructions(mut b, mut rng, env, else_count)
+    if use_merge_param {
+        let arg: branelift_ir.Value = b.use_var(pick_var(env.i64_vars.view_of(), mut rng))
+        let _ = b.ins_jump(merge_blk, [arg])
+    } else {
+        let _ = b.ins_jump(merge_blk, [])
+    }
+
+    // Seal and enter merge block.
+    b.seal_block(merge_blk)
+    b.switch_to_block(merge_blk)
+    if merge_param is .Some(mp) {
+        let dst: branelift_frontend.Variable = pick_var(env.i64_vars.view_of(), mut rng)
+        b.def_var(dst, mp)
+    }
+}
+
+/// Emits a fuel-bounded counted loop (`preheader -> header -> body -> header; header -> exit`)
+/// costing 3 basic blocks and guaranteed to execute `1..=16` iterations for every runtime input.
+priv fn emit_counted_loop(
+    mut b: branelift_frontend.FunctionBuilder,
+    mut rng: FuzzRng,
+    env: GenEnv,
+    max_insts: u64,
+) {
+    let header_blk: branelift_ir.Block = b.create_block()
+    let body_blk: branelift_ir.Block = b.create_block()
+    let exit_blk: branelift_ir.Block = b.create_block()
+
+    // Dedicated loop counter variable NOT in `env.i64_vars`, so random body ops cannot corrupt it.
+    let trip_count: i64 = rng.next_range(1u64, 16u64).cast_signed()
+    let fuel_var: branelift_frontend.Variable = b.declare_var(branelift_ir.I64)
+    let init_fuel: branelift_ir.Value = b.ins_iconst(branelift_ir.I64, trip_count)
+    b.def_var(fuel_var, init_fuel)
+    let _ = b.ins_jump(header_blk, [])
+
+    // Loop header: leave unsealed until the backedge from `body_blk` is emitted!
+    b.switch_to_block(header_blk)
+    let cur_fuel: branelift_ir.Value = b.use_var(fuel_var)
+    let zero: branelift_ir.Value = b.ins_iconst(branelift_ir.I64, 0i64)
+    let keep_going: branelift_ir.Value = b.ins_icmp(branelift_ir.IntCC.SignedGreaterThan, cur_fuel, zero)
+    let _ = b.ins_brif(keep_going, body_blk, [], exit_blk, [])
+    b.seal_block(body_blk)
+    b.seal_block(exit_blk)
+
+    // Loop body: mutate arbitrary SSA variables and stack slots, then decrement fuel and loop back.
+    b.switch_to_block(body_blk)
+    let body_count: u64 = rng.next_range(1u64, max_insts)
+    emit_block_instructions(mut b, mut rng, env, body_count)
+    let fuel_now: branelift_ir.Value = b.use_var(fuel_var)
+    let one: branelift_ir.Value = b.ins_iconst(branelift_ir.I64, 1i64)
+    let next_fuel: branelift_ir.Value = b.ins_isub(fuel_now, one)
+    b.def_var(fuel_var, next_fuel)
+    let _ = b.ins_jump(header_blk, [])
+
+    // Seal header now that both preheader and backedge predecessors are registered.
+    b.seal_block(header_blk)
+    b.switch_to_block(exit_blk)
+}
+
+/// Emits a single chained successor block with an explicit block parameter costing 1 basic block.
+priv fn emit_chain_block(
+    mut b: branelift_frontend.FunctionBuilder,
+    mut rng: FuzzRng,
+    env: GenEnv,
+) {
+    let next_blk: branelift_ir.Block = b.create_block()
+    if !env.i64_vars.is_empty() {
+        let param: branelift_ir.Value = b.append_block_param(next_blk, branelift_ir.I64)
+        let arg: branelift_ir.Value = b.use_var(pick_var(env.i64_vars.view_of(), mut rng))
+        let _ = b.ins_jump(next_blk, [arg])
+        b.seal_block(next_blk)
+        b.switch_to_block(next_blk)
+        b.def_var(pick_var(env.i64_vars.view_of(), mut rng), param)
+    } else {
+        let _ = b.ins_jump(next_blk, [])
+        b.seal_block(next_blk)
+        b.switch_to_block(next_blk)
+    }
+}
+
+/// Picks a return value of type `ty` from `env` (or emits a fresh constant if no variable exists).
+priv fn pick_return_value(
+    mut b: branelift_frontend.FunctionBuilder,
+    mut rng: FuzzRng,
+    env: GenEnv,
+    ty: branelift_ir.Type,
+) -> branelift_ir.Value {
+    if ty == branelift_ir.I64 && !env.i64_vars.is_empty() {
+        // Combine two i64 variables occasionally so more values stay live into the return.
+        if env.i64_vars.len() >= 2u64 && rng.next_bool() {
+            let v0: branelift_ir.Value = b.use_var(env.i64_vars[0u64])
+            let v1: branelift_ir.Value = b.use_var(env.i64_vars[rng.next_range(1u64, env.i64_vars.len() - 1u64)])
+            b.ins_bxor(v0, v1)
+        } else {
+            b.use_var(pick_var(env.i64_vars.view_of(), mut rng))
+        }
+    } else if ty == branelift_ir.I32 && !env.i32_vars.is_empty() {
+        b.use_var(pick_var(env.i32_vars.view_of(), mut rng))
+    } else if ty == branelift_ir.F32 && !env.f32_vars.is_empty() {
+        b.use_var(pick_var(env.f32_vars.view_of(), mut rng))
+    } else if ty == branelift_ir.F64 && !env.f64_vars.is_empty() {
+        b.use_var(pick_var(env.f64_vars.view_of(), mut rng))
+    } else {
+        emit_initial_const(mut b, mut rng, ty)
+    }
+}
+
+/// Builds the full CFG, instructions, and return terminator for `func` using `FunctionBuilder`.
+priv fn generate_function_body(
+    move func: branelift_ir.Function,
+    mut rng: FuzzRng,
+    cfg: FuzzConfig,
+    profile: TypeProfile,
+) -> branelift_ir.Function {
+    let b: branelift_frontend.FunctionBuilder = branelift_frontend.FunctionBuilder.new(move func)
+    let env: GenEnv = setup_entry(mut b, mut rng, cfg, profile)
+
+    let max_insts: u64 = if cfg.max_insts_per_block == 0u64 { 1u64 } else { cfg.max_insts_per_block }
+    let entry_count: u64 = rng.next_range(1u64, max_insts)
+    emit_block_instructions(mut b, mut rng, env, entry_count)
+
+    // Entry block accounts for 1 block of `cfg.max_blocks`.
+    let blocks_budget: u64 = if cfg.max_blocks > 1u64 { cfg.max_blocks - 1u64 } else { 0u64 }
+    let remaining: u64 = blocks_budget
+    let loops_emitted: u64 = 0u64
+
+    while remaining > 0u64 {
+        if remaining >= 3u64 {
+            let pick: u64 = rng.pick_index(5u64)
+            if cfg.enable_loops && loops_emitted < 2u64 && pick < 2u64 {
+                emit_counted_loop(mut b, mut rng, env, max_insts)
+                loops_emitted = loops_emitted + 1u64
+                remaining = remaining - 3u64
+            } else if pick < 4u64 {
+                emit_diamond(mut b, mut rng, env, max_insts)
+                remaining = remaining - 3u64
+            } else {
+                emit_chain_block(mut b, mut rng, env)
+                remaining = remaining - 1u64
+            }
+        } else {
+            emit_chain_block(mut b, mut rng, env)
+            remaining = remaining - 1u64
+        }
+
+        let tail_count: u64 = rng.next_range(1u64, max_insts)
+        emit_block_instructions(mut b, mut rng, env, tail_count)
+    }
+
+    // Emit final return values matching `b.func.signature.returns`.
+    let ret_tys: Vec<branelift_ir.Type> = Vec.with_capacity<branelift_ir.Type>(b.func.signature.returns.len())
+    let sig_rets: [branelift_ir.AbiParam] = b.func.signature.returns.view_of()
+    for i: u64 in 0..sig_rets.len {
+        ret_tys.push(sig_rets[i].value_type)
+    }
+    let ret_vals: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(ret_tys.len())
+    for i: u64 in 0..ret_tys.len() {
+        ret_vals.push(pick_return_value(mut b, mut rng, env, ret_tys[i]))
+    }
+
+    let _ = b.ins_return(ret_vals.view_of())
+    b.seal_all_blocks()
+    b.finalize()
+}
+
+/// Generates a deterministic valid Cranelift IR function taking `0..=min(config.max_params, 4)`
+/// `i64` parameters and returning `i64`, together with deterministic `i64` test inputs.
+///
+/// Every generated function can be verified, optimized, printed/parsed, interpreted by
+/// `branelift_interpreter`, and lowered/executed by native x64 JIT backends.
+pub fn generate_i64_function(seed: u64, config: FuzzConfig) -> GeneratedTestCase {
+    let rng: FuzzRng = FuzzRng.from_seed(seed)
+    let cap_params: u64 = if config.max_params > 4u64 { 4u64 } else { config.max_params }
+    let param_count: u64 = rng.next_range(0u64, cap_params)
+
+    let sig: branelift_ir.Signature = branelift_ir.Signature.new(config.call_conv)
+    let inputs: Vec<i64> = Vec.with_capacity<i64>(param_count)
+    for _: u64 in 0..param_count {
+        sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+        inputs.push(rng.next_interesting_i64())
+    }
+    sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+
+    let name: branelift_ir.ExternalName = branelift_ir.ExternalName.user(0u32, seed.to_u32())
+    let func: branelift_ir.Function = branelift_ir.Function.with_name_signature(move name, move sig)
+    let built: branelift_ir.Function = generate_function_body(
+        move func,
+        mut rng,
+        config,
+        TypeProfile.I64Abi,
+    )
+    GeneratedTestCase {
+        func: move built,
+        inputs: move inputs,
+    }
+}
+
+/// Generates a deterministic valid Cranelift IR function with mixed `i32`/`i64`/`f32`/`f64`
+/// parameters and returns, explicit stack slots, structured diamonds, and fuel-bounded loops.
+pub fn generate_mixed_function(seed: u64, config: FuzzConfig) -> branelift_ir.Function {
+    let rng: FuzzRng = FuzzRng.from_seed(seed ^ 0xA5A5_5A5A_1234_5678u64)
+    let param_count: u64 = rng.next_range(0u64, config.max_params)
+    let ret_count: u64 = rng.next_range(1u64, 2u64)
+
+    let sig: branelift_ir.Signature = branelift_ir.Signature.new(config.call_conv)
+    for _: u64 in 0..param_count {
+        sig.params.push(branelift_ir.AbiParam.new(pick_mixed_type(mut rng, config)))
+    }
+    for _: u64 in 0..ret_count {
+        sig.returns.push(branelift_ir.AbiParam.new(pick_mixed_type(mut rng, config)))
+    }
+
+    let name: branelift_ir.ExternalName = branelift_ir.ExternalName.user(1u32, seed.to_u32())
+    let func: branelift_ir.Function = branelift_ir.Function.with_name_signature(move name, move sig)
+    generate_function_body(move func, mut rng, config, TypeProfile.MixedAbi)
+}

@@ -1,0 +1,462 @@
+/// Valid Cranelift IR instruction emitters for integer, floating-point, conversion, and stack ops.
+namespace branelift_fuzzgen
+
+/// Metadata for an allocated and initialized explicit stack slot.
+@derive(Copy, Eq)
+priv struct SlotInfo {
+    priv slot: branelift_ir.StackSlot
+    priv size: u32
+}
+
+/// Active variable pools and stack slots available while emitting instructions into a function.
+priv struct GenEnv {
+    priv cfg: FuzzConfig
+    priv i64_vars: Vec<branelift_frontend.Variable>
+    priv i32_vars: Vec<branelift_frontend.Variable>
+    priv f32_vars: Vec<branelift_frontend.Variable>
+    priv f64_vars: Vec<branelift_frontend.Variable>
+    priv slots: Vec<SlotInfo>
+}
+
+/// Picks a random variable from `vars`.
+@inline
+priv fn pick_var(vars: [branelift_frontend.Variable], mut rng: FuzzRng) -> branelift_frontend.Variable {
+    vars[rng.pick_index(vars.len)]
+}
+
+/// Picks a random `IntCC` from all 10 integer condition codes.
+@inline
+priv fn pick_int_cc(mut rng: FuzzRng) -> branelift_ir.IntCC {
+    let all: [branelift_ir.IntCC; 10] = branelift_ir.IntCC.all()
+    all[rng.pick_index(10u64)]
+}
+
+/// Picks a random `FloatCC` from all 14 floating-point condition codes.
+@inline
+priv fn pick_float_cc(mut rng: FuzzRng) -> branelift_ir.FloatCC {
+    let all: [branelift_ir.FloatCC; 14] = branelift_ir.FloatCC.all()
+    all[rng.pick_index(14u64)]
+}
+
+/// Guards `rhs` so `sdiv`/`srem`/`udiv`/`urem` never trap when `cfg.enable_traps` is `false`.
+///
+/// Clears the sign bit and sets bit 0 so the divisor is always a positive odd integer (`>= 1` and
+/// never `0` or `-1`), preventing both division-by-zero and `INT_MIN / -1` overflow traps.
+priv fn guard_divisor(
+    mut b: branelift_frontend.FunctionBuilder,
+    rhs: branelift_ir.Value,
+    ty: branelift_ir.Type,
+    cfg: FuzzConfig,
+) -> branelift_ir.Value {
+    if cfg.enable_traps {
+        return rhs
+    }
+    let pos_mask: i64 = if ty == branelift_ir.I32 {
+        0x7FFF_FFFFi64
+    } else {
+        0x7FFF_FFFF_FFFF_FFFFi64
+    }
+    let mask_val: branelift_ir.Value = b.ins_iconst(ty, pos_mask)
+    let one_val: branelift_ir.Value = b.ins_iconst(ty, 1i64)
+    let non_neg: branelift_ir.Value = b.ins_band(rhs, mask_val)
+    b.ins_bor(non_neg, one_val)
+}
+
+/// Guards a floating-point divisor against `0.0` (selecting `1.0` instead) to avoid NaN/Inf storms.
+priv fn guard_float_divisor(
+    mut b: branelift_frontend.FunctionBuilder,
+    rhs: branelift_ir.Value,
+    ty: branelift_ir.Type,
+) -> branelift_ir.Value {
+    let (zero, one): (branelift_ir.Value, branelift_ir.Value) = if ty == branelift_ir.F32 {
+        (b.ins_f32const(0.0f32), b.ins_f32const(1.0f32))
+    } else {
+        (b.ins_f64const(0.0f64), b.ins_f64const(1.0f64))
+    }
+    let is_zero: branelift_ir.Value = b.ins_fcmp(branelift_ir.FloatCC.Equal, rhs, zero)
+    b.ins_select(is_zero, one, rhs)
+}
+
+/// Emits one random integer instruction on variables of width `ty` (`I32` or `I64`).
+priv fn emit_int_op(
+    mut b: branelift_frontend.FunctionBuilder,
+    mut rng: FuzzRng,
+    env: GenEnv,
+    ty: branelift_ir.Type,
+) {
+    let vars: [branelift_frontend.Variable] = if ty == branelift_ir.I32 {
+        env.i32_vars.view_of()
+    } else {
+        env.i64_vars.view_of()
+    }
+    if vars.len == 0u64 {
+        return
+    }
+    let lhs: branelift_ir.Value = b.use_var(pick_var(vars, mut rng))
+    let rhs: branelift_ir.Value = b.use_var(pick_var(vars, mut rng))
+    let dst: branelift_frontend.Variable = pick_var(vars, mut rng)
+
+    let kind: u64 = rng.pick_index(31u64)
+    let res: branelift_ir.Value = if kind == 0u64 {
+        b.ins_iadd(lhs, rhs)
+    } else if kind == 1u64 {
+        b.ins_isub(lhs, rhs)
+    } else if kind == 2u64 {
+        b.ins_imul(lhs, rhs)
+    } else if kind == 3u64 {
+        let imm: i64 = if ty == branelift_ir.I32 {
+            rng.next_interesting_i32().to_i64()
+        } else {
+            rng.next_interesting_i64()
+        }
+        b.ins_iadd_imm(lhs, imm)
+    } else if kind == 4u64 {
+        let imm: i64 = if ty == branelift_ir.I32 {
+            rng.next_interesting_i32().to_i64()
+        } else {
+            rng.next_interesting_i64()
+        }
+        b.ins_imul_imm(lhs, imm)
+    } else if kind == 5u64 {
+        b.ins_band(lhs, rhs)
+    } else if kind == 6u64 {
+        b.ins_bor(lhs, rhs)
+    } else if kind == 7u64 {
+        b.ins_bxor(lhs, rhs)
+    } else if kind == 8u64 {
+        b.ins_bnot(lhs)
+    } else if kind == 9u64 {
+        b.ins_ishl(lhs, rhs)
+    } else if kind == 10u64 {
+        b.ins_ushr(lhs, rhs)
+    } else if kind == 11u64 {
+        b.ins_sshr(lhs, rhs)
+    } else if kind == 12u64 {
+        b.ins_rotl(lhs, rhs)
+    } else if kind == 13u64 {
+        b.ins_rotr(lhs, rhs)
+    } else if kind == 14u64 {
+        b.ins_clz(lhs)
+    } else if kind == 15u64 {
+        b.ins_ctz(lhs)
+    } else if kind == 16u64 {
+        b.ins_popcnt(lhs)
+    } else if kind == 17u64 {
+        b.ins_bswap(lhs)
+    } else if kind == 18u64 {
+        b.ins_bitrev(lhs)
+    } else if kind == 19u64 {
+        b.ins_smin(lhs, rhs)
+    } else if kind == 20u64 {
+        b.ins_smax(lhs, rhs)
+    } else if kind == 21u64 {
+        b.ins_umin(lhs, rhs)
+    } else if kind == 22u64 {
+        b.ins_umax(lhs, rhs)
+    } else if kind == 23u64 {
+        b.ins_iabs(lhs)
+    } else if kind == 24u64 {
+        b.ins_ineg(lhs)
+    } else if kind == 25u64 {
+        let safe_rhs: branelift_ir.Value = guard_divisor(mut b, rhs, ty, env.cfg)
+        b.ins_sdiv(lhs, safe_rhs)
+    } else if kind == 26u64 {
+        let safe_rhs: branelift_ir.Value = guard_divisor(mut b, rhs, ty, env.cfg)
+        b.ins_udiv(lhs, safe_rhs)
+    } else if kind == 27u64 {
+        let safe_rhs: branelift_ir.Value = guard_divisor(mut b, rhs, ty, env.cfg)
+        b.ins_srem(lhs, safe_rhs)
+    } else if kind == 28u64 {
+        let safe_rhs: branelift_ir.Value = guard_divisor(mut b, rhs, ty, env.cfg)
+        b.ins_urem(lhs, safe_rhs)
+    } else if kind == 29u64 {
+        let cc: branelift_ir.IntCC = pick_int_cc(mut rng)
+        let cond: branelift_ir.Value = if rng.next_bool() {
+            b.ins_icmp(cc, lhs, rhs)
+        } else {
+            let imm: i64 = rng.next_range(0u64, 32u64).cast_signed() - 16i64
+            b.ins_icmp_imm(cc, lhs, imm)
+        }
+        let alt: branelift_ir.Value = b.use_var(pick_var(vars, mut rng))
+        b.ins_select(cond, lhs, alt)
+    } else {
+        let imm: i64 = if ty == branelift_ir.I32 {
+            rng.next_interesting_i32().to_i64()
+        } else {
+            rng.next_interesting_i64()
+        }
+        b.ins_iconst(ty, imm)
+    }
+    b.def_var(dst, res)
+}
+
+/// Emits an integer width conversion (`ireduce`, `uextend`, `sextend`) between `i8`/`i32`/`i64`.
+priv fn emit_int_conversion(
+    mut b: branelift_frontend.FunctionBuilder,
+    mut rng: FuzzRng,
+    env: GenEnv,
+) {
+    let has_i32: bool = !env.i32_vars.is_empty()
+    let has_i64: bool = !env.i64_vars.is_empty()
+    if !has_i32 && !has_i64 {
+        return
+    }
+    if has_i32 && has_i64 {
+        let choice: u64 = rng.pick_index(5u64)
+        if choice == 0u64 {
+            let src: branelift_ir.Value = b.use_var(pick_var(env.i64_vars.view_of(), mut rng))
+            let dst: branelift_frontend.Variable = pick_var(env.i32_vars.view_of(), mut rng)
+            let narrowed: branelift_ir.Value = b.ins_ireduce(branelift_ir.I32, src)
+            b.def_var(dst, narrowed)
+        } else if choice == 1u64 {
+            let src: branelift_ir.Value = b.use_var(pick_var(env.i32_vars.view_of(), mut rng))
+            let dst: branelift_frontend.Variable = pick_var(env.i64_vars.view_of(), mut rng)
+            let widened: branelift_ir.Value = b.ins_uextend(branelift_ir.I64, src)
+            b.def_var(dst, widened)
+        } else if choice == 2u64 {
+            let src: branelift_ir.Value = b.use_var(pick_var(env.i32_vars.view_of(), mut rng))
+            let dst: branelift_frontend.Variable = pick_var(env.i64_vars.view_of(), mut rng)
+            let widened: branelift_ir.Value = b.ins_sextend(branelift_ir.I64, src)
+            b.def_var(dst, widened)
+        } else if choice == 3u64 {
+            let lhs: branelift_ir.Value = b.use_var(pick_var(env.i64_vars.view_of(), mut rng))
+            let rhs: branelift_ir.Value = b.use_var(pick_var(env.i64_vars.view_of(), mut rng))
+            let cmp: branelift_ir.Value = b.ins_icmp(pick_int_cc(mut rng), lhs, rhs)
+            let dst: branelift_frontend.Variable = pick_var(env.i64_vars.view_of(), mut rng)
+            let ext: branelift_ir.Value = if rng.next_bool() {
+                b.ins_uextend(branelift_ir.I64, cmp)
+            } else {
+                b.ins_sextend(branelift_ir.I64, cmp)
+            }
+            b.def_var(dst, ext)
+        } else {
+            let lhs: branelift_ir.Value = b.use_var(pick_var(env.i32_vars.view_of(), mut rng))
+            let rhs: branelift_ir.Value = b.use_var(pick_var(env.i32_vars.view_of(), mut rng))
+            let cmp: branelift_ir.Value = b.ins_icmp(pick_int_cc(mut rng), lhs, rhs)
+            let dst: branelift_frontend.Variable = pick_var(env.i32_vars.view_of(), mut rng)
+            let ext: branelift_ir.Value = if rng.next_bool() {
+                b.ins_uextend(branelift_ir.I32, cmp)
+            } else {
+                b.ins_sextend(branelift_ir.I32, cmp)
+            }
+            b.def_var(dst, ext)
+        }
+    } else if has_i64 {
+        let lhs: branelift_ir.Value = b.use_var(pick_var(env.i64_vars.view_of(), mut rng))
+        let rhs: branelift_ir.Value = b.use_var(pick_var(env.i64_vars.view_of(), mut rng))
+        let cmp: branelift_ir.Value = b.ins_icmp(pick_int_cc(mut rng), lhs, rhs)
+        let dst: branelift_frontend.Variable = pick_var(env.i64_vars.view_of(), mut rng)
+        let ext: branelift_ir.Value = if rng.next_bool() {
+            b.ins_uextend(branelift_ir.I64, cmp)
+        } else {
+            b.ins_sextend(branelift_ir.I64, cmp)
+        }
+        b.def_var(dst, ext)
+    } else {
+        let lhs: branelift_ir.Value = b.use_var(pick_var(env.i32_vars.view_of(), mut rng))
+        let rhs: branelift_ir.Value = b.use_var(pick_var(env.i32_vars.view_of(), mut rng))
+        let cmp: branelift_ir.Value = b.ins_icmp(pick_int_cc(mut rng), lhs, rhs)
+        let dst: branelift_frontend.Variable = pick_var(env.i32_vars.view_of(), mut rng)
+        let ext: branelift_ir.Value = if rng.next_bool() {
+            b.ins_uextend(branelift_ir.I32, cmp)
+        } else {
+            b.ins_sextend(branelift_ir.I32, cmp)
+        }
+        b.def_var(dst, ext)
+    }
+}
+
+/// Emits one random floating-point arithmetic, comparison, conversion, or constant instruction.
+priv fn emit_float_op(
+    mut b: branelift_frontend.FunctionBuilder,
+    mut rng: FuzzRng,
+    env: GenEnv,
+) {
+    let has_f32: bool = !env.f32_vars.is_empty()
+    let has_f64: bool = !env.f64_vars.is_empty()
+    if !has_f32 && !has_f64 {
+        return
+    }
+    let use_f32: bool = if has_f32 && has_f64 { rng.next_bool() } else { has_f32 }
+    let ty: branelift_ir.Type = if use_f32 { branelift_ir.F32 } else { branelift_ir.F64 }
+    let vars: [branelift_frontend.Variable] = if use_f32 {
+        env.f32_vars.view_of()
+    } else {
+        env.f64_vars.view_of()
+    }
+
+    let lhs: branelift_ir.Value = b.use_var(pick_var(vars, mut rng))
+    let rhs: branelift_ir.Value = b.use_var(pick_var(vars, mut rng))
+    let dst: branelift_frontend.Variable = pick_var(vars, mut rng)
+
+    let kind: u64 = rng.pick_index(15u64)
+    if kind == 0u64 {
+        b.def_var(dst, b.ins_fadd(lhs, rhs))
+    } else if kind == 1u64 {
+        b.def_var(dst, b.ins_fsub(lhs, rhs))
+    } else if kind == 2u64 {
+        b.def_var(dst, b.ins_fmul(lhs, rhs))
+    } else if kind == 3u64 {
+        let safe_rhs: branelift_ir.Value = guard_float_divisor(mut b, rhs, ty)
+        b.def_var(dst, b.ins_fdiv(lhs, safe_rhs))
+    } else if kind == 4u64 {
+        b.def_var(dst, b.ins_fmin(lhs, rhs))
+    } else if kind == 5u64 {
+        b.def_var(dst, b.ins_fmax(lhs, rhs))
+    } else if kind == 6u64 {
+        b.def_var(dst, b.ins_fneg(lhs))
+    } else if kind == 7u64 {
+        b.def_var(dst, b.ins_fabs(lhs))
+    } else if kind == 8u64 {
+        let non_neg: branelift_ir.Value = b.ins_fabs(lhs)
+        b.def_var(dst, b.ins_fsqrt(non_neg))
+    } else if kind == 9u64 {
+        let cc: branelift_ir.FloatCC = pick_float_cc(mut rng)
+        let cond: branelift_ir.Value = b.ins_fcmp(cc, lhs, rhs)
+        let alt: branelift_ir.Value = b.use_var(pick_var(vars, mut rng))
+        b.def_var(dst, b.ins_select(cond, lhs, alt))
+    } else if kind == 10u64 {
+        let val: branelift_ir.Value = if use_f32 {
+            b.ins_f32const(rng.next_interesting_f32())
+        } else {
+            b.ins_f64const(rng.next_interesting_f64())
+        }
+        b.def_var(dst, val)
+    } else if kind == 11u64 && has_f32 && has_f64 {
+        if use_f32 {
+            let promoted: branelift_ir.Value = b.ins_fpromote(branelift_ir.F64, lhs)
+            b.def_var(pick_var(env.f64_vars.view_of(), mut rng), promoted)
+        } else {
+            let demoted: branelift_ir.Value = b.ins_fdemote(branelift_ir.F32, lhs)
+            b.def_var(pick_var(env.f32_vars.view_of(), mut rng), demoted)
+        }
+    } else if kind == 12u64 && (!env.i32_vars.is_empty() || !env.i64_vars.is_empty()) {
+        let src: branelift_ir.Value = if !env.i32_vars.is_empty() && (env.i64_vars.is_empty() || rng.next_bool()) {
+            b.use_var(pick_var(env.i32_vars.view_of(), mut rng))
+        } else {
+            b.use_var(pick_var(env.i64_vars.view_of(), mut rng))
+        }
+        let converted: branelift_ir.Value = if rng.next_bool() {
+            b.ins_fcvt_from_sint(ty, src)
+        } else {
+            b.ins_fcvt_from_uint(ty, src)
+        }
+        b.def_var(dst, converted)
+    } else if kind == 13u64 && !env.i64_vars.is_empty() {
+        let cc: branelift_ir.FloatCC = pick_float_cc(mut rng)
+        let cmp: branelift_ir.Value = b.ins_fcmp(cc, lhs, rhs)
+        let ext: branelift_ir.Value = b.ins_uextend(branelift_ir.I64, cmp)
+        b.def_var(pick_var(env.i64_vars.view_of(), mut rng), ext)
+    } else if env.cfg.enable_traps && !env.i32_vars.is_empty() {
+        let cvt: branelift_ir.Value = if rng.next_bool() {
+            b.ins_fcvt_to_sint(branelift_ir.I32, lhs)
+        } else {
+            b.ins_fcvt_to_uint(branelift_ir.I32, lhs)
+        }
+        b.def_var(pick_var(env.i32_vars.view_of(), mut rng), cvt)
+    } else {
+        b.def_var(dst, b.ins_fadd(lhs, rhs))
+    }
+}
+
+/// Emits a valid, aligned, in-bounds `stack_store` or `stack_load` targeting one of `env.slots`.
+priv fn emit_stack_op(
+    mut b: branelift_frontend.FunctionBuilder,
+    mut rng: FuzzRng,
+    env: GenEnv,
+) {
+    if env.slots.is_empty() {
+        return
+    }
+    let info: SlotInfo = env.slots[rng.pick_index(env.slots.len())]
+
+    // Pick a type that fits in this slot and has variables in `env`.
+    let candidates: Vec<branelift_ir.Type> = Vec.with_capacity<branelift_ir.Type>(4u64)
+    if !env.i64_vars.is_empty() && info.size >= 8u32 { candidates.push(branelift_ir.I64) }
+    if !env.i32_vars.is_empty() && info.size >= 4u32 { candidates.push(branelift_ir.I32) }
+    if !env.f64_vars.is_empty() && info.size >= 8u32 { candidates.push(branelift_ir.F64) }
+    if !env.f32_vars.is_empty() && info.size >= 4u32 { candidates.push(branelift_ir.F32) }
+    if candidates.is_empty() {
+        return
+    }
+
+    let ty: branelift_ir.Type = candidates[rng.pick_index(candidates.len())]
+    let elem_bytes: u32 = ty.bytes()
+    let lanes: u64 = (info.size / elem_bytes).to_u64()
+    let offset: i32 = (rng.pick_index(lanes) * elem_bytes.to_u64()).to_i32()
+
+    let vars: [branelift_frontend.Variable] = if ty == branelift_ir.I64 {
+        env.i64_vars.view_of()
+    } else if ty == branelift_ir.I32 {
+        env.i32_vars.view_of()
+    } else if ty == branelift_ir.F64 {
+        env.f64_vars.view_of()
+    } else {
+        env.f32_vars.view_of()
+    }
+
+    if rng.next_bool() {
+        let val: branelift_ir.Value = b.use_var(pick_var(vars, mut rng))
+        let _ = b.ins_stack_store(val, info.slot, offset)
+    } else {
+        let loaded: branelift_ir.Value = b.ins_stack_load(ty, info.slot, offset)
+        b.def_var(pick_var(vars, mut rng), loaded)
+    }
+}
+
+/// Emits `count` random valid instructions into the current block of `b`.
+priv fn emit_block_instructions(
+    mut b: branelift_frontend.FunctionBuilder,
+    mut rng: FuzzRng,
+    env: GenEnv,
+    count: u64,
+) {
+    let has_i64: bool = !env.i64_vars.is_empty()
+    let has_i32: bool = !env.i32_vars.is_empty()
+    let has_floats: bool = env.cfg.enable_floats && (!env.f32_vars.is_empty() || !env.f64_vars.is_empty())
+    let has_slots: bool = !env.slots.is_empty()
+
+    for _: u64 in 0..count {
+        let roll: u64 = rng.pick_index(12u64)
+        if roll < 2u64 && has_slots {
+            emit_stack_op(mut b, mut rng, env)
+        } else if roll < 5u64 && has_floats {
+            emit_float_op(mut b, mut rng, env)
+        } else if roll < 7u64 {
+            emit_int_conversion(mut b, mut rng, env)
+        } else if has_i32 && (!has_i64 || rng.next_bool()) {
+            emit_int_op(mut b, mut rng, env, branelift_ir.I32)
+        } else if has_i64 {
+            emit_int_op(mut b, mut rng, env, branelift_ir.I64)
+        } else if has_floats {
+            emit_float_op(mut b, mut rng, env)
+        }
+    }
+}
+
+/// Emits an `i8` boolean branch condition (`icmp` or `fcmp`) in the current block.
+priv fn emit_branch_cond(
+    mut b: branelift_frontend.FunctionBuilder,
+    mut rng: FuzzRng,
+    env: GenEnv,
+) -> branelift_ir.Value {
+    let has_floats: bool = env.cfg.enable_floats && (!env.f32_vars.is_empty() || !env.f64_vars.is_empty())
+    if has_floats && rng.pick_index(4u64) == 0u64 {
+        let vars: [branelift_frontend.Variable] = if !env.f64_vars.is_empty() && (env.f32_vars.is_empty() || rng.next_bool()) {
+            env.f64_vars.view_of()
+        } else {
+            env.f32_vars.view_of()
+        }
+        let lhs: branelift_ir.Value = b.use_var(pick_var(vars, mut rng))
+        let rhs: branelift_ir.Value = b.use_var(pick_var(vars, mut rng))
+        return b.ins_fcmp(pick_float_cc(mut rng), lhs, rhs)
+    }
+    let vars: [branelift_frontend.Variable] = if !env.i64_vars.is_empty() && (env.i32_vars.is_empty() || rng.next_bool()) {
+        env.i64_vars.view_of()
+    } else {
+        env.i32_vars.view_of()
+    }
+    let lhs: branelift_ir.Value = b.use_var(pick_var(vars, mut rng))
+    let rhs: branelift_ir.Value = b.use_var(pick_var(vars, mut rng))
+    b.ins_icmp(pick_int_cc(mut rng), lhs, rhs)
+}

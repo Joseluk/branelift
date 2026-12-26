@@ -1,0 +1,78 @@
+/// Configuration controls for deterministic Cranelift IR fuzz generation.
+namespace branelift_fuzzgen
+
+/// Tunable bounds and feature switches controlling generated CLIF functions.
+@derive(Copy, Eq)
+pub struct FuzzConfig {
+    /// Maximum number of function parameters (`0..=max_params`).
+    pub max_params: u64 = 4u64
+    /// Maximum number of basic blocks in a generated function.
+    pub max_blocks: u64 = 6u64
+    /// Maximum number of instructions emitted per basic block.
+    pub max_insts_per_block: u64 = 12u64
+    /// Maximum number of explicit stack slots allocated per function.
+    pub max_stack_slots: u64 = 3u64
+    /// Enables generation of counted, fuel-bounded loops (`<= 16` iterations).
+    pub enable_loops: bool = true
+    /// Enables floating-point (`f32` / `f64`) variables, ops, and conversions.
+    pub enable_floats: bool = true
+    /// Allows potentially trapping ops (unguarded `sdiv`/`srem`/`udiv`/`urem`, `fcvt_to_*`).
+    /// When `false`, generated functions avoid division-by-zero and signed overflow traps so
+    /// every generated function returns a deterministic value for differential checks.
+    pub enable_traps: bool = false
+    /// Calling convention attached to generated function signatures.
+    pub call_conv: branelift_ir.CallConv = branelift_ir.CallConv.SystemV
+}
+
+/// Returns the default `FuzzConfig` suitable for non-trapping differential verification.
+pub fn FuzzConfig.default() -> FuzzConfig {
+    FuzzConfig {}
+}
+
+/// Returns a copy of `config` with `max_params` updated.
+@inline
+pub fn FuzzConfig.with_max_params(config: FuzzConfig, max_params: u64) -> FuzzConfig {
+    FuzzConfig { max_params, ..config }
+}
+
+/// Returns a copy of `config` with `max_blocks` updated.
+@inline
+pub fn FuzzConfig.with_max_blocks(config: FuzzConfig, max_blocks: u64) -> FuzzConfig {
+    FuzzConfig { max_blocks, ..config }
+}
+
+/// Returns a copy of `config` with `max_insts_per_block` updated.
+@inline
+pub fn FuzzConfig.with_max_insts_per_block(config: FuzzConfig, max_insts_per_block: u64) -> FuzzConfig {
+    FuzzConfig { max_insts_per_block, ..config }
+}
+
+/// Returns a copy of `config` with `max_stack_slots` updated.
+@inline
+pub fn FuzzConfig.with_max_stack_slots(config: FuzzConfig, max_stack_slots: u64) -> FuzzConfig {
+    FuzzConfig { max_stack_slots, ..config }
+}
+
+/// Returns a copy of `config` with `enable_loops` updated.
+@inline
+pub fn FuzzConfig.with_loops(config: FuzzConfig, enabled: bool) -> FuzzConfig {
+    FuzzConfig { enable_loops: enabled, ..config }
+}
+
+/// Returns a copy of `config` with `enable_floats` updated.
+@inline
+pub fn FuzzConfig.with_floats(config: FuzzConfig, enabled: bool) -> FuzzConfig {
+    FuzzConfig { enable_floats: enabled, ..config }
+}
+
+/// Returns a copy of `config` with `enable_traps` updated.
+@inline
+pub fn FuzzConfig.with_traps(config: FuzzConfig, enabled: bool) -> FuzzConfig {
+    FuzzConfig { enable_traps: enabled, ..config }
+}
+
+/// Returns a copy of `config` with `call_conv` updated.
+@inline
+pub fn FuzzConfig.with_call_conv(config: FuzzConfig, call_conv: branelift_ir.CallConv) -> FuzzConfig {
+    FuzzConfig { call_conv, ..config }
+}

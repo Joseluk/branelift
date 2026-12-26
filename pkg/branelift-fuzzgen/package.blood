@@ -1,0 +1,18 @@
+/// `branelift-fuzzgen`: deterministic random valid Cranelift IR generator for differential testing, ported from `cranelift-fuzzgen`.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_fuzzgen"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "branelift_entity" }
+        Dep { name: "branelift_ir" }
+        Dep { name: "branelift_frontend" }
+    ]
+    test_deps: [
+        Dep { name: "branelift_opt" }
+        Dep { name: "branelift_interpreter" }
+        Dep { name: "branelift_reader" }
+    ]
+    caps: []
+}
