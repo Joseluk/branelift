@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="710" viewBox="0 0 1600 710" role="img" aria-labelledby="title desc">
+  <title id="title">Branelift compilation pipeline</title>
+  <desc id="desc">Four-stage Branelift pipeline from CLIF, SSA FunctionBuilder, and ISLE through the pure-Blood verifier, e-graph optimizer, Ion register allocator, and x86-64 and AArch64 backends to live W^X JIT, AOT ELF64/COFF/Mach-O 64 objects, C11 ABI, and CLI across Linux, Windows, macOS, iOS, Android, and WebAssembly.</desc>
+  <defs>
+    <style>
+      .sans { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+    </style>
+    <pattern id="hatch" width="12" height="12" patternUnits="userSpaceOnUse">
+      <path d="M-1 1 1 -1M0 12 12 0M11 13 13 11" stroke="#222222" stroke-width="1.4"/>
+    </pattern>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#dc1f3a"/>
+      <stop offset="100%" stop-color="#8f1226"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="#dc1f3a"/>
+    </marker>
+    <filter id="grain" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="2" seed="4"/>
+      <feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0.04 0 0 0 -0.016"/>
+    </filter>
+  </defs>
+
+  <rect width="1600" height="710" fill="#0c0c0c"/>
+  <rect x="0" y="0" width="1600" height="5" fill="url(#accent)"/>
+
+  <!-- Header -->
+  <text class="sans" x="72" y="72" font-size="34" font-weight="700" fill="#f2f2f2" letter-spacing="0.5">Architecture</text>
+  <text class="sans" x="72" y="106" font-size="21" fill="#8a8a8a">Pure-Blood compiler core (caps: []) with isolated W^X JIT memory and C11 ABI</text>
+
+  <rect x="1212" y="46" width="316" height="44" rx="4" fill="#1a090d" stroke="#dc1f3a" stroke-width="1.5"/>
+  <text class="mono" x="1370" y="74" font-size="18" font-weight="700" fill="#f2f2f2" text-anchor="middle">BLOOD 0.0.23 · 26 PKGS</text>
+
+  <!-- Pure-Blood boundary frame around stages 1-3 -->
+  <rect x="56" y="156" width="1084" height="332" rx="6" fill="url(#hatch)" stroke="#2c2c2c" stroke-width="1.5" stroke-dasharray="6 6"/>
+  <rect x="74" y="141" width="424" height="30" rx="3" fill="#0c0c0c" stroke="#343434" stroke-width="1"/>
+  <text class="mono" x="286" y="161" font-size="14" font-weight="700" fill="#a6a6a6" text-anchor="middle" letter-spacing="0.8">PURE BLOOD CORE · CAPS: [] · NO C DEPS</text>
+
+  <!-- Stage 1: Frontends -->
+  <g transform="translate(72, 182)">
+    <rect width="312" height="290" rx="5" fill="#121212" stroke="#2c2c2c" stroke-width="1.5"/>
+    <rect x="0" y="0" width="312" height="44" rx="5" fill="#181818"/>
+    <rect x="0" y="38" width="312" height="6" fill="#181818"/>
+    <rect x="0" y="0" width="4" height="44" fill="#dc1f3a"/>
+    <text class="mono" x="18" y="29" font-size="16" font-weight="700" fill="#e8324c" letter-spacing="1">01  FRONTENDS</text>
+
+    <rect x="16" y="60" width="280" height="62" rx="4" fill="#0c0c0c" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="30" y="87" font-size="20" font-weight="600" fill="#f2f2f2">CLIF Text Parser</text>
+    <text class="mono" x="30" y="110" font-size="14" fill="#8a8a8a">branelift-reader</text>
+
+    <rect x="16" y="134" width="280" height="62" rx="4" fill="#0c0c0c" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="30" y="161" font-size="20" font-weight="600" fill="#f2f2f2">SSA Builder &amp; Switch</text>
+    <text class="mono" x="30" y="184" font-size="14" fill="#8a8a8a">branelift-frontend</text>
+
+    <rect x="16" y="208" width="280" height="62" rx="4" fill="#0c0c0c" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="30" y="235" font-size="20" font-weight="600" fill="#f2f2f2">ISLE Rule Compiler</text>
+    <text class="mono" x="30" y="258" font-size="14" fill="#8a8a8a">branelift-isle</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="386" y1="327" x2="438" y2="327" stroke="#dc1f3a" stroke-width="3" marker-end="url(#arrow)"/>
+
+  <!-- Stage 2: IR & Optimizer -->
+  <g transform="translate(442, 182)">
+    <rect width="312" height="290" rx="5" fill="#121212" stroke="#2c2c2c" stroke-width="1.5"/>
+    <rect x="0" y="0" width="312" height="44" rx="5" fill="#181818"/>
+    <rect x="0" y="38" width="312" height="6" fill="#181818"/>
+    <rect x="0" y="0" width="4" height="44" fill="#dc1f3a"/>
+    <text class="mono" x="18" y="29" font-size="16" font-weight="700" fill="#e8324c" letter-spacing="1">02  IR &amp; MID-END</text>
+
+    <rect x="16" y="60" width="280" height="62" rx="4" fill="#0c0c0c" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="30" y="87" font-size="20" font-weight="600" fill="#f2f2f2">CLIF IR, DFG &amp; Layout</text>
+    <text class="mono" x="30" y="110" font-size="14" fill="#8a8a8a">branelift-ir · entity · bforest</text>
+
+    <rect x="16" y="134" width="280" height="62" rx="4" fill="#0c0c0c" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="30" y="161" font-size="20" font-weight="600" fill="#f2f2f2">Verifier, CFG &amp; E-Graph</text>
+    <text class="mono" x="30" y="184" font-size="14" fill="#8a8a8a">branelift-opt · domtree · GVN</text>
+
+    <rect x="16" y="208" width="280" height="62" rx="4" fill="#0c0c0c" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="30" y="235" font-size="20" font-weight="600" fill="#f2f2f2">Interpreter &amp; Fuzzgen</text>
+    <text class="mono" x="30" y="258" font-size="14" fill="#8a8a8a">interpreter · filetests · fuzzgen</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="756" y1="327" x2="808" y2="327" stroke="#dc1f3a" stroke-width="3" marker-end="url(#arrow)"/>
+
+  <!-- Stage 3: Regalloc & Backends -->
+  <g transform="translate(812, 182)">
+    <rect width="312" height="290" rx="5" fill="#121212" stroke="#2c2c2c" stroke-width="1.5"/>
+    <rect x="0" y="0" width="312" height="44" rx="5" fill="#181818"/>
+    <rect x="0" y="38" width="312" height="6" fill="#181818"/>
+    <rect x="0" y="0" width="4" height="44" fill="#dc1f3a"/>
+    <text class="mono" x="18" y="29" font-size="16" font-weight="700" fill="#e8324c" letter-spacing="1">03  REGALLOC &amp; ISA</text>
+
+    <rect x="16" y="60" width="280" height="62" rx="4" fill="#0c0c0c" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="30" y="87" font-size="20" font-weight="600" fill="#f2f2f2">Ion Register Allocator</text>
+    <text class="mono" x="30" y="110" font-size="14" fill="#8a8a8a">branelift-regalloc · checker</text>
+
+    <rect x="16" y="134" width="280" height="62" rx="4" fill="#0c0c0c" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="30" y="161" font-size="20" font-weight="600" fill="#f2f2f2">x86-64 Native Backend</text>
+    <text class="mono" x="30" y="184" font-size="14" fill="#8a8a8a">System V AMD64 · Win64</text>
+
+    <rect x="16" y="208" width="280" height="62" rx="4" fill="#0c0c0c" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="30" y="235" font-size="20" font-weight="600" fill="#f2f2f2">AArch64 Native Backend</text>
+    <text class="mono" x="30" y="258" font-size="14" fill="#8a8a8a">AAPCS64 · Apple Silicon</text>
+  </g>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="1126" y1="327" x2="1178" y2="327" stroke="#dc1f3a" stroke-width="3" marker-end="url(#arrow)"/>
+
+  <!-- Stage 4: Outputs -->
+  <g transform="translate(1182, 182)">
+    <rect width="346" height="290" rx="5" fill="#160a0d" stroke="#dc1f3a" stroke-width="1.5"/>
+    <rect x="0" y="0" width="346" height="44" rx="5" fill="#240b11"/>
+    <rect x="0" y="38" width="346" height="6" fill="#240b11"/>
+    <rect x="0" y="0" width="4" height="44" fill="#dc1f3a"/>
+    <text class="mono" x="18" y="29" font-size="16" font-weight="700" fill="#f2f2f2" letter-spacing="1">04  OUTPUTS</text>
+
+    <rect x="16" y="60" width="314" height="62" rx="4" fill="#0c0c0c" stroke="#4a1622" stroke-width="1"/>
+    <text class="sans" x="30" y="87" font-size="20" font-weight="600" fill="#f2f2f2">Live W^X Native JIT</text>
+    <text class="mono" x="30" y="110" font-size="14" fill="#8a8a8a">branelift-jit · linear handles</text>
+    <rect x="272" y="70" width="46" height="22" rx="3" fill="#dc1f3a"/>
+    <text class="mono" x="295" y="86" font-size="12" font-weight="700" fill="#f2f2f2" text-anchor="middle">W^X</text>
+
+    <rect x="16" y="134" width="314" height="62" rx="4" fill="#0c0c0c" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="30" y="161" font-size="20" font-weight="600" fill="#f2f2f2">AOT Object Files</text>
+    <text class="mono" x="30" y="184" font-size="14" fill="#8a8a8a">ELF64 · PE/COFF · Mach-O 64</text>
+    <rect x="266" y="144" width="52" height="22" rx="3" fill="#1e1e1e" stroke="#444444" stroke-width="1"/>
+    <text class="mono" x="292" y="160" font-size="12" font-weight="700" fill="#c8c8c8" text-anchor="middle">PURE</text>
+
+    <rect x="16" y="208" width="314" height="62" rx="4" fill="#0c0c0c" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="30" y="235" font-size="20" font-weight="600" fill="#f2f2f2">C11 ABI &amp; CLI Driver</text>
+    <text class="mono" x="30" y="258" font-size="14" fill="#8a8a8a">branelift.h · branelift-cli</text>
+    <rect x="272" y="218" width="46" height="22" rx="3" fill="#1e1e1e" stroke="#444444" stroke-width="1"/>
+    <text class="mono" x="295" y="234" font-size="12" font-weight="700" fill="#c8c8c8" text-anchor="middle">C11</text>
+  </g>
+
+  <!-- Release targets strip -->
+  <text class="mono" x="72" y="538" font-size="15" font-weight="700" fill="#8a8a8a" letter-spacing="1.2">PREBUILT RELEASE TARGETS</text>
+
+  <g transform="translate(72, 554)">
+    <rect x="0" y="0" width="196" height="58" rx="4" fill="#141414" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="98" y="26" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="middle">Linux x86_64</text>
+    <text class="mono" x="98" y="47" font-size="13" fill="#8a8a8a" text-anchor="middle">CLI · .so · .a</text>
+
+    <rect x="210" y="0" width="196" height="58" rx="4" fill="#141414" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="308" y="26" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="middle">Linux arm64</text>
+    <text class="mono" x="308" y="47" font-size="13" fill="#8a8a8a" text-anchor="middle">CLI · .so · .a</text>
+
+    <rect x="420" y="0" width="196" height="58" rx="4" fill="#141414" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="518" y="26" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="middle">Windows x64</text>
+    <text class="mono" x="518" y="47" font-size="13" fill="#8a8a8a" text-anchor="middle">CLI · .dll · .lib</text>
+
+    <rect x="630" y="0" width="196" height="58" rx="4" fill="#141414" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="728" y="26" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="middle">macOS arm64</text>
+    <text class="mono" x="728" y="47" font-size="13" fill="#8a8a8a" text-anchor="middle">CLI · .dylib · .a</text>
+
+    <rect x="840" y="0" width="196" height="58" rx="4" fill="#141414" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="938" y="26" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="middle">iOS &amp; Catalyst</text>
+    <text class="mono" x="938" y="47" font-size="13" fill="#8a8a8a" text-anchor="middle">XCFramework</text>
+
+    <rect x="1050" y="0" width="196" height="58" rx="4" fill="#141414" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="1148" y="26" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="middle">Android arm64</text>
+    <text class="mono" x="1148" y="47" font-size="13" fill="#8a8a8a" text-anchor="middle">jniLibs · CLI</text>
+
+    <rect x="1260" y="0" width="196" height="58" rx="4" fill="#141414" stroke="#2a2a2a" stroke-width="1"/>
+    <text class="sans" x="1358" y="26" font-size="17" font-weight="600" fill="#f2f2f2" text-anchor="middle">WebAssembly</text>
+    <text class="mono" x="1358" y="47" font-size="13" fill="#8a8a8a" text-anchor="middle">wasm32 module</text>
+  </g>
+
+  <!-- Footer -->
+  <line x1="72" y1="640" x2="1528" y2="640" stroke="#222222" stroke-width="1"/>
+  <text class="sans" x="72" y="676" font-size="20" fill="#8a8a8a">OS executable memory isolated in branelift-jit-mem · zero external C dependencies</text>
+  <text class="mono" x="1528" y="676" font-size="19" fill="#8a8a8a" text-anchor="end">github.com/Joseluk/branelift</text>
+
+  <rect width="1600" height="710" filter="url(#grain)" pointer-events="none"/>
+</svg>

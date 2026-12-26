@@ -1,0 +1,23 @@
+name: Bug report
+description: Something Branelift compiles, verifies, or runs wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Include the smallest CLIF, ISLE, or Blood program that reproduces it, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: cranelift
+    attributes:
+      label: What does Cranelift do?
+      description: If you ran the same CLIF through Cranelift or `tools/cranelift-oracle`, paste the result.
+  - type: input
+    id: version
+    attributes:
+      label: Versions and target
+      description: The Branelift version or commit, `blood --version`, target triple, and host operating system.
+    validations:
+      required: true

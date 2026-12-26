@@ -1,0 +1,16 @@
+name: Feature request
+description: An opcode, ISA feature, pass, or API Branelift should support
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you want to do?
+      description: What you are building, and where Branelift falls short.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could it work?
+      description: Link the corresponding Cranelift crate or sketch the Blood or C11 API.

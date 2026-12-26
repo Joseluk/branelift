@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="790" viewBox="0 0 1600 790" role="img" aria-labelledby="title desc">
+  <title id="title">Branelift parity against Cranelift 0.139.1</title>
+  <desc id="desc">Differential verification summary of Branelift against upstream Cranelift 0.139.1: 7/7 valid CLIF fixtures (44 functions), 4/4 invalid IR rejections, 110/110 pre-opt run checks, 110/110 post-opt run checks, 14/14 x86-64 and AArch64 compilations, 55/55 live x86-64 CPU executions, 50/50 fuzzgen JIT differential checks, and 265/265 workspace tests with 0 lint findings.</desc>
+  <defs>
+    <style>
+      .sans { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+    </style>
+    <pattern id="track" width="12" height="12" patternUnits="userSpaceOnUse">
+      <path d="M-1 1 1 -1M0 12 12 0M11 13 13 11" stroke="#343434" stroke-width="1.65"/>
+    </pattern>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8f1226"/>
+      <stop offset="55%" stop-color="#dc1f3a"/>
+      <stop offset="100%" stop-color="#e8324c"/>
+    </linearGradient>
+    <filter id="grain" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="2" seed="4"/>
+      <feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0.04 0 0 0 -0.016"/>
+    </filter>
+  </defs>
+
+  <rect width="1600" height="790" fill="#0c0c0c"/>
+  <rect x="0" y="0" width="1600" height="5" fill="#dc1f3a"/>
+
+  <!-- Header -->
+  <text class="sans" x="96" y="78" font-size="36" font-weight="700" fill="#f2f2f2">Branelift against Cranelift 0.139.1</text>
+  <text class="sans" x="1504" y="78" font-size="24" fill="#8a8a8a" text-anchor="end">Bit-for-bit parity</text>
+
+  <!-- Column headers -->
+  <text class="mono" x="96" y="138" font-size="16" font-weight="700" fill="#7c7c7c" letter-spacing="1.2">SUITE</text>
+  <text class="mono" x="508" y="138" font-size="16" font-weight="700" fill="#7c7c7c" letter-spacing="1.2">MATCHED</text>
+  <text class="mono" x="1220" y="138" font-size="16" font-weight="700" fill="#7c7c7c" text-anchor="end" letter-spacing="1.2">PASSED</text>
+  <text class="mono" x="1504" y="138" font-size="16" font-weight="700" fill="#7c7c7c" text-anchor="end" letter-spacing="1.2">DETAIL</text>
+  <line x1="96" y1="154" x2="1504" y2="154" stroke="#242424" stroke-width="1"/>
+
+  <!-- Row 1 -->
+  <text class="sans" x="96" y="210" font-size="28" font-weight="600" fill="#f2f2f2">Valid CLIF fixtures</text>
+  <rect x="508.5" y="184.5" width="479" height="31" fill="url(#track)" stroke="#343434"/>
+  <rect x="508" y="184" width="480" height="32" fill="url(#bar)"/>
+  <rect x="986" y="178" width="3" height="44" fill="#f2f2f2"/>
+  <text class="mono" x="1220" y="210" font-size="28" font-weight="700" fill="#e8324c" text-anchor="end">7 / 7</text>
+  <text class="sans" x="1504" y="210" font-size="24" fill="#a6a6a6" text-anchor="end">44 functions</text>
+
+  <!-- Row 2 -->
+  <text class="sans" x="96" y="274" font-size="28" font-weight="600" fill="#f2f2f2">Verifier negative tests</text>
+  <rect x="508.5" y="248.5" width="479" height="31" fill="url(#track)" stroke="#343434"/>
+  <rect x="508" y="248" width="480" height="32" fill="url(#bar)"/>
+  <rect x="986" y="242" width="3" height="44" fill="#f2f2f2"/>
+  <text class="mono" x="1220" y="274" font-size="28" font-weight="700" fill="#e8324c" text-anchor="end">4 / 4</text>
+  <text class="sans" x="1504" y="274" font-size="24" fill="#a6a6a6" text-anchor="end">invalid IR caught</text>
+
+  <!-- Row 3 -->
+  <text class="sans" x="96" y="338" font-size="28" font-weight="600" fill="#f2f2f2">Pre-opt ; run: checks</text>
+  <rect x="508.5" y="312.5" width="479" height="31" fill="url(#track)" stroke="#343434"/>
+  <rect x="508" y="312" width="480" height="32" fill="url(#bar)"/>
+  <rect x="986" y="306" width="3" height="44" fill="#f2f2f2"/>
+  <text class="mono" x="1220" y="338" font-size="28" font-weight="700" fill="#e8324c" text-anchor="end">110 / 110</text>
+  <text class="sans" x="1504" y="338" font-size="24" fill="#a6a6a6" text-anchor="end">values &amp; traps</text>
+
+  <!-- Row 4 -->
+  <text class="sans" x="96" y="402" font-size="28" font-weight="600" fill="#f2f2f2">Post-opt ; run: checks</text>
+  <rect x="508.5" y="376.5" width="479" height="31" fill="url(#track)" stroke="#343434"/>
+  <rect x="508" y="376" width="480" height="32" fill="url(#bar)"/>
+  <rect x="986" y="370" width="3" height="44" fill="#f2f2f2"/>
+  <text class="mono" x="1220" y="402" font-size="28" font-weight="700" fill="#e8324c" text-anchor="end">110 / 110</text>
+  <text class="sans" x="1504" y="402" font-size="24" fill="#a6a6a6" text-anchor="end">OptLevel.Speed</text>
+
+  <!-- Row 5 -->
+  <text class="sans" x="96" y="466" font-size="28" font-weight="600" fill="#f2f2f2">x86-64 &amp; AArch64 compile</text>
+  <rect x="508.5" y="440.5" width="479" height="31" fill="url(#track)" stroke="#343434"/>
+  <rect x="508" y="440" width="480" height="32" fill="url(#bar)"/>
+  <rect x="986" y="434" width="3" height="44" fill="#f2f2f2"/>
+  <text class="mono" x="1220" y="466" font-size="28" font-weight="700" fill="#e8324c" text-anchor="end">14 / 14</text>
+  <text class="sans" x="1504" y="466" font-size="24" fill="#a6a6a6" text-anchor="end">7 x64 · 7 arm64</text>
+
+  <!-- Row 6 -->
+  <text class="sans" x="96" y="530" font-size="28" font-weight="600" fill="#f2f2f2">Live x86-64 CPU runs</text>
+  <rect x="508.5" y="504.5" width="479" height="31" fill="url(#track)" stroke="#343434"/>
+  <rect x="508" y="504" width="480" height="32" fill="url(#bar)"/>
+  <rect x="986" y="498" width="3" height="44" fill="#f2f2f2"/>
+  <text class="mono" x="1220" y="530" font-size="28" font-weight="700" fill="#e8324c" text-anchor="end">55 / 55</text>
+  <text class="sans" x="1504" y="530" font-size="24" fill="#a6a6a6" text-anchor="end">native hardware</text>
+
+  <!-- Row 7 -->
+  <text class="sans" x="96" y="594" font-size="28" font-weight="600" fill="#f2f2f2">Fuzzgen JIT differential</text>
+  <rect x="508.5" y="568.5" width="479" height="31" fill="url(#track)" stroke="#343434"/>
+  <rect x="508" y="568" width="480" height="32" fill="url(#bar)"/>
+  <rect x="986" y="562" width="3" height="44" fill="#f2f2f2"/>
+  <text class="mono" x="1220" y="594" font-size="28" font-weight="700" fill="#e8324c" text-anchor="end">50 / 50</text>
+  <text class="sans" x="1504" y="594" font-size="24" fill="#a6a6a6" text-anchor="end">CPU vs interpreter</text>
+
+  <!-- Row 8 -->
+  <text class="sans" x="96" y="658" font-size="28" font-weight="600" fill="#f2f2f2">Workspace test suite</text>
+  <rect x="508.5" y="632.5" width="479" height="31" fill="url(#track)" stroke="#343434"/>
+  <rect x="508" y="632" width="480" height="32" fill="url(#bar)"/>
+  <rect x="986" y="626" width="3" height="44" fill="#f2f2f2"/>
+  <text class="mono" x="1220" y="658" font-size="28" font-weight="700" fill="#e8324c" text-anchor="end">265 / 265</text>
+  <text class="sans" x="1504" y="658" font-size="24" fill="#a6a6a6" text-anchor="end">0 lint · 0 warn</text>
+
+  <!-- Footer -->
+  <line x1="96" y1="704" x2="1504" y2="704" stroke="#242424" stroke-width="1"/>
+  <text class="sans" x="96" y="746" font-size="22" fill="#8a8a8a">Cranelift 0.139.1 oracle · Blood 0.0.23 · sh tools/parity.sh</text>
+  <text class="mono" x="1504" y="746" font-size="21" fill="#8a8a8a" text-anchor="end">github.com/Joseluk/branelift</text>
+
+  <rect width="1600" height="790" filter="url(#grain)" pointer-events="none"/>
+</svg>
