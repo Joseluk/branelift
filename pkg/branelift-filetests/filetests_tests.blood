@@ -18,25 +18,16 @@ priv fn assert_valid_fixture(
     let src: str = read_fixture(filename)?
 
     let pre: FiletestReport = run_interpret_text(filename, src)
-    if !pre.is_ok() {
-        dbg(std.text.show(pre))
-    }
     assert pre.is_ok()
     assert pre.functions_checked == expected_funcs
     assert pre.run_checks == expected_directives
 
     let post: FiletestReport = run_optimize_interpret_text(filename, src)
-    if !post.is_ok() {
-        dbg(std.text.show(post))
-    }
     assert post.is_ok()
     assert post.functions_checked == expected_funcs
     assert post.run_checks == expected_directives
 
     let eq: FiletestReport = run_interpret_and_opt_equivalence(filename, src)
-    if !eq.is_ok() {
-        dbg(std.text.show(eq))
-    }
     assert eq.is_ok()
     assert eq.functions_checked == expected_funcs
     assert eq.run_checks == expected_directives * 2u64
@@ -95,9 +86,6 @@ test "all 4 invalid Cranelift fixtures are rejected by parser or IR verifier" {
             let src: str = read_fixture(fname)?
 
             let rep_v: FiletestReport = run_verifier_text(fname, src)
-            if !rep_v.is_ok() {
-                dbg(std.text.show(rep_v))
-            }
             assert rep_v.is_ok()
             assert rep_v.passed >= 1u64
 
@@ -126,9 +114,6 @@ test "print-cfg generates valid Graphviz DOT for all 5 functions in 04_control_f
     provide { std.sys.Host } {
         let src: str = read_fixture("04_control_flow.clif")?
         let rep: FiletestReport = run_print_cfg_text("04_control_flow.clif", src)
-        if !rep.is_ok() {
-            dbg(std.text.show(rep))
-        }
         assert rep.is_ok()
         assert rep.functions_checked == 5u64
         assert rep.passed == 5u64
@@ -150,9 +135,6 @@ test "run_clif_text dispatches explicit verifier, interpret, optimize, cat, and 
     let clif: str = "test verifier\ntest interpret\ntest optimize\ntest cat\ntest print-cfg\nset opt_level=speed\n\nfunction %add_const(i64) -> i64 {\nblock0(v0: i64):\n    v1 = iconst.i64 10\n    v2 = iconst.i64 32\n    v3 = iadd v1, v2\n    v4 = iadd v0, v3\n    return v4\n}\n; run: %add_const(0) == 42\n; run: %add_const(8) == 50\n; run: %add_const(1) != 0\n; print: %add_const(5)\n"
 
     let rep: FiletestReport = run_clif_text("inline_multi_cmd.clif", clif)
-    if !rep.is_ok() {
-        dbg(std.text.show(rep))
-    }
     assert rep.is_ok()
     assert rep.functions_checked == 5u64
     assert rep.run_checks == 8u64
@@ -161,17 +143,11 @@ test "run_clif_text dispatches explicit verifier, interpret, optimize, cat, and 
 test "verifier subtest matches inline ; error: expectations and reports mismatches" {
     let clif_ok: str = "test verifier\n\nfunction %missing_term(i64) -> i64 {\nblock0(v0: i64):\n    v1 = iadd v0, v0\n}\n; error: missing terminator\n"
     let rep_ok: FiletestReport = run_clif_text("verifier_error_match.clif", clif_ok)
-    if !rep_ok.is_ok() {
-        dbg(std.text.show(rep_ok))
-    }
     assert rep_ok.is_ok()
     assert rep_ok.passed == 1u64
 
     let clif_inline: str = "test verifier\n\nfunction %bad_jump(i64) -> i64 {\nblock0(v0: i64):\n    jump block1(v0) ; error: block argument count mismatch\nblock1(v1: i64, v2: i64):\n    v3 = iadd v1, v2\n    return v3\n}\n"
     let rep_inline: FiletestReport = run_clif_text("verifier_inline_error.clif", clif_inline)
-    if !rep_inline.is_ok() {
-        dbg(std.text.show(rep_inline))
-    }
     assert rep_inline.is_ok()
     assert rep_inline.passed == 1u64
 
@@ -184,9 +160,6 @@ test "verifier subtest matches inline ; error: expectations and reports mismatch
 test "interpret subtest verifies specific trap codes and detects mismatched return values" {
     let clif_trap: str = "test interpret\n\nfunction %div_zero(i64, i64) -> i64 {\nblock0(v0: i64, v1: i64):\n    v2 = sdiv v0, v1\n    return v2\n}\n; run: %div_zero(20, 4) == 5\n; run: %div_zero(1, 0) == trap(int_divz)\n; run: %div_zero(1, 0) != trap(int_ovf)\n"
     let rep_ok: FiletestReport = run_clif_text("trap_code_check.clif", clif_trap)
-    if !rep_ok.is_ok() {
-        dbg(std.text.show(rep_ok))
-    }
     assert rep_ok.is_ok()
     assert rep_ok.run_checks == 3u64
 
