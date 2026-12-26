@@ -1,0 +1,518 @@
+/// Ergonomic instruction-building methods on `FunctionBuilder` mirroring `cranelift`'s `InstBuilder`.
+namespace branelift_frontend
+
+/// Emits a unary instruction inheriting `arg`'s type and returns its single result `Value`.
+@inline
+priv fn emit_unary(mut b: FunctionBuilder, opcode: branelift_ir.Opcode, arg: branelift_ir.Value) -> branelift_ir.Value {
+    let ty: branelift_ir.Type = b.func.dfg.value_type(arg)
+    let inst = b.emit_inst(branelift_ir.InstructionData.Unary { opcode, arg }, ty)
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits a unary conversion instruction with explicit target type `to_ty`.
+@inline
+priv fn emit_unary_typed(mut b: FunctionBuilder, opcode: branelift_ir.Opcode, to_ty: branelift_ir.Type, arg: branelift_ir.Value) -> branelift_ir.Value {
+    let inst = b.emit_inst(branelift_ir.InstructionData.Unary { opcode, arg }, to_ty)
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits a binary instruction inheriting `lhs`'s type and returns its single result `Value`.
+@inline
+priv fn emit_binary(mut b: FunctionBuilder, opcode: branelift_ir.Opcode, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    let ty: branelift_ir.Type = b.func.dfg.value_type(lhs)
+    let inst = b.emit_inst(branelift_ir.InstructionData.Binary { opcode, args: [lhs, rhs] }, ty)
+    b.func.dfg.first_result(inst)
+}
+
+// --- Constants ---
+
+/// Emits `iconst.<ty> <imm>` and returns its result `Value`.
+pub fn FunctionBuilder.ins_iconst(mut b: FunctionBuilder, ty: branelift_ir.Type, imm: i64) -> branelift_ir.Value {
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.UnaryImm { opcode: branelift_ir.Opcode.Iconst, imm: branelift_ir.Imm64.new(imm) },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `f32const <val>` and returns its result `Value`.
+pub fn FunctionBuilder.ins_f32const(mut b: FunctionBuilder, val: f32) -> branelift_ir.Value {
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.UnaryIeee32 { opcode: branelift_ir.Opcode.F32const, imm: branelift_ir.Ieee32.with_float(val) },
+        branelift_ir.F32,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `f64const <val>` and returns its result `Value`.
+pub fn FunctionBuilder.ins_f64const(mut b: FunctionBuilder, val: f64) -> branelift_ir.Value {
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.UnaryIeee64 { opcode: branelift_ir.Opcode.F64const, imm: branelift_ir.Ieee64.with_float(val) },
+        branelift_ir.F64,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `null.<ty>` and returns its result `Value`.
+pub fn FunctionBuilder.ins_null(mut b: FunctionBuilder, ty: branelift_ir.Type) -> branelift_ir.Value {
+    let inst = b.emit_inst(branelift_ir.InstructionData.Nullary { opcode: branelift_ir.Opcode.Null }, ty)
+    b.func.dfg.first_result(inst)
+}
+
+// --- Integer ALU ---
+
+/// Emits `iadd <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_iadd(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Iadd, lhs, rhs)
+}
+
+/// Emits `isub <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_isub(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Isub, lhs, rhs)
+}
+
+/// Emits `imul <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_imul(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Imul, lhs, rhs)
+}
+
+/// Emits `sdiv <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_sdiv(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Sdiv, lhs, rhs)
+}
+
+/// Emits `udiv <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_udiv(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Udiv, lhs, rhs)
+}
+
+/// Emits `srem <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_srem(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Srem, lhs, rhs)
+}
+
+/// Emits `urem <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_urem(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Urem, lhs, rhs)
+}
+
+/// Emits `ineg <arg>`.
+@inline pub fn FunctionBuilder.ins_ineg(mut b: FunctionBuilder, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary(mut b, branelift_ir.Opcode.Ineg, arg)
+}
+
+/// Emits `iabs <arg>`.
+@inline pub fn FunctionBuilder.ins_iabs(mut b: FunctionBuilder, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary(mut b, branelift_ir.Opcode.Iabs, arg)
+}
+
+/// Emits `iadd_imm <arg>, <imm>`.
+pub fn FunctionBuilder.ins_iadd_imm(mut b: FunctionBuilder, arg: branelift_ir.Value, imm: i64) -> branelift_ir.Value {
+    let ty: branelift_ir.Type = b.func.dfg.value_type(arg)
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.BinaryImm64 { opcode: branelift_ir.Opcode.IaddImm, arg, imm: branelift_ir.Imm64.new(imm) },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `imul_imm <arg>, <imm>`.
+pub fn FunctionBuilder.ins_imul_imm(mut b: FunctionBuilder, arg: branelift_ir.Value, imm: i64) -> branelift_ir.Value {
+    let ty: branelift_ir.Type = b.func.dfg.value_type(arg)
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.BinaryImm64 { opcode: branelift_ir.Opcode.ImulImm, arg, imm: branelift_ir.Imm64.new(imm) },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `smin <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_smin(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Smin, lhs, rhs)
+}
+
+/// Emits `smax <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_smax(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Smax, lhs, rhs)
+}
+
+/// Emits `umin <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_umin(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Umin, lhs, rhs)
+}
+
+/// Emits `umax <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_umax(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Umax, lhs, rhs)
+}
+
+// --- Bitwise & shifts ---
+
+/// Emits `band <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_band(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Band, lhs, rhs)
+}
+
+/// Emits `bor <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_bor(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Bor, lhs, rhs)
+}
+
+/// Emits `bxor <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_bxor(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Bxor, lhs, rhs)
+}
+
+/// Emits `bnot <arg>`.
+@inline pub fn FunctionBuilder.ins_bnot(mut b: FunctionBuilder, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary(mut b, branelift_ir.Opcode.Bnot, arg)
+}
+
+/// Emits `ishl <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_ishl(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Ishl, lhs, rhs)
+}
+
+/// Emits `ushr <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_ushr(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Ushr, lhs, rhs)
+}
+
+/// Emits `sshr <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_sshr(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Sshr, lhs, rhs)
+}
+
+/// Emits `rotl <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_rotl(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Rotl, lhs, rhs)
+}
+
+/// Emits `rotr <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_rotr(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Rotr, lhs, rhs)
+}
+
+/// Emits `clz <arg>`.
+@inline pub fn FunctionBuilder.ins_clz(mut b: FunctionBuilder, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary(mut b, branelift_ir.Opcode.Clz, arg)
+}
+
+/// Emits `ctz <arg>`.
+@inline pub fn FunctionBuilder.ins_ctz(mut b: FunctionBuilder, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary(mut b, branelift_ir.Opcode.Ctz, arg)
+}
+
+/// Emits `popcnt <arg>`.
+@inline pub fn FunctionBuilder.ins_popcnt(mut b: FunctionBuilder, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary(mut b, branelift_ir.Opcode.Popcnt, arg)
+}
+
+/// Emits `bswap <arg>`.
+@inline pub fn FunctionBuilder.ins_bswap(mut b: FunctionBuilder, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary(mut b, branelift_ir.Opcode.Bswap, arg)
+}
+
+/// Emits `bitrev <arg>`.
+@inline pub fn FunctionBuilder.ins_bitrev(mut b: FunctionBuilder, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary(mut b, branelift_ir.Opcode.Bitrev, arg)
+}
+
+// --- Compare, select, and integer conversions ---
+
+/// Emits `icmp <cond> <lhs>, <rhs>`.
+pub fn FunctionBuilder.ins_icmp(mut b: FunctionBuilder, cond: branelift_ir.IntCC, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    let ty: branelift_ir.Type = b.func.dfg.value_type(lhs)
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.IntCompare { opcode: branelift_ir.Opcode.Icmp, cond, args: [lhs, rhs] },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `icmp_imm <cond> <arg>, <imm>`.
+pub fn FunctionBuilder.ins_icmp_imm(mut b: FunctionBuilder, cond: branelift_ir.IntCC, arg: branelift_ir.Value, imm: i64) -> branelift_ir.Value {
+    let ty: branelift_ir.Type = b.func.dfg.value_type(arg)
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.IntCompareImm { opcode: branelift_ir.Opcode.IcmpImm, cond, arg, imm: branelift_ir.Imm64.new(imm) },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `fcmp <cond> <lhs>, <rhs>`.
+pub fn FunctionBuilder.ins_fcmp(mut b: FunctionBuilder, cond: branelift_ir.FloatCC, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    let ty: branelift_ir.Type = b.func.dfg.value_type(lhs)
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.FloatCompare { opcode: branelift_ir.Opcode.Fcmp, cond, args: [lhs, rhs] },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `select <cond>, <if_true>, <if_false>`.
+pub fn FunctionBuilder.ins_select(mut b: FunctionBuilder, cond: branelift_ir.Value, if_true: branelift_ir.Value, if_false: branelift_ir.Value) -> branelift_ir.Value {
+    let ty: branelift_ir.Type = b.func.dfg.value_type(if_true)
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.Ternary { opcode: branelift_ir.Opcode.Select, args: [cond, if_true, if_false] },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `uextend.<to_ty> <arg>`.
+@inline pub fn FunctionBuilder.ins_uextend(mut b: FunctionBuilder, to_ty: branelift_ir.Type, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary_typed(mut b, branelift_ir.Opcode.Uextend, to_ty, arg)
+}
+
+/// Emits `sextend.<to_ty> <arg>`.
+@inline pub fn FunctionBuilder.ins_sextend(mut b: FunctionBuilder, to_ty: branelift_ir.Type, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary_typed(mut b, branelift_ir.Opcode.Sextend, to_ty, arg)
+}
+
+/// Emits `ireduce.<to_ty> <arg>`.
+@inline pub fn FunctionBuilder.ins_ireduce(mut b: FunctionBuilder, to_ty: branelift_ir.Type, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary_typed(mut b, branelift_ir.Opcode.Ireduce, to_ty, arg)
+}
+
+/// Emits `bitcast.<to_ty>[ <flags>] <arg>`.
+pub fn FunctionBuilder.ins_bitcast(mut b: FunctionBuilder, to_ty: branelift_ir.Type, flags: branelift_ir.MemFlags, arg: branelift_ir.Value) -> branelift_ir.Value {
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.LoadNoOffset { opcode: branelift_ir.Opcode.Bitcast, flags, arg },
+        to_ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+// --- Floating-point ---
+
+/// Emits `fadd <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_fadd(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Fadd, lhs, rhs)
+}
+
+/// Emits `fsub <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_fsub(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Fsub, lhs, rhs)
+}
+
+/// Emits `fmul <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_fmul(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Fmul, lhs, rhs)
+}
+
+/// Emits `fdiv <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_fdiv(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Fdiv, lhs, rhs)
+}
+
+/// Emits `sqrt <arg>`.
+@inline pub fn FunctionBuilder.ins_fsqrt(mut b: FunctionBuilder, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary(mut b, branelift_ir.Opcode.Sqrt, arg)
+}
+
+/// Emits `fneg <arg>`.
+@inline pub fn FunctionBuilder.ins_fneg(mut b: FunctionBuilder, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary(mut b, branelift_ir.Opcode.Fneg, arg)
+}
+
+/// Emits `fabs <arg>`.
+@inline pub fn FunctionBuilder.ins_fabs(mut b: FunctionBuilder, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary(mut b, branelift_ir.Opcode.Fabs, arg)
+}
+
+/// Emits `fmin <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_fmin(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Fmin, lhs, rhs)
+}
+
+/// Emits `fmax <lhs>, <rhs>`.
+@inline pub fn FunctionBuilder.ins_fmax(mut b: FunctionBuilder, lhs: branelift_ir.Value, rhs: branelift_ir.Value) -> branelift_ir.Value {
+    emit_binary(mut b, branelift_ir.Opcode.Fmax, lhs, rhs)
+}
+
+/// Emits `fpromote.<to_ty> <arg>`.
+@inline pub fn FunctionBuilder.ins_fpromote(mut b: FunctionBuilder, to_ty: branelift_ir.Type, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary_typed(mut b, branelift_ir.Opcode.Fpromote, to_ty, arg)
+}
+
+/// Emits `fdemote.<to_ty> <arg>`.
+@inline pub fn FunctionBuilder.ins_fdemote(mut b: FunctionBuilder, to_ty: branelift_ir.Type, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary_typed(mut b, branelift_ir.Opcode.Fdemote, to_ty, arg)
+}
+
+/// Emits `fcvt_from_sint.<to_ty> <arg>`.
+@inline pub fn FunctionBuilder.ins_fcvt_from_sint(mut b: FunctionBuilder, to_ty: branelift_ir.Type, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary_typed(mut b, branelift_ir.Opcode.FcvtFromSint, to_ty, arg)
+}
+
+/// Emits `fcvt_from_uint.<to_ty> <arg>`.
+@inline pub fn FunctionBuilder.ins_fcvt_from_uint(mut b: FunctionBuilder, to_ty: branelift_ir.Type, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary_typed(mut b, branelift_ir.Opcode.FcvtFromUint, to_ty, arg)
+}
+
+/// Emits `fcvt_to_sint.<to_ty> <arg>`.
+@inline pub fn FunctionBuilder.ins_fcvt_to_sint(mut b: FunctionBuilder, to_ty: branelift_ir.Type, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary_typed(mut b, branelift_ir.Opcode.FcvtToSint, to_ty, arg)
+}
+
+/// Emits `fcvt_to_uint.<to_ty> <arg>`.
+@inline pub fn FunctionBuilder.ins_fcvt_to_uint(mut b: FunctionBuilder, to_ty: branelift_ir.Type, arg: branelift_ir.Value) -> branelift_ir.Value {
+    emit_unary_typed(mut b, branelift_ir.Opcode.FcvtToUint, to_ty, arg)
+}
+
+// --- Memory, stack, and addresses ---
+
+/// Emits `load.<ty>[ <flags>] <addr>[<offset>]`.
+pub fn FunctionBuilder.ins_load(mut b: FunctionBuilder, ty: branelift_ir.Type, flags: branelift_ir.MemFlags, addr: branelift_ir.Value, offset: i32) -> branelift_ir.Value {
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.Load { opcode: branelift_ir.Opcode.Load, flags, arg: addr, offset: branelift_ir.Offset32.new(offset) },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `store[ <flags>] <val>, <addr>[<offset>]`.
+pub fn FunctionBuilder.ins_store(mut b: FunctionBuilder, flags: branelift_ir.MemFlags, val: branelift_ir.Value, addr: branelift_ir.Value, offset: i32) -> branelift_ir.Inst {
+    let ty: branelift_ir.Type = b.func.dfg.value_type(val)
+    b.emit_inst(
+        branelift_ir.InstructionData.Store { opcode: branelift_ir.Opcode.Store, flags, args: [val, addr], offset: branelift_ir.Offset32.new(offset) },
+        ty,
+    )
+}
+
+/// Emits `stack_load.<ty> <stack_slot>[<offset>]`.
+pub fn FunctionBuilder.ins_stack_load(mut b: FunctionBuilder, ty: branelift_ir.Type, stack_slot: branelift_ir.StackSlot, offset: i32) -> branelift_ir.Value {
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.StackLoad { opcode: branelift_ir.Opcode.StackLoad, stack_slot, offset: branelift_ir.Offset32.new(offset) },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `stack_store <val>, <stack_slot>[<offset>]`.
+pub fn FunctionBuilder.ins_stack_store(mut b: FunctionBuilder, val: branelift_ir.Value, stack_slot: branelift_ir.StackSlot, offset: i32) -> branelift_ir.Inst {
+    let ty: branelift_ir.Type = b.func.dfg.value_type(val)
+    b.emit_inst(
+        branelift_ir.InstructionData.StackStore { opcode: branelift_ir.Opcode.StackStore, arg: val, stack_slot, offset: branelift_ir.Offset32.new(offset) },
+        ty,
+    )
+}
+
+/// Emits `stack_addr.<ty> <stack_slot>[<offset>]`.
+pub fn FunctionBuilder.ins_stack_addr(mut b: FunctionBuilder, ty: branelift_ir.Type, stack_slot: branelift_ir.StackSlot, offset: i32) -> branelift_ir.Value {
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.StackLoad { opcode: branelift_ir.Opcode.StackAddr, stack_slot, offset: branelift_ir.Offset32.new(offset) },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `global_value.<ty> <gv>`.
+pub fn FunctionBuilder.ins_global_value(mut b: FunctionBuilder, ty: branelift_ir.Type, gv: branelift_ir.GlobalValue) -> branelift_ir.Value {
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.UnaryGlobalValue { opcode: branelift_ir.Opcode.GlobalValue, global_value: gv },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `symbol_value.<ty> <gv>`.
+pub fn FunctionBuilder.ins_symbol_value(mut b: FunctionBuilder, ty: branelift_ir.Type, gv: branelift_ir.GlobalValue) -> branelift_ir.Value {
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.UnaryGlobalValue { opcode: branelift_ir.Opcode.SymbolValue, global_value: gv },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+/// Emits `func_addr.<ty> <func_ref>`.
+pub fn FunctionBuilder.ins_func_addr(mut b: FunctionBuilder, ty: branelift_ir.Type, func_ref: branelift_ir.FuncRef) -> branelift_ir.Value {
+    let inst = b.emit_inst(
+        branelift_ir.InstructionData.FuncAddr { opcode: branelift_ir.Opcode.FuncAddr, func_ref },
+        ty,
+    )
+    b.func.dfg.first_result(inst)
+}
+
+// --- Control flow, calls, traps, and nop ---
+
+/// Emits `jump <target>(<args...>)`, registers the CFG edge, and marks the block filled.
+pub fn FunctionBuilder.ins_jump(mut b: FunctionBuilder, target: branelift_ir.Block, args: [branelift_ir.Value]) -> branelift_ir.Inst {
+    let bc: branelift_ir.BlockCall = b.func.dfg.block_call(target, args)
+    b.emit_inst(branelift_ir.InstructionData.Jump { opcode: branelift_ir.Opcode.Jump, destination: bc }, branelift_ir.INVALID)
+}
+
+/// Emits `brif <cond>, <then_block>(<then_args>), <else_block>(<else_args>)`, registers CFG edges, and fills the block.
+pub fn FunctionBuilder.ins_brif(
+    mut b: FunctionBuilder,
+    cond: branelift_ir.Value,
+    then_block: branelift_ir.Block,
+    then_args: [branelift_ir.Value],
+    else_block: branelift_ir.Block,
+    else_args: [branelift_ir.Value],
+) -> branelift_ir.Inst {
+    let bc_then: branelift_ir.BlockCall = b.func.dfg.block_call(then_block, then_args)
+    let bc_else: branelift_ir.BlockCall = b.func.dfg.block_call(else_block, else_args)
+    b.emit_inst(
+        branelift_ir.InstructionData.Brif { opcode: branelift_ir.Opcode.Brif, arg: cond, blocks: [bc_then, bc_else] },
+        branelift_ir.INVALID,
+    )
+}
+
+/// Emits `br_table <index>, <table>`, registers unique CFG predecessor edges, and fills the block.
+pub fn FunctionBuilder.ins_br_table(mut b: FunctionBuilder, index: branelift_ir.Value, table: branelift_ir.JumpTable) -> branelift_ir.Inst {
+    b.emit_inst(
+        branelift_ir.InstructionData.BranchTable { opcode: branelift_ir.Opcode.BrTable, arg: index, table },
+        branelift_ir.INVALID,
+    )
+}
+
+/// Emits `return[ <values...>]` and marks the current block filled.
+pub fn FunctionBuilder.ins_return(mut b: FunctionBuilder, values: [branelift_ir.Value]) -> branelift_ir.Inst {
+    let list: branelift_entity.EntityList<branelift_ir.Value> =
+        branelift_entity.EntityList.from_slice<branelift_ir.Value>(mut b.func.dfg.value_lists, values)
+    b.emit_inst(branelift_ir.InstructionData.MultiAry { opcode: branelift_ir.Opcode.Return, args: list }, branelift_ir.INVALID)
+}
+
+/// Emits `call <func_ref>(<args...>)` and returns its `Inst`.
+pub fn FunctionBuilder.ins_call(mut b: FunctionBuilder, func_ref: branelift_ir.FuncRef, args: [branelift_ir.Value]) -> branelift_ir.Inst {
+    let list: branelift_entity.EntityList<branelift_ir.Value> =
+        branelift_entity.EntityList.from_slice<branelift_ir.Value>(mut b.func.dfg.value_lists, args)
+    b.emit_inst(branelift_ir.InstructionData.Call { opcode: branelift_ir.Opcode.Call, func_ref, args: list }, branelift_ir.INVALID)
+}
+
+/// Emits `call_indirect <sig_ref>, <callee>(<args...>)` and returns its `Inst`.
+pub fn FunctionBuilder.ins_call_indirect(mut b: FunctionBuilder, sig_ref: branelift_ir.SigRef, callee: branelift_ir.Value, args: [branelift_ir.Value]) -> branelift_ir.Inst {
+    let all_args: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(args.len + 1u64)
+    all_args.push(callee)
+    for i: u64 in 0..args.len { all_args.push(args[i]) }
+    let list: branelift_entity.EntityList<branelift_ir.Value> =
+        branelift_entity.EntityList.from_slice<branelift_ir.Value>(mut b.func.dfg.value_lists, all_args.view_of())
+    b.emit_inst(
+        branelift_ir.InstructionData.CallIndirect { opcode: branelift_ir.Opcode.CallIndirect, sig_ref, args: list },
+        branelift_ir.INVALID,
+    )
+}
+
+/// Emits `trap <code>` and marks the current block filled.
+pub fn FunctionBuilder.ins_trap(mut b: FunctionBuilder, code: branelift_ir.TrapCode) -> branelift_ir.Inst {
+    b.emit_inst(branelift_ir.InstructionData.Trap { opcode: branelift_ir.Opcode.Trap, code }, branelift_ir.INVALID)
+}
+
+/// Emits `trapz <cond>, <code>`.
+pub fn FunctionBuilder.ins_trapz(mut b: FunctionBuilder, cond: branelift_ir.Value, code: branelift_ir.TrapCode) -> branelift_ir.Inst {
+    let ty: branelift_ir.Type = b.func.dfg.value_type(cond)
+    b.emit_inst(branelift_ir.InstructionData.CondTrap { opcode: branelift_ir.Opcode.Trapz, arg: cond, code }, ty)
+}
+
+/// Emits `trapnz <cond>, <code>`.
+pub fn FunctionBuilder.ins_trapnz(mut b: FunctionBuilder, cond: branelift_ir.Value, code: branelift_ir.TrapCode) -> branelift_ir.Inst {
+    let ty: branelift_ir.Type = b.func.dfg.value_type(cond)
+    b.emit_inst(branelift_ir.InstructionData.CondTrap { opcode: branelift_ir.Opcode.Trapnz, arg: cond, code }, ty)
+}
+
+/// Emits `nop`.
+pub fn FunctionBuilder.ins_nop(mut b: FunctionBuilder) -> branelift_ir.Inst {
+    b.emit_inst(branelift_ir.InstructionData.Nullary { opcode: branelift_ir.Opcode.Nop }, branelift_ir.INVALID)
+}

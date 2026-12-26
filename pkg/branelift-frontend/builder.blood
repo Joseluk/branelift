@@ -1,0 +1,478 @@
+/// `FunctionBuilderContext` and `FunctionBuilder` managing basic block lifecycle, mutable SSA
+/// variables, function declarations, and CFG-aware instruction emission.
+namespace branelift_frontend
+
+/// Reusable scratch state shared across multiple `FunctionBuilder` invocations to avoid
+/// reallocating SSA construction tables between functions.
+pub struct FunctionBuilderContext {
+    priv ssa: SSABuilder
+}
+
+/// Creates a new empty `FunctionBuilderContext`.
+pub fn FunctionBuilderContext.new() -> FunctionBuilderContext {
+    FunctionBuilderContext { ssa: SSABuilder.new() }
+}
+
+/// Clears all scratch state in `ctx` while retaining backing allocations for reuse.
+pub fn FunctionBuilderContext.clear(mut ctx: FunctionBuilderContext) {
+    ctx.ssa.clear()
+}
+
+/// Returns `true` if `ctx` has no leftover state from a previous function.
+pub fn FunctionBuilderContext.is_empty(ctx: FunctionBuilderContext) -> bool {
+    ctx.ssa.is_empty()
+}
+
+/// High-level builder for constructing a `branelift_ir.Function` in valid SSA form.
+///
+/// Owns `func` by move while building and returns it via `finalize` / `finalize_into` with zero
+/// copying and no lifetime annotations.
+pub struct FunctionBuilder {
+    /// The underlying IR `Function` being constructed.
+    pub func: branelift_ir.Function
+    priv ctx: FunctionBuilderContext
+    priv position: branelift_entity.PackedOption<branelift_ir.Block>
+    priv srcloc: branelift_ir.SourceLoc
+}
+
+/// Creates a new `FunctionBuilder` owning `func` with a fresh `FunctionBuilderContext`.
+pub fn FunctionBuilder.new(move func: branelift_ir.Function) -> FunctionBuilder {
+    FunctionBuilder.with_context(move func, FunctionBuilderContext.new())
+}
+
+/// Creates a new `FunctionBuilder` owning `func` and reusing an empty `FunctionBuilderContext`.
+pub fn FunctionBuilder.with_context(
+    move func: branelift_ir.Function,
+    move ctx: FunctionBuilderContext,
+) -> FunctionBuilder {
+    assert ctx.is_empty()
+    FunctionBuilder {
+        func: move func,
+        ctx: move ctx,
+        position: branelift_entity.PackedOption.none<branelift_ir.Block>(),
+        srcloc: branelift_ir.SourceLoc.default(),
+    }
+}
+
+/// Returns the block currently receiving new instructions, or `.None` before `switch_to_block`.
+@inline
+pub fn FunctionBuilder.current_block(b: FunctionBuilder) -> Option<branelift_ir.Block> {
+    b.position.expand()
+}
+
+/// Sets the `SourceLoc` automatically attached to subsequently emitted instructions.
+@inline
+pub fn FunctionBuilder.set_srcloc(mut b: FunctionBuilder, loc: branelift_ir.SourceLoc) {
+    b.srcloc = loc
+}
+
+/// Returns the current `SourceLoc` attached to new instructions.
+@inline
+pub fn FunctionBuilder.srcloc(b: FunctionBuilder) -> branelift_ir.SourceLoc {
+    b.srcloc
+}
+
+/// Allocates a new basic block in `b.func` and registers it with the SSA builder.
+pub fn FunctionBuilder.create_block(mut b: FunctionBuilder) -> branelift_ir.Block {
+    let block: branelift_ir.Block = b.func.dfg.create_block()
+    b.ctx.ssa.declare_block(block)
+    block
+}
+
+/// Marks `block` as cold in the function layout and DFG.
+pub fn FunctionBuilder.set_cold_block(mut b: FunctionBuilder, block: branelift_ir.Block) {
+    b.func.layout.set_cold(block)
+    b.func.dfg.set_block_cold(block, true)
+}
+
+/// Inserts `block` in the layout immediately after `after`.
+pub fn FunctionBuilder.insert_block_after(
+    mut b: FunctionBuilder,
+    block: branelift_ir.Block,
+    after: branelift_ir.Block,
+) {
+    b.func.layout.insert_block_after(block, after)
+}
+
+/// Returns `true` if `block` has already been terminated by a terminator instruction.
+@inline
+pub fn FunctionBuilder.is_block_filled(b: FunctionBuilder, block: branelift_ir.Block) -> bool {
+    b.ctx.ssa.is_filled(block)
+}
+
+/// Returns `true` if the current block has already been terminated (`false` if no current block).
+@inline
+pub fn FunctionBuilder.is_filled(b: FunctionBuilder) -> bool {
+    match b.position.expand() {
+        .Some(blk) => b.ctx.ssa.is_filled(blk),
+        .None => false,
+    }
+}
+
+/// Returns `true` if no instructions or variable lookups have modified `block` yet.
+@inline
+pub fn FunctionBuilder.is_block_pristine(b: FunctionBuilder, block: branelift_ir.Block) -> bool {
+    b.ctx.ssa.is_pristine(block)
+}
+
+/// Returns `true` if the current block is pristine (`false` if no current block).
+@inline
+pub fn FunctionBuilder.is_pristine(b: FunctionBuilder) -> bool {
+    match b.position.expand() {
+        .Some(blk) => b.ctx.ssa.is_pristine(blk),
+        .None => false,
+    }
+}
+
+/// Returns `true` if `seal_block` has been called on `block`.
+@inline
+pub fn FunctionBuilder.is_sealed(b: FunctionBuilder, block: branelift_ir.Block) -> bool {
+    b.ctx.ssa.is_sealed(block)
+}
+
+/// Returns `true` if the current block is sealed with no predecessors and is not the entry block.
+pub fn FunctionBuilder.is_unreachable(b: FunctionBuilder) -> bool {
+    let .Some(cur) = b.position.expand() else {
+        return false
+    }
+    let is_entry: bool = match b.func.layout.entry_block() {
+        .Some(entry) => entry == cur,
+        .None => false,
+    }
+    !is_entry && b.ctx.ssa.is_sealed(cur) && !b.ctx.ssa.has_any_predecessors(cur)
+}
+
+/// Switches instruction insertion to `block`.
+///
+/// The previous block (if any) must be pristine, filled, or unreachable, and `block` must not
+/// already be filled.
+pub fn FunctionBuilder.switch_to_block(mut b: FunctionBuilder, block: branelift_ir.Block) {
+    if b.position.expand() is .Some(prev) {
+        assert b.is_unreachable() || b.is_block_pristine(prev) || b.is_block_filled(prev)
+    }
+    assert !b.is_block_filled(block)
+    b.position = branelift_entity.PackedOption.from<branelift_ir.Block>(block)
+}
+
+/// Ensures the current block is linked into `b.func.layout` and marks it non-pristine.
+pub fn FunctionBuilder.ensure_inserted_block(mut b: FunctionBuilder) {
+    let .Some(block) = b.position.expand() else {
+        assert false
+        return
+    }
+    if b.ctx.ssa.is_pristine(block) {
+        if !b.func.layout.is_block_inserted(block) {
+            b.func.layout.append_block(block)
+        }
+        b.ctx.ssa.mark_block_non_pristine(block)
+    } else {
+        assert !b.ctx.ssa.is_filled(block)
+    }
+}
+
+/// Records SSA side effects by marking any block that received a zero-initializer non-pristine.
+priv fn handle_ssa_side_effects(mut b: FunctionBuilder, se: SideEffects) {
+    for i: u64 in 0..se.instructions_added_to_blocks.len() {
+        b.ctx.ssa.mark_block_non_pristine(se.instructions_added_to_blocks[i])
+    }
+}
+
+/// Seals `block`, resolving any pending SSA block parameters from its declared predecessors.
+pub fn FunctionBuilder.seal_block(mut b: FunctionBuilder, block: branelift_ir.Block) {
+    let se: SideEffects = b.ctx.ssa.seal_block(mut b.func, block)
+    handle_ssa_side_effects(mut b, se)
+}
+
+/// Seals all unsealed blocks in the function.
+pub fn FunctionBuilder.seal_all_blocks(mut b: FunctionBuilder) {
+    let se: SideEffects = b.ctx.ssa.seal_all_blocks(mut b.func)
+    handle_ssa_side_effects(mut b, se)
+}
+
+/// Appends a user block parameter of type `ty` to pristine `block`, returning its SSA `Value`.
+pub fn FunctionBuilder.append_block_param(
+    mut b: FunctionBuilder,
+    block: branelift_ir.Block,
+    ty: branelift_ir.Type,
+) -> branelift_ir.Value {
+    assert b.ctx.ssa.is_pristine(block)
+    b.func.dfg.append_block_param(block, ty)
+}
+
+/// Appends block parameters to `block` matching every parameter in `b.func.signature.params`.
+pub fn FunctionBuilder.append_block_params_for_function_params(
+    mut b: FunctionBuilder,
+    block: branelift_ir.Block,
+) {
+    assert !b.ctx.ssa.has_any_predecessors(block)
+    assert b.ctx.ssa.is_pristine(block)
+    let param_tys: Vec<branelift_ir.Type> = Vec.with_capacity<branelift_ir.Type>(b.func.signature.params.len())
+    let params: [branelift_ir.AbiParam] = b.func.signature.params.view_of()
+    for i: u64 in 0..params.len {
+        param_tys.push(params[i].value_type)
+    }
+    for i: u64 in 0..param_tys.len() {
+        let _ = b.func.dfg.append_block_param(block, param_tys[i])
+    }
+}
+
+/// Appends block parameters to `block` matching every return type in `b.func.signature.returns`.
+pub fn FunctionBuilder.append_block_params_for_function_returns(
+    mut b: FunctionBuilder,
+    block: branelift_ir.Block,
+) {
+    assert b.ctx.ssa.is_pristine(block)
+    let ret_tys: Vec<branelift_ir.Type> = Vec.with_capacity<branelift_ir.Type>(b.func.signature.returns.len())
+    let rets: [branelift_ir.AbiParam] = b.func.signature.returns.view_of()
+    for i: u64 in 0..rets.len {
+        ret_tys.push(rets[i].value_type)
+    }
+    for i: u64 in 0..ret_tys.len() {
+        let _ = b.func.dfg.append_block_param(block, ret_tys[i])
+    }
+}
+
+/// Borrows the slice of SSA parameters currently attached to `block`.
+@inline
+pub fn FunctionBuilder.block_params(
+    b: FunctionBuilder,
+    block: branelift_ir.Block,
+) -> [branelift_ir.Value] from { b } {
+    b.func.dfg.block_params(block)
+}
+
+/// Borrows the slice of SSA result values produced by `inst`.
+@inline
+pub fn FunctionBuilder.inst_results(
+    b: FunctionBuilder,
+    inst: branelift_ir.Inst,
+) -> [branelift_ir.Value] from { b } {
+    b.func.dfg.inst_results(inst)
+}
+
+/// Declares a mutable source variable of IR type `ty` and returns its `Variable` handle.
+pub fn FunctionBuilder.declare_var(mut b: FunctionBuilder, ty: branelift_ir.Type) -> Variable {
+    assert !ty.is_invalid()
+    b.ctx.ssa.declare_var(ty)
+}
+
+/// Defines `var` to hold SSA value `val` at the current block, returning `FrontendError` on
+/// undeclared variable, missing current block, or type mismatch.
+pub fn FunctionBuilder.def_var_checked(
+    mut b: FunctionBuilder,
+    var: Variable,
+    val: branelift_ir.Value,
+) fails { FrontendError } {
+    let .Some(block) = b.position.expand() else {
+        fail FrontendError.NoCurrentBlock
+    }
+    let .Some(expected_ty) = b.ctx.ssa.var_type(var) else {
+        fail FrontendError.UndeclaredVariable
+    }
+    if expected_ty != b.func.dfg.value_type(val) {
+        fail FrontendError.TypeMismatch
+    }
+    b.ctx.ssa.def_var(var, val, block)
+}
+
+/// Defines `var` to hold SSA value `val` at the current block; traps on mismatch or undeclared var.
+pub fn FunctionBuilder.def_var(mut b: FunctionBuilder, var: Variable, val: branelift_ir.Value) {
+    let .Some(block) = b.position.expand() else {
+        assert false
+        return
+    }
+    let .Some(expected_ty) = b.ctx.ssa.var_type(var) else {
+        assert false
+        return
+    }
+    assert expected_ty == b.func.dfg.value_type(val)
+    b.ctx.ssa.def_var(var, val, block)
+}
+
+/// Resolves the current SSA value of `var` at the current block, failing if `var` is undeclared
+/// or no current block is selected.
+pub fn FunctionBuilder.use_var_checked(
+    mut b: FunctionBuilder,
+    var: Variable,
+) -> branelift_ir.Value fails { FrontendError } {
+    let .Some(block) = b.position.expand() else {
+        fail FrontendError.NoCurrentBlock
+    }
+    let .Some(ty) = b.ctx.ssa.var_type(var) else {
+        fail FrontendError.UndeclaredVariable
+    }
+    b.ensure_inserted_block()
+    let (val, se) = b.ctx.ssa.use_var_with_effects(mut b.func, var, ty, block)
+    handle_ssa_side_effects(mut b, se)
+    val
+}
+
+/// Resolves the current SSA value of `var` at the current block; traps if undeclared or no block.
+pub fn FunctionBuilder.use_var(mut b: FunctionBuilder, var: Variable) -> branelift_ir.Value {
+    let .Some(block) = b.position.expand() else {
+        assert false
+        return branelift_ir.Value.from_u32(0u32)
+    }
+    let .Some(ty) = b.ctx.ssa.var_type(var) else {
+        assert false
+        return branelift_ir.Value.from_u32(0u32)
+    }
+    b.ensure_inserted_block()
+    let (val, se) = b.ctx.ssa.use_var_with_effects(mut b.func, var, ty, block)
+    handle_ssa_side_effects(mut b, se)
+    val
+}
+
+/// Allocates a sized stack slot in the function being built.
+@inline
+pub fn FunctionBuilder.create_sized_stack_slot(
+    mut b: FunctionBuilder,
+    data: branelift_ir.StackSlotData,
+) -> branelift_ir.StackSlot {
+    b.func.create_stack_slot(data)
+}
+
+/// Imports a function signature into `b.func.dfg` for indirect or external calls.
+@inline
+pub fn FunctionBuilder.import_signature(
+    mut b: FunctionBuilder,
+    move sig: branelift_ir.Signature,
+) -> branelift_ir.SigRef {
+    b.func.dfg.import_signature(move sig)
+}
+
+/// Imports an external function into `b.func.dfg` for direct calls.
+@inline
+pub fn FunctionBuilder.import_function(
+    mut b: FunctionBuilder,
+    move data: branelift_ir.ExtFuncData,
+) -> branelift_ir.FuncRef {
+    b.func.dfg.import_function(move data)
+}
+
+/// Declares a global value in the function being built.
+@inline
+pub fn FunctionBuilder.create_global_value(
+    mut b: FunctionBuilder,
+    move data: branelift_ir.GlobalValueData,
+) -> branelift_ir.GlobalValue {
+    b.func.create_global_value(move data)
+}
+
+/// Allocates a jump table in the function being built.
+@inline
+pub fn FunctionBuilder.create_jump_table(
+    mut b: FunctionBuilder,
+    move data: branelift_ir.JumpTableData,
+) -> branelift_ir.JumpTable {
+    b.func.create_jump_table(move data)
+}
+
+/// Appends `data` with controlling typevar `ctrl_ty` to the current block, automatically updating
+/// source locations, CFG predecessor edges in `SSABuilder`, and block filled status.
+pub fn FunctionBuilder.emit_inst(
+    mut b: FunctionBuilder,
+    data: branelift_ir.InstructionData,
+    ctrl_ty: branelift_ir.Type,
+) -> branelift_ir.Inst {
+    b.ensure_inserted_block()
+    let .Some(block) = b.position.expand() else {
+        assert false
+        return branelift_ir.Inst.from_u32(0u32)
+    }
+
+    let inst: branelift_ir.Inst = b.func.dfg.create_inst(data)
+    let _ = b.func.dfg.create_inst_results(inst, ctrl_ty)
+    b.func.layout.append_inst(inst, block)
+    if !b.srcloc.is_default() {
+        b.func.set_srcloc(inst, b.srcloc)
+    }
+
+    match data {
+        .Jump { destination, .. } => {
+            let target: branelift_ir.Block = b.func.dfg.block_call_target(destination)
+            b.ctx.ssa.declare_block_predecessor(block, target, inst)
+        }
+        .Brif { blocks, .. } => {
+            let then_blk: branelift_ir.Block = b.func.dfg.block_call_target(blocks[0])
+            let else_blk: branelift_ir.Block = b.func.dfg.block_call_target(blocks[1])
+            b.ctx.ssa.declare_block_predecessor(block, then_blk, inst)
+            if else_blk != then_blk {
+                b.ctx.ssa.declare_block_predecessor(block, else_blk, inst)
+            }
+        }
+        .BranchTable { table, .. } => {
+            let unique = branelift_entity.EntitySet.new<branelift_ir.Block>()
+            let dests: Vec<branelift_ir.Block> = Vec.new<branelift_ir.Block>()
+            let jt_view = b.func.jump_tables.at(table)
+            let def_blk: branelift_ir.Block = b.func.dfg.block_call_target(jt_view.default_block)
+            if unique.insert(def_blk) {
+                dests.push(def_blk)
+            }
+            let targets: [branelift_ir.BlockCall] = jt_view.targets.view_of()
+            for i: u64 in 0..targets.len {
+                let target: branelift_ir.Block = b.func.dfg.block_call_target(targets[i])
+                if unique.insert(target) {
+                    dests.push(target)
+                }
+            }
+            for i: u64 in 0..dests.len() {
+                b.ctx.ssa.declare_block_predecessor(block, dests[i], inst)
+            }
+        }
+        _ => {
+            assert !data.opcode().is_branch()
+        }
+    }
+
+    if data.opcode().is_terminator() {
+        b.ctx.ssa.mark_block_filled(block)
+    }
+    inst
+}
+
+/// Validates that all non-pristine blocks are sealed and filled, clears `b.ctx`, and returns both
+/// the completed `Function` and cleared `FunctionBuilderContext` for reuse.
+pub fn FunctionBuilder.finalize_into(
+    move b: FunctionBuilder,
+) -> (branelift_ir.Function, FunctionBuilderContext) {
+    let FunctionBuilder { func, ctx, .. } = move b
+    let keys: Vec<branelift_ir.Block> = ctx.ssa.block_keys()
+    for i: u64 in 0..keys.len() {
+        let blk: branelift_ir.Block = keys[i]
+        if !ctx.ssa.is_pristine(blk) {
+            assert ctx.ssa.is_sealed(blk)
+            assert ctx.ssa.is_filled(blk)
+        }
+    }
+    ctx.clear()
+    (move func, move ctx)
+}
+
+/// Validates that all non-pristine blocks are sealed and filled, returning the completed `Function`.
+pub fn FunctionBuilder.finalize(move b: FunctionBuilder) -> branelift_ir.Function {
+    let (func, _) = b.finalize_into()
+    move func
+}
+
+/// Validates that all non-pristine blocks are sealed and filled, failing with `FrontendError`
+/// instead of trapping if any block remains unsealed or unfilled.
+pub fn FunctionBuilder.finalize_checked(
+    move b: FunctionBuilder,
+) -> branelift_ir.Function fails { FrontendError } {
+    let FunctionBuilder { func, ctx, .. } = move b
+    let keys: Vec<branelift_ir.Block> = ctx.ssa.block_keys()
+    for i: u64 in 0..keys.len() {
+        let blk: branelift_ir.Block = keys[i]
+        if !ctx.ssa.is_pristine(blk) {
+            if !ctx.ssa.is_sealed(blk) {
+                fail FrontendError.UnsealedBlocksRemain
+            }
+            if !ctx.ssa.is_filled(blk) {
+                fail FrontendError.BlockAlreadyFilled
+            }
+        }
+    }
+    ctx.clear()
+    move func
+}

@@ -1,0 +1,581 @@
+/// Braun et al. (2013) on-the-fly SSA construction algorithm (`SSABuilder`) with incomplete CFG
+/// handling, loop-header sealing, trivial-phi elimination, and zero-initializer fallback.
+namespace branelift_frontend
+
+/// A CFG predecessor edge storing the source basic block and its terminating branch instruction.
+@derive(Copy, Eq, Hash, Show)
+pub struct Predecessor {
+    pub block: branelift_ir.Block
+    pub inst: branelift_ir.Inst
+}
+
+/// Side effects recorded during `use_var`, `seal_block`, or `seal_all_blocks`.
+@derive(Eq)
+pub struct SideEffects {
+    /// Blocks into which a zero-initializer instruction was inserted for an undefined variable.
+    pub instructions_added_to_blocks: Vec<branelift_ir.Block>
+}
+
+/// Creates an empty `SideEffects` record.
+@inline pub fn SideEffects.new() -> SideEffects { SideEffects { instructions_added_to_blocks: Vec.new<branelift_ir.Block>() } }
+/// Returns `true` if no side effects were recorded.
+@inline pub fn SideEffects.is_empty(se: SideEffects) -> bool { se.instructions_added_to_blocks.is_empty() }
+/// Clears all recorded side effects while keeping backing capacity.
+@inline pub fn SideEffects.clear(mut se: SideEffects) { se.instructions_added_to_blocks.clear() }
+
+/// Per-block SSA construction state stored densely in `SSABuilder.blocks`.
+@derive(Copy, Eq)
+priv struct SSABlockData {
+    priv pred_blocks: branelift_entity.EntityList<branelift_ir.Block>
+    priv pred_insts: branelift_entity.EntityList<branelift_ir.Inst>
+    priv undef_vars: branelift_entity.EntityList<Variable>
+    priv undef_vals: branelift_entity.EntityList<branelift_ir.Value>
+    priv single_predecessor: branelift_entity.PackedOption<branelift_ir.Block>
+    priv sealed: bool
+    priv filled: bool
+    priv pristine: bool
+}
+
+/// Creates a fresh unsealed, unfilled, pristine `SSABlockData`.
+@inline
+priv fn empty_ssa_block_data() -> SSABlockData {
+    SSABlockData {
+        pred_blocks: branelift_entity.EntityList.new<branelift_ir.Block>(),
+        pred_insts: branelift_entity.EntityList.new<branelift_ir.Inst>(),
+        undef_vars: branelift_entity.EntityList.new<Variable>(),
+        undef_vals: branelift_entity.EntityList.new<branelift_ir.Value>(),
+        single_predecessor: branelift_entity.PackedOption.none<branelift_ir.Block>(),
+        sealed: false,
+        filled: false,
+        pristine: true,
+    }
+}
+
+/// Explicit state-machine frame replacing recursive predecessor traversal in `use_var`.
+@derive(Copy, Eq)
+priv enum LookupCall {
+    UseVar(branelift_ir.Block),
+    FinishPredecessors { sentinel: branelift_ir.Value, dest_block: branelift_ir.Block },
+}
+
+/// On-the-fly SSA construction engine implementing Braun et al. (CC 2013) with explicit stack
+/// traversal, unsealed loop headers, and trivial block-parameter elimination.
+pub struct SSABuilder {
+    priv var_types: branelift_entity.PrimaryMap<Variable, branelift_ir.Type>
+    priv variables: Vec<branelift_entity.SecondaryMap<branelift_ir.Block, branelift_entity.PackedOption<branelift_ir.Value>>>
+    priv blocks: branelift_entity.SecondaryMap<branelift_ir.Block, SSABlockData>
+    priv calls: Vec<LookupCall>
+    priv results: Vec<branelift_ir.Value>
+    priv side_effects: SideEffects
+    priv visited: branelift_entity.EntitySet<branelift_ir.Block>
+    priv block_pool: branelift_entity.ListPool<branelift_ir.Block>
+    priv inst_pool: branelift_entity.ListPool<branelift_ir.Inst>
+    priv var_pool: branelift_entity.ListPool<Variable>
+    priv val_pool: branelift_entity.ListPool<branelift_ir.Value>
+}
+
+/// Creates a new empty `SSABuilder`.
+pub fn SSABuilder.new() -> SSABuilder {
+    SSABuilder {
+        var_types: branelift_entity.PrimaryMap.new<Variable, branelift_ir.Type>(),
+        variables: Vec.new<branelift_entity.SecondaryMap<branelift_ir.Block, branelift_entity.PackedOption<branelift_ir.Value>>>(),
+        blocks: branelift_entity.SecondaryMap.new<branelift_ir.Block, SSABlockData>(empty_ssa_block_data()),
+        calls: Vec.new<LookupCall>(),
+        results: Vec.new<branelift_ir.Value>(),
+        side_effects: SideEffects.new(),
+        visited: branelift_entity.EntitySet.new<branelift_ir.Block>(),
+        block_pool: branelift_entity.ListPool.new<branelift_ir.Block>(),
+        inst_pool: branelift_entity.ListPool.new<branelift_ir.Inst>(),
+        var_pool: branelift_entity.ListPool.new<Variable>(),
+        val_pool: branelift_entity.ListPool.new<branelift_ir.Value>(),
+    }
+}
+
+/// Resets all SSA construction state while preserving allocated buffer capacities.
+pub fn SSABuilder.clear(mut ssa: SSABuilder) {
+    ssa.var_types.clear()
+    ssa.variables.clear()
+    ssa.blocks.clear()
+    ssa.calls.clear()
+    ssa.results.clear()
+    ssa.side_effects.clear()
+    ssa.visited.clear()
+    ssa.block_pool.clear()
+    ssa.inst_pool.clear()
+    ssa.var_pool.clear()
+    ssa.val_pool.clear()
+}
+
+/// Returns `true` if `ssa` contains no variables, blocks, or pending lookup state.
+pub fn SSABuilder.is_empty(ssa: SSABuilder) -> bool {
+    ssa.var_types.is_empty() && ssa.variables.is_empty() && ssa.blocks.is_empty()
+        && ssa.calls.is_empty() && ssa.results.is_empty() && ssa.side_effects.is_empty()
+}
+
+/// Ensures `ssa.variables` has a definition table slot for `var`.
+priv fn ensure_var_slot(mut ssa: SSABuilder, var: Variable) {
+    let idx: u64 = branelift_entity.EntityRef.index(var)
+    while ssa.variables.len() <= idx {
+        ssa.variables.push(
+            branelift_entity.SecondaryMap.new<branelift_ir.Block, branelift_entity.PackedOption<branelift_ir.Value>>(
+                branelift_entity.PackedOption.none<branelift_ir.Value>(),
+            ),
+        )
+    }
+}
+
+/// Reads the recorded local SSA definition of `var` in `block`, if any.
+@inline
+priv fn get_var_def(ssa: SSABuilder, var: Variable, block: branelift_ir.Block) -> Option<branelift_ir.Value> {
+    let idx: u64 = branelift_entity.EntityRef.index(var)
+    if idx >= ssa.variables.len() { return .None }
+    ssa.variables[idx].get_view(block).to_owned().expand()
+}
+
+/// Records `val` as the current definition of `var` in `block`.
+@inline
+priv fn set_var_def(mut ssa: SSABuilder, var: Variable, block: branelift_ir.Block, val: branelift_ir.Value) {
+    ensure_var_slot(mut ssa, var)
+    let idx: u64 = branelift_entity.EntityRef.index(var)
+    ssa.variables[idx].set(block, branelift_entity.PackedOption.from<branelift_ir.Value>(val))
+}
+
+/// Declares a new variable with IR type `ty` and returns its `Variable` handle.
+pub fn SSABuilder.declare_var(mut ssa: SSABuilder, ty: branelift_ir.Type) -> Variable {
+    let var: Variable = ssa.var_types.push(ty)
+    ensure_var_slot(mut ssa, var)
+    var
+}
+
+/// Returns the declared IR `Type` of `var`, or `.None` if `var` has not been declared.
+@inline
+pub fn SSABuilder.var_type(ssa: SSABuilder, var: Variable) -> Option<branelift_ir.Type> {
+    if ssa.var_types.get_view(var) is .Some(ty) { .Some(ty.to_owned()) } else { .None }
+}
+
+/// Declares `block` to the SSA builder so `seal_all_blocks` tracks it even before any edges exist.
+pub fn SSABuilder.declare_block(mut ssa: SSABuilder, block: branelift_ir.Block) {
+    if branelift_entity.EntityRef.index(block) >= ssa.blocks.len() {
+        ssa.blocks.set(block, empty_ssa_block_data())
+    }
+}
+
+/// Returns `true` if `seal_block` has been called on `block`.
+@inline pub fn SSABuilder.is_sealed(ssa: SSABuilder, block: branelift_ir.Block) -> bool { ssa.blocks.get_view(block).sealed }
+/// Returns `true` if `block` has been terminated by a filled terminator instruction.
+@inline pub fn SSABuilder.is_filled(ssa: SSABuilder, block: branelift_ir.Block) -> bool { ssa.blocks.get_view(block).filled }
+/// Returns `true` if no instructions or variable lookups have modified `block` yet.
+@inline pub fn SSABuilder.is_pristine(ssa: SSABuilder, block: branelift_ir.Block) -> bool { ssa.blocks.get_view(block).pristine }
+/// Marks `block` as non-pristine (instructions or SSA params have been added).
+pub fn SSABuilder.mark_block_non_pristine(mut ssa: SSABuilder, block: branelift_ir.Block) {
+    let bd: SSABlockData = ssa.blocks.get_cloned(block)
+    if bd.pristine { ssa.blocks.set(block, SSABlockData { pristine: false, ..bd }) }
+}
+/// Marks `block` as filled (a terminator instruction has been appended).
+pub fn SSABuilder.mark_block_filled(mut ssa: SSABuilder, block: branelift_ir.Block) {
+    let bd: SSABlockData = ssa.blocks.get_cloned(block)
+    ssa.blocks.set(block, SSABlockData { filled: true, pristine: false, ..bd })
+}
+/// Returns `true` if `block` has at least one declared predecessor edge.
+@inline pub fn SSABuilder.has_any_predecessors(ssa: SSABuilder, block: branelift_ir.Block) -> bool {
+    !ssa.blocks.get_view(block).pred_blocks.is_empty()
+}
+
+/// Returns all declared `(pred_block, branch_inst)` predecessors of `block`.
+pub fn SSABuilder.predecessors(ssa: SSABuilder, block: branelift_ir.Block) -> Vec<Predecessor> {
+    let bd = ssa.blocks.get_view(block)
+    let pbs: [branelift_ir.Block] = bd.pred_blocks.as_slice(ssa.block_pool)
+    let pis: [branelift_ir.Inst] = bd.pred_insts.as_slice(ssa.inst_pool)
+    let out: Vec<Predecessor> = Vec.with_capacity<Predecessor>(pbs.len)
+    for i: u64 in 0..pbs.len {
+        out.push(Predecessor { block: pbs[i], inst: pis[i] })
+    }
+    out
+}
+
+/// Returns the list of all materialized block keys tracked by `ssa`.
+pub fn SSABuilder.block_keys(ssa: SSABuilder) -> Vec<branelift_ir.Block> { ssa.blocks.keys() }
+
+/// Records a new CFG edge `pred -> succ` via branch instruction `inst`; traps if `succ` is sealed.
+pub fn SSABuilder.declare_block_predecessor(
+    mut ssa: SSABuilder,
+    pred: branelift_ir.Block,
+    succ: branelift_ir.Block,
+    inst: branelift_ir.Inst,
+) {
+    assert !ssa.is_sealed(succ)
+    let bd: SSABlockData = ssa.blocks.get_cloned(succ)
+    let pbs = bd.pred_blocks
+    let pis = bd.pred_insts
+    pbs.push(pred, mut ssa.block_pool)
+    pis.push(inst, mut ssa.inst_pool)
+    ssa.blocks.set(succ, SSABlockData { pred_blocks: pbs, pred_insts: pis, ..bd })
+}
+
+/// Records a new local SSA definition `val` for `var` inside `block`.
+pub fn SSABuilder.def_var(mut ssa: SSABuilder, var: Variable, val: branelift_ir.Value, block: branelift_ir.Block) {
+    set_var_def(mut ssa, var, block, val)
+}
+
+/// Takes and clears accumulated `SideEffects` from `ssa`.
+priv fn take_side_effects(mut ssa: SSABuilder) -> SideEffects {
+    let moved = SideEffects {
+        instructions_added_to_blocks: ssa.side_effects.instructions_added_to_blocks.clone(),
+    }
+    ssa.side_effects.clear()
+    moved
+}
+
+/// Inserts an instruction at the top of `block` (just before `before` if `block` was non-empty).
+priv fn insert_inst_at_top(
+    mut func: branelift_ir.Function,
+    block: branelift_ir.Block,
+    before: Option<branelift_ir.Inst>,
+    data: branelift_ir.InstructionData,
+    ctrl_ty: branelift_ir.Type,
+) -> branelift_ir.Value {
+    let inst: branelift_ir.Inst = func.dfg.create_inst(data)
+    let _ = func.dfg.create_inst_results(inst, ctrl_ty)
+    match before {
+        .Some(first) => func.layout.insert_inst(inst, first),
+        .None => func.layout.append_inst(inst, block),
+    }
+    func.dfg.first_result(inst)
+}
+
+/// Emits a zero-initializer instruction sequence of type `ty` at the top of `block`.
+priv fn emit_zero(mut func: branelift_ir.Function, block: branelift_ir.Block, ty: branelift_ir.Type) -> branelift_ir.Value {
+    let first_orig: Option<branelift_ir.Inst> = func.layout.first_inst(block)
+    if ty == branelift_ir.I128 {
+        let z64 = insert_inst_at_top(mut func, block, first_orig,
+            branelift_ir.InstructionData.UnaryImm { opcode: branelift_ir.Opcode.Iconst, imm: branelift_ir.Imm64.new(0i64) }, branelift_ir.I64)
+        return insert_inst_at_top(mut func, block, first_orig,
+            branelift_ir.InstructionData.Unary { opcode: branelift_ir.Opcode.Uextend, arg: z64 }, branelift_ir.I128)
+    }
+    if ty.is_int() {
+        return insert_inst_at_top(mut func, block, first_orig,
+            branelift_ir.InstructionData.UnaryImm { opcode: branelift_ir.Opcode.Iconst, imm: branelift_ir.Imm64.new(0i64) }, ty)
+    }
+    if ty == branelift_ir.F32 {
+        return insert_inst_at_top(mut func, block, first_orig,
+            branelift_ir.InstructionData.UnaryIeee32 { opcode: branelift_ir.Opcode.F32const, imm: branelift_ir.Ieee32.with_bits(0u32) }, branelift_ir.F32)
+    }
+    if ty == branelift_ir.F64 {
+        return insert_inst_at_top(mut func, block, first_orig,
+            branelift_ir.InstructionData.UnaryIeee64 { opcode: branelift_ir.Opcode.F64const, imm: branelift_ir.Ieee64.with_bits(0u64) }, branelift_ir.F64)
+    }
+    if ty.is_vector() {
+        let byte_len: u64 = ty.bytes().to_u64()
+        let zero_bytes: Vec<u8> = Vec.with_capacity<u8>(byte_len)
+        for _ in 0..byte_len { zero_bytes.push(0u8) }
+        let handle = func.dfg.insert_constant(branelift_ir.ConstantData.from_vec(move zero_bytes))
+        return insert_inst_at_top(mut func, block, first_orig,
+            branelift_ir.InstructionData.UnaryConst { opcode: branelift_ir.Opcode.Vconst, constant_handle: handle }, ty)
+    }
+    insert_inst_at_top(mut func, block, first_orig,
+        branelift_ir.InstructionData.Nullary { opcode: branelift_ir.Opcode.Null }, ty)
+}
+
+/// Removes block parameter `param` from its defining block and renumbers trailing parameters.
+priv fn remove_block_param(mut dfg: branelift_ir.DataFlowGraph, param: branelift_ir.Value) {
+    let .Param { block, .. } = dfg.values.at(param) else { assert false; return }
+    let bd: branelift_ir.BlockData = dfg.blocks.at(block).to_owned()
+    let params = bd.params
+    let slice: [branelift_ir.Value] = params.as_slice(dfg.value_lists)
+    let found_idx: Option<u64> = .None
+    for i: u64 in 0..slice.len {
+        if slice[i] == param {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else { assert false; return }
+    let _ = params.remove(idx, mut dfg.value_lists)
+    let remaining: [branelift_ir.Value] = params.as_slice(dfg.value_lists)
+    let updates: Vec<(branelift_ir.Value, branelift_ir.Type, u16)> =
+        Vec.with_capacity<(branelift_ir.Value, branelift_ir.Type, u16)>(remaining.len - idx)
+    for i: u64 in idx..remaining.len {
+        let v: branelift_ir.Value = remaining[i]
+        updates.push((v, dfg.value_type(v), i.to_u16()))
+    }
+    for i: u64 in 0..updates.len() {
+        let (v, vty, new_num) = updates[i]
+        dfg.values.set(v, branelift_ir.ValueData.Param { ty: vty, num: new_num, block })
+    }
+    dfg.blocks.set(block, branelift_ir.BlockData { params, cold: bd.cold })
+}
+
+/// Appends `val` to the argument list of `bc` if its target equals `dest_block`.
+priv fn append_arg_to_block_call(
+    mut dfg: branelift_ir.DataFlowGraph,
+    bc: branelift_ir.BlockCall,
+    dest_block: branelift_ir.Block,
+    val: branelift_ir.Value,
+) {
+    let bcd: branelift_ir.BlockCallData = dfg.block_calls.at(bc).to_owned()
+    if bcd.block == dest_block {
+        let args = bcd.args
+        args.push(val, mut dfg.value_lists)
+        dfg.block_calls.set(bc, branelift_ir.BlockCallData { block: bcd.block, args })
+    }
+}
+
+/// Appends `val` to every `BlockCall` on branch instruction `branch` targeting `dest_block`.
+priv fn append_branch_arg(
+    mut func: branelift_ir.Function,
+    branch: branelift_ir.Inst,
+    dest_block: branelift_ir.Block,
+    val: branelift_ir.Value,
+) {
+    let data: branelift_ir.InstructionData = func.dfg.insts.at(branch).to_owned()
+    match data {
+        .Jump { destination, .. } => {
+            append_arg_to_block_call(mut func.dfg, destination, dest_block, val)
+        }
+        .Brif { blocks, .. } => {
+            append_arg_to_block_call(mut func.dfg, blocks[0], dest_block, val)
+            if blocks[1] != blocks[0] {
+                append_arg_to_block_call(mut func.dfg, blocks[1], dest_block, val)
+            }
+        }
+        .BranchTable { table, .. } => {
+            let bcs: Vec<branelift_ir.BlockCall> = Vec.new<branelift_ir.BlockCall>()
+            let jt_view = func.jump_tables.at(table)
+            bcs.push(jt_view.default_block)
+            let targets: [branelift_ir.BlockCall] = jt_view.targets.view_of()
+            for i: u64 in 0..targets.len { bcs.push(targets[i]) }
+            let seen = branelift_entity.EntitySet.new<branelift_ir.BlockCall>()
+            for i: u64 in 0..bcs.len() {
+                if seen.insert(bcs[i]) {
+                    append_arg_to_block_call(mut func.dfg, bcs[i], dest_block, val)
+                }
+            }
+        }
+        _ => { assert false }
+    }
+}
+
+/// Schedules predecessor lookups for `sentinel` on `dest_block` in reverse stack order.
+priv fn begin_predecessors_lookup(mut ssa: SSABuilder, sentinel: branelift_ir.Value, dest_block: branelift_ir.Block) {
+    ssa.calls.push(LookupCall.FinishPredecessors { sentinel, dest_block })
+    let pbs: [branelift_ir.Block] = ssa.blocks.get_view(dest_block).pred_blocks.as_slice(ssa.block_pool)
+    let i: u64 = pbs.len
+    while i > 0u64 {
+        i = i - 1u64
+        ssa.calls.push(LookupCall.UseVar(pbs[i]))
+    }
+}
+
+/// Walks single-predecessor chains looking for an existing definition of `var`, inserting a new
+/// block parameter if none is found or if a dead cycle is encountered.
+priv fn find_var(
+    mut ssa: SSABuilder,
+    mut func: branelift_ir.Function,
+    var: Variable,
+    ty: branelift_ir.Type,
+    start_block: branelift_ir.Block,
+) -> (branelift_ir.Value, branelift_ir.Block) {
+    ssa.visited.clear()
+    let block: branelift_ir.Block = start_block
+    while ssa.blocks.get_view(block).single_predecessor.expand() is .Some(pred) {
+        if !ssa.visited.insert(block) { break }
+        block = pred
+        if get_var_def(ssa, var, block) is .Some(raw_val) {
+            let resolved: branelift_ir.Value = func.dfg.resolve_aliases(raw_val)
+            ssa.results.push(resolved)
+            return (resolved, block)
+        }
+    }
+
+    let val: branelift_ir.Value = func.dfg.append_block_param(block, ty)
+    set_var_def(mut ssa, var, block, val)
+
+    let bd: SSABlockData = ssa.blocks.get_cloned(block)
+    if bd.sealed {
+        begin_predecessors_lookup(mut ssa, val, block)
+    } else {
+        let uvars = bd.undef_vars
+        let uvals = bd.undef_vals
+        uvars.push(var, mut ssa.var_pool)
+        uvals.push(val, mut ssa.val_pool)
+        ssa.blocks.set(block, SSABlockData { undef_vars: uvars, undef_vals: uvals, ..bd })
+        ssa.results.push(val)
+    }
+    (val, block)
+}
+
+/// Resolves `var` in `start_block`, pushing its SSA value onto `ssa.results` or scheduling
+/// predecessor lookups when `start_block` is sealed and has no local definition.
+priv fn use_var_nonlocal(
+    mut ssa: SSABuilder,
+    mut func: branelift_ir.Function,
+    var: Variable,
+    ty: branelift_ir.Type,
+    start_block: branelift_ir.Block,
+) {
+    if get_var_def(ssa, var, start_block) is .Some(raw_val) {
+        ssa.results.push(func.dfg.resolve_aliases(raw_val))
+        return
+    }
+    let (val, from) = find_var(mut ssa, mut func, var, ty, start_block)
+    let cur: branelift_ir.Block = start_block
+    while cur != from {
+        set_var_def(mut ssa, var, cur, val)
+        let .Some(pred) = ssa.blocks.get_view(cur).single_predecessor.expand() else { break }
+        cur = pred
+    }
+}
+
+/// Completes a predecessor lookup for `sentinel` at `dest_block`: eliminates trivial phis by
+/// aliasing and removing `sentinel`, emits a zero constant on undefined entry paths, or retains
+/// `sentinel` and appends predecessor arguments to incoming branch `BlockCall`s.
+priv fn finish_predecessors_lookup(
+    mut ssa: SSABuilder,
+    mut func: branelift_ir.Function,
+    sentinel: branelift_ir.Value,
+    dest_block: branelift_ir.Block,
+) -> branelift_ir.Value {
+    let pred_insts_list = ssa.blocks.get_view(dest_block).pred_insts
+    let num_preds: u64 = pred_insts_list.len(ssa.inst_pool)
+    let start_idx: u64 = ssa.results.len() - num_preds
+
+    let incoming: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(num_preds)
+    for i: u64 in start_idx..ssa.results.len() { incoming.push(ssa.results[i]) }
+    ssa.results.truncate(start_idx)
+
+    let unique: Option<branelift_ir.Value> = .None
+    let trivial: bool = for i: u64 in 0..incoming.len() {
+        let resolved: branelift_ir.Value = func.dfg.resolve_aliases(incoming[i])
+        if resolved != sentinel {
+            match unique {
+                .None => { unique = .Some(resolved) }
+                .Some(prev) => { if prev != resolved { break false } }
+            }
+        }
+    } else {
+        true
+    }
+
+    if trivial {
+        let pred_val: branelift_ir.Value = match unique {
+            .Some(v) => v,
+            .None => {
+                if !func.layout.is_block_inserted(dest_block) {
+                    func.layout.append_block(dest_block)
+                }
+                ssa.side_effects.instructions_added_to_blocks.push(dest_block)
+                emit_zero(mut func, dest_block, func.dfg.value_type(sentinel))
+            }
+        }
+        remove_block_param(mut func.dfg, sentinel)
+        func.dfg.change_to_alias(sentinel, pred_val)
+        return pred_val
+    }
+
+    let branch_insts: Vec<branelift_ir.Inst> = Vec.with_capacity<branelift_ir.Inst>(num_preds)
+    let pis: [branelift_ir.Inst] = pred_insts_list.as_slice(ssa.inst_pool)
+    for i: u64 in 0..pis.len { branch_insts.push(pis[i]) }
+    for i: u64 in 0..num_preds {
+        let arg_val: branelift_ir.Value = func.dfg.resolve_aliases(incoming[i])
+        append_branch_arg(mut func, branch_insts[i], dest_block, arg_val)
+    }
+    sentinel
+}
+
+/// Drives the explicit lookup stack until a single resolved `Value` remains on `ssa.results`.
+priv fn run_state_machine(
+    mut ssa: SSABuilder,
+    mut func: branelift_ir.Function,
+    var: Variable,
+    ty: branelift_ir.Type,
+) -> branelift_ir.Value {
+    while !ssa.calls.is_empty() {
+        let call: LookupCall = try { ssa.calls.pop()? } catch { std.NotFound => break }
+        match call {
+            .UseVar(pred_block) => use_var_nonlocal(mut ssa, mut func, var, ty, pred_block),
+            .FinishPredecessors { sentinel, dest_block } => {
+                let val = finish_predecessors_lookup(mut ssa, mut func, sentinel, dest_block)
+                ssa.results.push(val)
+            }
+        }
+    }
+    assert ssa.results.len() == 1u64
+    let res: branelift_ir.Value = ssa.results[0]
+    ssa.results.clear()
+    res
+}
+
+/// Resolves the SSA `Value` of `var` (with type `ty`) at `block`, returning `(value, side_effects)`.
+pub fn SSABuilder.use_var_with_effects(
+    mut ssa: SSABuilder,
+    mut func: branelift_ir.Function,
+    var: Variable,
+    ty: branelift_ir.Type,
+    block: branelift_ir.Block,
+) -> (branelift_ir.Value, SideEffects) {
+    assert ssa.calls.is_empty() && ssa.results.is_empty() && ssa.side_effects.is_empty()
+    use_var_nonlocal(mut ssa, mut func, var, ty, block)
+    let val: branelift_ir.Value = run_state_machine(mut ssa, mut func, var, ty)
+    (val, take_side_effects(mut ssa))
+}
+
+/// Resolves the SSA `Value` of `var` (with type `ty`) at `block`.
+pub fn SSABuilder.use_var(
+    mut ssa: SSABuilder,
+    mut func: branelift_ir.Function,
+    var: Variable,
+    ty: branelift_ir.Type,
+    block: branelift_ir.Block,
+) -> branelift_ir.Value {
+    let (val, _) = ssa.use_var_with_effects(mut func, var, ty, block)
+    val
+}
+
+/// Seals `block` if unsealed, resolving all pending loop-header block parameters in FIFO order.
+priv fn seal_one_block(mut ssa: SSABuilder, mut func: branelift_ir.Function, block: branelift_ir.Block) {
+    let bd: SSABlockData = ssa.blocks.get_cloned(block)
+    if bd.sealed { return }
+
+    let uvars = bd.undef_vars
+    let uvals = bd.undef_vals
+    let single_pred: branelift_entity.PackedOption<branelift_ir.Block> =
+        if bd.pred_blocks.len(ssa.block_pool) == 1u64 {
+            let p: branelift_ir.Block = bd.pred_blocks.get(0u64, ssa.block_pool) ?? block
+            branelift_entity.PackedOption.from<branelift_ir.Block>(p)
+        } else {
+            branelift_entity.PackedOption.none<branelift_ir.Block>()
+        }
+
+    ssa.blocks.set(block, SSABlockData {
+        undef_vars: branelift_entity.EntityList.new<Variable>(),
+        undef_vals: branelift_entity.EntityList.new<branelift_ir.Value>(),
+        single_predecessor: single_pred,
+        sealed: true,
+        ..bd
+    })
+
+    let count: u64 = uvars.len(ssa.var_pool)
+    for idx: u64 in 0..count {
+        let .Some(var) = uvars.get(idx, ssa.var_pool) else { break }
+        let .Some(val) = uvals.get(idx, ssa.val_pool) else { break }
+        assert ssa.calls.is_empty() && ssa.results.is_empty()
+        begin_predecessors_lookup(mut ssa, val, block)
+        let _ = run_state_machine(mut ssa, mut func, var, func.dfg.value_type(val))
+    }
+    uvars.clear(mut ssa.var_pool)
+    uvals.clear(mut ssa.val_pool)
+}
+
+/// Seals `block`, declaring all predecessors registered and resolving pending loop phis.
+pub fn SSABuilder.seal_block(mut ssa: SSABuilder, mut func: branelift_ir.Function, block: branelift_ir.Block) -> SideEffects {
+    assert !ssa.is_sealed(block)
+    seal_one_block(mut ssa, mut func, block)
+    take_side_effects(mut ssa)
+}
+
+/// Seals every unsealed block tracked by `ssa`.
+pub fn SSABuilder.seal_all_blocks(mut ssa: SSABuilder, mut func: branelift_ir.Function) -> SideEffects {
+    let keys: Vec<branelift_ir.Block> = ssa.blocks.keys()
+    for i: u64 in 0..keys.len() { seal_one_block(mut ssa, mut func, keys[i]) }
+    take_side_effects(mut ssa)
+}

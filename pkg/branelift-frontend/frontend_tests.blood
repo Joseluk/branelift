@@ -1,0 +1,519 @@
+/// Unit tests for `Variable`, `FrontendError`, Braun et al. SSA construction, trivial-phi
+/// elimination, loops, nested loops, undefined variable zero-init, and `br_table` SSA edges.
+namespace branelift_frontend
+
+/// Helper constructing a `Function` with `name`, `params`, and `returns` using `CallConv.Fast`.
+priv fn test_func(
+    name: str,
+    params: [branelift_ir.Type],
+    returns: [branelift_ir.Type],
+) -> branelift_ir.Function {
+    let sig = branelift_ir.Signature.new(branelift_ir.CallConv.Fast)
+    for i: u64 in 0..params.len {
+        sig.params.push(branelift_ir.AbiParam.new(params[i]))
+    }
+    for i: u64 in 0..returns.len {
+        sig.returns.push(branelift_ir.AbiParam.new(returns[i]))
+    }
+    branelift_ir.Function.with_name_signature(branelift_ir.ExternalName.testcase(name), move sig)
+}
+
+test "Variable entity ref, reserved value, packed option, and error checks" {
+    let v0 = Variable.from_u32(0u32)
+    let v5 = Variable.from_u32(5u32)
+    assert v0.as_u32() == 0u32 && v0.raw == 0u32
+    assert v5.as_u32() == 5u32
+    assert branelift_entity.EntityRef.index(v5) == 5u64
+    let v5_from_ref: Variable = branelift_entity.EntityRef.new(5u64)
+    assert v5_from_ref == v5
+    assert v0 < v5
+    assert !branelift_entity.ReservedValue.is_reserved_value(v5)
+
+    let res: Variable = branelift_entity.ReservedValue.reserved_value()
+    assert branelift_entity.ReservedValue.is_reserved_value(res)
+    assert Variable.from_bits(res.as_bits()) == res
+
+    let pv = branelift_entity.PackedOption.from<Variable>(v5)
+    assert pv.is_some() && pv.expand() == .Some(v5)
+    assert branelift_entity.PackedOption.none<Variable>().is_none()
+
+    // Checked error paths on FunctionBuilder.
+    let b = FunctionBuilder.new(test_func("err_check", [], []))
+    let x = b.declare_var(branelift_ir.I32)
+    let no_blk_err: Option<FrontendError> = try {
+        let _ = b.use_var_checked(x)?
+        .None
+    } catch { e => .Some(e) }
+    assert no_blk_err == .Some(FrontendError.NoCurrentBlock)
+
+    let entry = b.create_block()
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let bad_var = Variable.from_u32(99u32)
+    let undecl_err: Option<FrontendError> = try {
+        let _ = b.use_var_checked(bad_var)?
+        .None
+    } catch { e => .Some(e) }
+    assert undecl_err == .Some(FrontendError.UndeclaredVariable)
+
+    let v64 = b.ins_iconst(branelift_ir.I64, 7i64)
+    let ty_err: Option<FrontendError> = try {
+        b.def_var_checked(x, v64)?
+        .None
+    } catch { e => .Some(e) }
+    assert ty_err == .Some(FrontendError.TypeMismatch)
+
+    let unsealed = b.create_block()
+    let _ = b.ins_jump(unsealed, [])
+    b.switch_to_block(unsealed)
+    let _ = b.ins_return([])
+    let unsealed_err: Option<FrontendError> = try {
+        let _ = b.finalize_checked()?
+        .None
+    } catch { e => .Some(e) }
+    assert unsealed_err == .Some(FrontendError.UnsealedBlocksRemain)
+}
+
+test "straight-line variable reassignments emit zero spurious block params" {
+    let b = FunctionBuilder.new(test_func("straight", [branelift_ir.I64], [branelift_ir.I64]))
+    let b0 = b.create_block()
+    let b1 = b.create_block()
+    b.append_block_params_for_function_params(b0)
+    b.switch_to_block(b0)
+    b.seal_block(b0)
+
+    let x = b.declare_var(branelift_ir.I64)
+    let p0 = b.block_params(b0)[0]
+    b.def_var(x, p0)
+
+    let c1 = b.ins_iconst(branelift_ir.I64, 10i64)
+    let s1 = b.ins_iadd(b.use_var(x), c1)
+    b.def_var(x, s1)
+
+    let c2 = b.ins_iconst(branelift_ir.I64, 2i64)
+    let s2 = b.ins_imul(b.use_var(x), c2)
+    b.def_var(x, s2)
+    let _ = b.ins_jump(b1, [])
+
+    b.switch_to_block(b1)
+    b.seal_block(b1)
+    let c3 = b.ins_iconst(branelift_ir.I64, 5i64)
+    let s3 = b.ins_isub(b.use_var(x), c3)
+    b.def_var(x, s3)
+    let ret = b.use_var(x)
+    let _ = b.ins_return([ret])
+
+    let func = b.finalize()
+    assert func.dfg.block_params(b0).len == 1u64
+    assert func.dfg.block_params(b1).len == 0u64
+
+    let clif = branelift_ir.write_function(func)
+    let expected = "function %straight(i64) -> i64 fast {\nblock0(v0: i64):\n    v1 = iconst.i64 10\n    v2 = iadd v0, v1\n    v3 = iconst.i64 2\n    v4 = imul v2, v3\n    jump block1\n\nblock1:\n    v5 = iconst.i64 5\n    v6 = isub.i64 v4, v5\n    return v6\n}\n"
+    assert clif == expected
+}
+
+test "diamond if-else merges two variable definitions with exactly one block param" {
+    let b = FunctionBuilder.new(test_func("diamond", [branelift_ir.I32], [branelift_ir.I64]))
+    let entry = b.create_block()
+    let then_blk = b.create_block()
+    let else_blk = b.create_block()
+    let merge = b.create_block()
+    b.append_block_params_for_function_params(entry)
+
+    let x = b.declare_var(branelift_ir.I64)
+
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let cond = b.block_params(entry)[0]
+    let _ = b.ins_brif(cond, then_blk, [], else_blk, [])
+
+    b.switch_to_block(then_blk)
+    b.seal_block(then_blk)
+    let v_then = b.ins_iconst(branelift_ir.I64, 100i64)
+    b.def_var(x, v_then)
+    let _ = b.ins_jump(merge, [])
+
+    b.switch_to_block(else_blk)
+    b.seal_block(else_blk)
+    let v_else = b.ins_iconst(branelift_ir.I64, 200i64)
+    b.def_var(x, v_else)
+    let _ = b.ins_jump(merge, [])
+
+    b.switch_to_block(merge)
+    b.seal_block(merge)
+    let merged = b.use_var(x)
+    let _ = b.ins_return([merged])
+
+    let func = b.finalize()
+    assert func.dfg.block_params(merge).len == 1u64
+    let clif = branelift_ir.write_function(func)
+    let expected = "function %diamond(i32) -> i64 fast {\nblock0(v0: i32):\n    brif v0, block1, block2\n\nblock1:\n    v1 = iconst.i64 100\n    jump block3(v1)\n\nblock2:\n    v2 = iconst.i64 200\n    jump block3(v2)\n\nblock3(v3: i64):\n    return v3\n}\n"
+    assert clif == expected
+}
+
+test "trivial phi elimination removes redundant block params in diamond and loop" {
+    // Part 1: diamond where both branches leave or assign the exact same SSA value.
+    let b = FunctionBuilder.new(test_func("trivial_diamond", [branelift_ir.I32, branelift_ir.I64], [branelift_ir.I64]))
+    let entry = b.create_block()
+    let left = b.create_block()
+    let right = b.create_block()
+    let merge = b.create_block()
+    b.append_block_params_for_function_params(entry)
+
+    let x = b.declare_var(branelift_ir.I64)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let cond = b.block_params(entry)[0]
+    let init_val = b.block_params(entry)[1]
+    b.def_var(x, init_val)
+    let _ = b.ins_brif(cond, left, [], right, [])
+
+    b.switch_to_block(left)
+    b.seal_block(left)
+    b.def_var(x, init_val)
+    let _ = b.ins_jump(merge, [])
+
+    b.switch_to_block(right)
+    b.seal_block(right)
+    let _ = b.ins_jump(merge, [])
+
+    b.switch_to_block(merge)
+    b.seal_block(merge)
+    let out = b.use_var(x)
+    assert out == init_val
+    let _ = b.ins_return([out])
+
+    let func = b.finalize()
+    assert func.dfg.block_params(merge).len == 0u64
+
+    // Part 2: unsealed loop where `k` is read inside the loop body but never reassigned.
+    let b2 = FunctionBuilder.new(test_func("trivial_loop", [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]))
+    let e2 = b2.create_block()
+    let hdr = b2.create_block()
+    let body = b2.create_block()
+    let exit = b2.create_block()
+    b2.append_block_params_for_function_params(e2)
+
+    let acc = b2.declare_var(branelift_ir.I64)
+    let k = b2.declare_var(branelift_ir.I64)
+
+    b2.switch_to_block(e2)
+    b2.seal_block(e2)
+    let n_val = b2.block_params(e2)[0]
+    let k_val = b2.block_params(e2)[1]
+    let zero = b2.ins_iconst(branelift_ir.I64, 0i64)
+    b2.def_var(acc, zero)
+    b2.def_var(k, k_val)
+    let _ = b2.ins_jump(hdr, [])
+
+    // Loop header stays unsealed until backedge is added.
+    b2.switch_to_block(hdr)
+    let cur_acc = b2.use_var(acc)
+    let cur_k = b2.use_var(k)
+    let cmp = b2.ins_icmp(branelift_ir.IntCC.SignedLessThan, cur_acc, n_val)
+    let _ = b2.ins_brif(cmp, body, [], exit, [])
+
+    b2.switch_to_block(body)
+    b2.seal_block(body)
+    let next_acc = b2.ins_iadd(b2.use_var(acc), cur_k)
+    b2.def_var(acc, next_acc)
+    let _ = b2.ins_jump(hdr, [])
+
+    b2.seal_block(hdr)
+    b2.switch_to_block(exit)
+    b2.seal_block(exit)
+    let final_val = b2.use_var(acc)
+    let _ = b2.ins_return([final_val])
+
+    let func2 = b2.finalize()
+    // Only `acc` should remain as a block param on `hdr`; `k` was eliminated as a trivial phi.
+    assert func2.dfg.block_params(hdr).len == 1u64
+    assert func2.dfg.resolve_aliases(cur_k) == k_val
+}
+
+test "factorial while loop with unsealed header generates exact minimal SSA" {
+    let b = FunctionBuilder.new(test_func("factorial", [branelift_ir.I64], [branelift_ir.I64]))
+    let entry = b.create_block()
+    let header = b.create_block()
+    let body = b.create_block()
+    let exit = b.create_block()
+    b.append_block_params_for_function_params(entry)
+
+    let v_n = b.declare_var(branelift_ir.I64)
+    let v_acc = b.declare_var(branelift_ir.I64)
+    let v_i = b.declare_var(branelift_ir.I64)
+
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let n_arg = b.block_params(entry)[0]
+    b.def_var(v_n, n_arg)
+    let one = b.ins_iconst(branelift_ir.I64, 1i64)
+    b.def_var(v_acc, one)
+    b.def_var(v_i, one)
+    let _ = b.ins_jump(header, [])
+
+    b.switch_to_block(header)
+    let i_val = b.use_var(v_i)
+    let n_val = b.use_var(v_n)
+    let cond = b.ins_icmp(branelift_ir.IntCC.SignedLessThanOrEqual, i_val, n_val)
+    let _ = b.ins_brif(cond, body, [], exit, [])
+
+    b.switch_to_block(body)
+    b.seal_block(body)
+    let acc_val = b.use_var(v_acc)
+    let prod = b.ins_imul(acc_val, b.use_var(v_i))
+    b.def_var(v_acc, prod)
+    let i_next = b.ins_iadd_imm(b.use_var(v_i), 1i64)
+    b.def_var(v_i, i_next)
+    let _ = b.ins_jump(header, [])
+
+    b.seal_block(header)
+
+    b.switch_to_block(exit)
+    b.seal_block(exit)
+    let res = b.use_var(v_acc)
+    let _ = b.ins_return([res])
+
+    let func = b.finalize()
+    // Header must have exactly 2 block params (`i` and `acc`); `n` is loop-invariant.
+    assert func.dfg.block_params(header).len == 2u64
+    let clif = branelift_ir.write_function(func)
+    assert clif.contains("jump block1(v1, v1)")
+    assert clif.contains("jump block1(v7, v6)")
+    assert clif.contains("block1(v2: i64, v5: i64):")
+    assert clif.contains("v3 -> v0")
+}
+
+test "fibonacci loop with three loop-carried variables and seal_all_blocks" {
+    let b = FunctionBuilder.new(test_func("fib", [branelift_ir.I64], [branelift_ir.I64]))
+    let entry = b.create_block()
+    let header = b.create_block()
+    let body = b.create_block()
+    let exit = b.create_block()
+    b.append_block_params_for_function_params(entry)
+
+    let v_a = b.declare_var(branelift_ir.I64)
+    let v_b = b.declare_var(branelift_ir.I64)
+    let v_i = b.declare_var(branelift_ir.I64)
+
+    b.switch_to_block(entry)
+    let n = b.block_params(entry)[0]
+    let c0 = b.ins_iconst(branelift_ir.I64, 0i64)
+    let c1 = b.ins_iconst(branelift_ir.I64, 1i64)
+    b.def_var(v_a, c0)
+    b.def_var(v_b, c1)
+    b.def_var(v_i, c0)
+    let _ = b.ins_jump(header, [])
+
+    b.switch_to_block(header)
+    let cur_i = b.use_var(v_i)
+    let cond = b.ins_icmp(branelift_ir.IntCC.SignedLessThan, cur_i, n)
+    let _ = b.ins_brif(cond, body, [], exit, [])
+
+    b.switch_to_block(body)
+    let a_val = b.use_var(v_a)
+    let b_val = b.use_var(v_b)
+    let next_val = b.ins_iadd(a_val, b_val)
+    b.def_var(v_a, b_val)
+    b.def_var(v_b, next_val)
+    let next_i = b.ins_iadd_imm(cur_i, 1i64)
+    b.def_var(v_i, next_i)
+    let _ = b.ins_jump(header, [])
+
+    b.switch_to_block(exit)
+    let ret = b.use_var(v_a)
+    let _ = b.ins_return([ret])
+
+    b.seal_all_blocks()
+    let func = b.finalize()
+    assert func.dfg.block_params(header).len == 3u64
+    assert func.dfg.block_params(body).len == 0u64
+    assert func.dfg.block_params(exit).len == 0u64
+    let clif = branelift_ir.write_function(func)
+    assert clif.contains("jump block1(v1, v1, v2)")
+    assert clif.contains("jump block1(v8, v6, v7)")
+}
+
+test "nested loops propagate outer and inner loop variables with minimal phis" {
+    let b = FunctionBuilder.new(
+        test_func("nested_loops", [branelift_ir.I64, branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let entry = b.create_block()
+    let outer_hdr = b.create_block()
+    let outer_body = b.create_block()
+    let inner_hdr = b.create_block()
+    let inner_body = b.create_block()
+    let inner_exit = b.create_block()
+    let outer_exit = b.create_block()
+    b.append_block_params_for_function_params(entry)
+
+    let v_i = b.declare_var(branelift_ir.I64)
+    let v_j = b.declare_var(branelift_ir.I64)
+    let v_sum = b.declare_var(branelift_ir.I64)
+    let v_step = b.declare_var(branelift_ir.I64)
+
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let n = b.block_params(entry)[0]
+    let m = b.block_params(entry)[1]
+    let step_param = b.block_params(entry)[2]
+    let zero = b.ins_iconst(branelift_ir.I64, 0i64)
+    b.def_var(v_i, zero)
+    b.def_var(v_sum, zero)
+    b.def_var(v_step, step_param)
+    let _ = b.ins_jump(outer_hdr, [])
+
+    b.switch_to_block(outer_hdr)
+    let i_cur = b.use_var(v_i)
+    let outer_cond = b.ins_icmp(branelift_ir.IntCC.SignedLessThan, i_cur, n)
+    let _ = b.ins_brif(outer_cond, outer_body, [], outer_exit, [])
+
+    b.switch_to_block(outer_body)
+    b.seal_block(outer_body)
+    b.def_var(v_j, zero)
+    let _ = b.ins_jump(inner_hdr, [])
+
+    b.switch_to_block(inner_hdr)
+    let j_cur = b.use_var(v_j)
+    let inner_cond = b.ins_icmp(branelift_ir.IntCC.SignedLessThan, j_cur, m)
+    let _ = b.ins_brif(inner_cond, inner_body, [], inner_exit, [])
+
+    b.switch_to_block(inner_body)
+    b.seal_block(inner_body)
+    let t1 = b.ins_iadd(b.use_var(v_sum), b.use_var(v_i))
+    let t2 = b.ins_iadd(t1, j_cur)
+    let t3 = b.ins_iadd(t2, b.use_var(v_step))
+    b.def_var(v_sum, t3)
+    let j_next = b.ins_iadd_imm(j_cur, 1i64)
+    b.def_var(v_j, j_next)
+    let _ = b.ins_jump(inner_hdr, [])
+
+    b.seal_block(inner_hdr)
+
+    b.switch_to_block(inner_exit)
+    b.seal_block(inner_exit)
+    let i_next = b.ins_iadd_imm(b.use_var(v_i), 1i64)
+    b.def_var(v_i, i_next)
+    let _ = b.ins_jump(outer_hdr, [])
+
+    b.seal_block(outer_hdr)
+
+    b.switch_to_block(outer_exit)
+    b.seal_block(outer_exit)
+    let ans = b.use_var(v_sum)
+    let _ = b.ins_return([ans])
+
+    let func = b.finalize()
+    // outer_hdr: `i` and `sum` (2 params; `step` eliminated).
+    assert func.dfg.block_params(outer_hdr).len == 2u64
+    // inner_hdr: `j` and `sum` (2 params; `i` and `step` eliminated).
+    assert func.dfg.block_params(inner_hdr).len == 2u64
+    assert func.dfg.block_params(inner_exit).len == 0u64
+    assert func.dfg.block_params(outer_exit).len == 0u64
+}
+
+test "undefined variable read emits typed zero initializer at block top" {
+    let b = FunctionBuilder.new(test_func("undef_zeros", [], [branelift_ir.I32]))
+    let entry = b.create_block()
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+
+    let vi32 = b.declare_var(branelift_ir.I32)
+    let vf32 = b.declare_var(branelift_ir.F32)
+    let vf64 = b.declare_var(branelift_ir.F64)
+    let vi128 = b.declare_var(branelift_ir.I128)
+
+    let a = b.use_var(vi32)
+    let f1 = b.use_var(vf32)
+    let f2 = b.use_var(vf64)
+    let big = b.use_var(vi128)
+    let _ = b.ins_fneg(f1)
+    let _ = b.ins_fabs(f2)
+    let _ = b.ins_ireduce(branelift_ir.I32, big)
+    let _ = b.ins_return([a])
+
+    let func = b.finalize()
+    assert func.dfg.block_params(entry).len == 0u64
+    let clif = branelift_ir.write_function(func)
+    assert clif.contains("iconst.i32 0")
+    assert clif.contains("f32const 0.0")
+    assert clif.contains("f64const 0.0")
+    assert clif.contains("uextend.i128")
+}
+
+test "SSA variable live across br_table with duplicate targets deduplicates predecessors" {
+    let b = FunctionBuilder.new(test_func("br_table_ssa", [branelift_ir.I32], [branelift_ir.I64]))
+    let entry = b.create_block()
+    let alt = b.create_block()
+    let join = b.create_block()
+    b.append_block_params_for_function_params(entry)
+
+    let x = b.declare_var(branelift_ir.I64)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let idx = b.block_params(entry)[0]
+    let v1 = b.ins_iconst(branelift_ir.I64, 11i64)
+    b.def_var(x, v1)
+    let bc_def = b.func.dfg.block_call(join, [])
+    let bc_t0 = b.func.dfg.block_call(join, [])
+    let bc_t1 = b.func.dfg.block_call(alt, [])
+    let jt = b.create_jump_table(branelift_ir.JumpTableData.new(bc_def, [bc_t0, bc_t1]))
+    let _ = b.ins_br_table(idx, jt)
+
+    b.switch_to_block(alt)
+    b.seal_block(alt)
+    let v2 = b.ins_iconst(branelift_ir.I64, 22i64)
+    b.def_var(x, v2)
+    let _ = b.ins_jump(join, [])
+
+    b.switch_to_block(join)
+    b.seal_block(join)
+    let res = b.use_var(x)
+    let _ = b.ins_return([res])
+
+    let func = b.finalize()
+    assert func.dfg.block_params(join).len == 1u64
+    let clif = branelift_ir.write_function(func)
+    assert clif.contains("br_table v0, block2(v1), [block2(v1), block1]")
+    assert clif.contains("jump block2(v2)")
+}
+
+test "diamond sealed after use_var resolves pending block param identically" {
+    let b = FunctionBuilder.new(test_func("late_seal_diamond", [branelift_ir.I32], [branelift_ir.I64]))
+    let entry = b.create_block()
+    let t_blk = b.create_block()
+    let e_blk = b.create_block()
+    let merge = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    let x = b.declare_var(branelift_ir.I64)
+
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let cond = b.block_params(entry)[0]
+    let _ = b.ins_brif(cond, t_blk, [], e_blk, [])
+
+    b.switch_to_block(t_blk)
+    b.seal_block(t_blk)
+    let vt = b.ins_iconst(branelift_ir.I64, 7i64)
+    b.def_var(x, vt)
+    let _ = b.ins_jump(merge, [])
+
+    // Visit merge BEFORE else_blk is filled and before merge is sealed!
+    b.switch_to_block(merge)
+    let merged = b.use_var(x)
+    let _ = b.ins_return([merged])
+
+    b.switch_to_block(e_blk)
+    b.seal_block(e_blk)
+    let ve = b.ins_iconst(branelift_ir.I64, 9i64)
+    b.def_var(x, ve)
+    let _ = b.ins_jump(merge, [])
+
+    b.seal_block(merge)
+    let func = b.finalize()
+    assert func.dfg.block_params(merge).len == 1u64
+    let clif = branelift_ir.write_function(func)
+    assert clif.contains("jump block3(v1)")
+    assert clif.contains("jump block3(v3)")
+    assert clif.contains("block3(v2: i64):")
+}

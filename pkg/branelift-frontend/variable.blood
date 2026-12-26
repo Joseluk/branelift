@@ -1,0 +1,71 @@
+/// Source-level mutable `Variable` entity handle and recoverable `FrontendError` definitions.
+namespace branelift_frontend
+
+/// An opaque 32-bit reference to a mutable source-language variable used during SSA construction.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Variable {
+    pub raw: u32
+}
+
+impl branelift_entity.EntityRef for Variable {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        Variable { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for Variable {
+    @inline
+    fn reserved_value() -> Self {
+        Variable { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+/// Constructs a `Variable` from a non-reserved `u32` index; traps if `x` is the reserved value.
+@inline
+pub fn Variable.from_u32(x: u32) -> Variable {
+    assert x < branelift_entity.RESERVED_U32
+    Variable { raw: x }
+}
+
+/// Returns the underlying `u32` index of `v`.
+@inline
+pub fn Variable.as_u32(v: Variable) -> u32 {
+    v.raw
+}
+
+/// Constructs a `Variable` directly from raw bits (including the reserved sentinel).
+@inline
+pub fn Variable.from_bits(x: u32) -> Variable {
+    Variable { raw: x }
+}
+
+/// Returns the raw 32-bit representation of `v`.
+@inline
+pub fn Variable.as_bits(v: Variable) -> u32 {
+    v.raw
+}
+
+/// Recoverable errors produced during SSA construction, function building, or switch lowering.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FrontendError {
+    UndeclaredVariable,
+    DuplicateVariable,
+    TypeMismatch,
+    NoCurrentBlock,
+    BlockAlreadySealed,
+    BlockAlreadyFilled,
+    UnsealedBlocksRemain,
+    InvalidSwitch,
+}

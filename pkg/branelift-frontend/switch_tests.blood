@@ -1,0 +1,460 @@
+/// Unit tests for `Switch` lowering (empty, single, dense, sparse, mixed, validation) and
+/// full `FunctionBuilder` instruction-builder + context-reuse coverage.
+namespace branelift_frontend
+
+/// Counts occurrences of `needle` in `haystack`.
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let nlen: u64 = needle.len()
+    while pos + nlen <= haystack.len() {
+        let rest: view str = haystack[pos..haystack.len()]
+        let found: Option<u64> = try { .Some(rest.find(needle)?) } catch { std.NotFound => .None }
+        let .Some(rel) = found else { break }
+        count = count + 1u64
+        pos = pos + rel + nlen
+    }
+    count
+}
+
+test "Switch empty and single-case lowering" {
+    // Empty switch -> unconditional jump to otherwise.
+    let b0 = FunctionBuilder.new(test_func("sw_empty", [branelift_ir.I32], []))
+    let e0 = b0.create_block()
+    let def0 = b0.create_block()
+    b0.append_block_params_for_function_params(e0)
+    b0.switch_to_block(e0)
+    b0.seal_block(e0)
+    let sw0 = Switch.new()
+    assert sw0.is_empty() && sw0.len() == 0u64
+    let val0 = b0.block_params(e0)[0]
+    sw0.emit(mut b0, val0, def0)
+    b0.seal_block(def0)
+    b0.switch_to_block(def0)
+    let _ = b0.ins_return([])
+    let f0 = b0.finalize()
+    let c0 = branelift_ir.write_function(f0)
+    assert c0.contains("jump block1")
+    assert !c0.contains("br_table") && !c0.contains("brif")
+
+    // Single case 0 -> direct `brif v0, otherwise, case0`.
+    let b1 = FunctionBuilder.new(test_func("sw_zero", [branelift_ir.I32], []))
+    let e1 = b1.create_block()
+    let case0 = b1.create_block()
+    let def1 = b1.create_block()
+    b1.append_block_params_for_function_params(e1)
+    b1.switch_to_block(e1)
+    b1.seal_block(e1)
+    let sw1 = Switch.new()
+    sw1.set_entry(0u64, case0)
+    let val1 = b1.block_params(e1)[0]
+    sw1.emit(mut b1, val1, def1)
+    b1.seal_block(case0)
+    b1.switch_to_block(case0)
+    let _ = b1.ins_return([])
+    b1.seal_block(def1)
+    b1.switch_to_block(def1)
+    let _ = b1.ins_return([])
+    let f1 = b1.finalize()
+    let c1 = branelift_ir.write_function(f1)
+    assert c1.contains("brif v0, block2, block1")
+    assert !c1.contains("br_table")
+
+    // Single non-zero case 42 -> `icmp eq` + `brif`.
+    let b2 = FunctionBuilder.new(test_func("sw_single", [branelift_ir.I32], []))
+    let e2 = b2.create_block()
+    let case42 = b2.create_block()
+    let def2 = b2.create_block()
+    b2.append_block_params_for_function_params(e2)
+    b2.switch_to_block(e2)
+    b2.seal_block(e2)
+    let sw2 = Switch.new()
+    sw2.set_entry(42u64, case42)
+    let val2 = b2.block_params(e2)[0]
+    sw2.emit(mut b2, val2, def2)
+    b2.seal_block(case42)
+    b2.switch_to_block(case42)
+    let _ = b2.ins_return([])
+    b2.seal_block(def2)
+    b2.switch_to_block(def2)
+    let _ = b2.ins_return([])
+    let f2 = b2.finalize()
+    let c2 = branelift_ir.write_function(f2)
+    assert c2.contains("iconst.i32 42")
+    assert c2.contains("icmp eq v0, v1")
+    assert c2.contains("brif v2, block1, block2")
+    assert !c2.contains("br_table")
+}
+
+test "Switch dense contiguous 0..5 lowers to br_table across I8, I32, and I64" {
+    // I32 dense 0..5 -> direct br_table with 5 targets.
+    let b32 = FunctionBuilder.new(test_func("sw_dense_i32", [branelift_ir.I32], []))
+    let e32 = b32.create_block()
+    let def32 = b32.create_block()
+    b32.append_block_params_for_function_params(e32)
+    let sw32 = Switch.new()
+    let targets32: Vec<branelift_ir.Block> = Vec.new<branelift_ir.Block>()
+    for i: u64 in 0u64..5u64 {
+        let blk = b32.create_block()
+        sw32.set_entry(i, blk)
+        targets32.push(blk)
+    }
+    b32.switch_to_block(e32)
+    b32.seal_block(e32)
+    let v32 = b32.block_params(e32)[0]
+    sw32.emit(mut b32, v32, def32)
+    for i: u64 in 0..targets32.len() {
+        b32.seal_block(targets32[i])
+        b32.switch_to_block(targets32[i])
+        let _ = b32.ins_return([])
+    }
+    b32.seal_block(def32)
+    b32.switch_to_block(def32)
+    let _ = b32.ins_return([])
+    let f32 = b32.finalize()
+    let c32 = branelift_ir.write_function(f32)
+    assert c32.contains("br_table v0, block1, [block2, block3, block4, block5, block6]")
+
+    // I8 dense 0..5 -> uextend.i32 then br_table.
+    let b8 = FunctionBuilder.new(test_func("sw_dense_i8", [branelift_ir.I8], []))
+    let e8 = b8.create_block()
+    let def8 = b8.create_block()
+    b8.append_block_params_for_function_params(e8)
+    let sw8 = Switch.new()
+    let targets8: Vec<branelift_ir.Block> = Vec.new<branelift_ir.Block>()
+    for i: u64 in 0u64..5u64 {
+        let blk = b8.create_block()
+        sw8.set_entry(i, blk)
+        targets8.push(blk)
+    }
+    b8.switch_to_block(e8)
+    b8.seal_block(e8)
+    let v8 = b8.block_params(e8)[0]
+    sw8.emit(mut b8, v8, def8)
+    for i: u64 in 0..targets8.len() {
+        b8.seal_block(targets8[i])
+        b8.switch_to_block(targets8[i])
+        let _ = b8.ins_return([])
+    }
+    b8.seal_block(def8)
+    b8.switch_to_block(def8)
+    let _ = b8.ins_return([])
+    let f8 = b8.finalize()
+    let c8 = branelift_ir.write_function(f8)
+    assert c8.contains("uextend.i32 v0")
+    assert c8.contains("br_table v1, block1, [block2, block3, block4, block5, block6]")
+
+    // I64 dense 0..5 -> bounds guard > u32::MAX, ireduce.i32, then br_table.
+    let b64 = FunctionBuilder.new(test_func("sw_dense_i64", [branelift_ir.I64], []))
+    let e64 = b64.create_block()
+    let def64 = b64.create_block()
+    b64.append_block_params_for_function_params(e64)
+    let sw64 = Switch.new()
+    let targets64: Vec<branelift_ir.Block> = Vec.new<branelift_ir.Block>()
+    for i: u64 in 0u64..5u64 {
+        let blk = b64.create_block()
+        sw64.set_entry(i, blk)
+        targets64.push(blk)
+    }
+    b64.switch_to_block(e64)
+    b64.seal_block(e64)
+    let v64 = b64.block_params(e64)[0]
+    sw64.emit(mut b64, v64, def64)
+    for i: u64 in 0..targets64.len() {
+        b64.seal_block(targets64[i])
+        b64.switch_to_block(targets64[i])
+        let _ = b64.ins_return([])
+    }
+    b64.seal_block(def64)
+    b64.switch_to_block(def64)
+    let _ = b64.ins_return([])
+    let f64 = b64.finalize()
+    let c64 = branelift_ir.write_function(f64)
+    assert c64.contains("icmp ugt v0, v1")
+    assert c64.contains("ireduce.i32 v0")
+    assert c64.contains("br_table v3, block1, [block2, block3, block4, block5, block6]")
+}
+
+test "Switch sparse {0, 100, 1000} emits binary search brif and mixed dense+sparse combines both" {
+    // Sparse {0, 100, 1000} -> balanced binary search with icmp uge 100, no br_table.
+    let bs = FunctionBuilder.new(test_func("sw_sparse", [branelift_ir.I32], []))
+    let es = bs.create_block()
+    let def_s = bs.create_block()
+    let s0 = bs.create_block()
+    let s100 = bs.create_block()
+    let s1000 = bs.create_block()
+    bs.append_block_params_for_function_params(es)
+
+    let sw_s = Switch.new()
+    sw_s.set_entry(1000u64, s1000)
+    sw_s.set_entry(0u64, s0)
+    sw_s.set_entry(100u64, s100)
+    bs.switch_to_block(es)
+    bs.seal_block(es)
+    let vs = bs.block_params(es)[0]
+    sw_s.emit(mut bs, vs, def_s)
+    let s_blks: [branelift_ir.Block; 4] = [s0, s100, s1000, def_s]
+    for i: u64 in 0..s_blks.len {
+        bs.seal_block(s_blks[i])
+        bs.switch_to_block(s_blks[i])
+        let _ = bs.ins_return([])
+    }
+    let fs = bs.finalize()
+    let cs = branelift_ir.write_function(fs)
+    assert !cs.contains("br_table")
+    assert cs.contains("iconst.i32 100")
+    assert cs.contains("icmp uge v0, v1")
+    assert cs.contains("iconst.i32 1000")
+    assert cs.contains("brif")
+
+    // Mixed dense + sparse: {0, 1, 2, 3} + {50} + {100, 101, 102} + {500}.
+    let bm = FunctionBuilder.new(test_func("sw_mixed", [branelift_ir.I32], []))
+    let em = bm.create_block()
+    let def_m = bm.create_block()
+    bm.append_block_params_for_function_params(em)
+
+    let sw_m = Switch.new()
+    let keys: [u64; 9] = [0u64, 1u64, 2u64, 3u64, 50u64, 100u64, 101u64, 102u64, 500u64]
+    let m_targets: Vec<branelift_ir.Block> = Vec.new<branelift_ir.Block>()
+    for i: u64 in 0..keys.len {
+        let blk = bm.create_block()
+        sw_m.set_entry(keys[i], blk)
+        m_targets.push(blk)
+    }
+    bm.switch_to_block(em)
+    bm.seal_block(em)
+    let vm = bm.block_params(em)[0]
+    sw_m.emit(mut bm, vm, def_m)
+    for i: u64 in 0..m_targets.len() {
+        bm.seal_block(m_targets[i])
+        bm.switch_to_block(m_targets[i])
+        let _ = bm.ins_return([])
+    }
+    bm.seal_block(def_m)
+    bm.switch_to_block(def_m)
+    let _ = bm.ins_return([])
+    let fm = bm.finalize()
+    let cm = branelift_ir.write_function(fm)
+    // Two dense runs (0..=3 and 100..=102) -> exactly 2 br_tables + binary-search icmp uge.
+    assert count_occurrences(cm, "br_table ") == 2u64
+    assert cm.contains("icmp uge")
+    assert cm.contains("iconst.i32 50")
+    assert cm.contains("iconst.i32 500")
+    assert cm.contains("isub")
+
+    // Validation errors on Switch.set_entry_checked & Switch.emit_checked.
+    let bv = FunctionBuilder.new(test_func("sw_err", [branelift_ir.I8, branelift_ir.F32], []))
+    let ev = bv.create_block()
+    let dv = bv.create_block()
+    bv.append_block_params_for_function_params(ev)
+    bv.switch_to_block(ev)
+    bv.seal_block(ev)
+    let sw_e = Switch.new()
+    sw_e.set_entry(256u64, dv)
+    let dup_err: Option<FrontendError> = try {
+        sw_e.set_entry_checked(256u64, dv)?
+        .None
+    } catch { e => .Some(e) }
+    assert dup_err == .Some(FrontendError.InvalidSwitch)
+    let v_i8 = bv.block_params(ev)[0]
+    let v_f32 = bv.block_params(ev)[1]
+    let range_err: Option<FrontendError> = try {
+        sw_e.emit_checked(mut bv, v_i8, dv)?
+        .None
+    } catch { e => .Some(e) }
+    assert range_err == .Some(FrontendError.InvalidSwitch)
+    let float_err: Option<FrontendError> = try {
+        sw_e.emit_checked(mut bv, v_f32, dv)?
+        .None
+    } catch { e => .Some(e) }
+    assert float_err == .Some(FrontendError.InvalidSwitch)
+}
+
+test "FunctionBuilder full instruction builders and context reuse across functions" {
+    let ctx = FunctionBuilderContext.new()
+    assert ctx.is_empty()
+
+    let f1 = test_func("all_ins", [branelift_ir.I64, branelift_ir.F64], [branelift_ir.I64])
+    let b = FunctionBuilder.with_context(move f1, move ctx)
+    let entry = b.create_block()
+    let cold_blk = b.create_block()
+    b.set_cold_block(cold_blk)
+    b.append_block_params_for_function_params(entry)
+    assert b.current_block() == .None
+    assert !b.is_filled() && !b.is_pristine()
+
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    assert b.current_block() == .Some(entry)
+    assert b.is_pristine() && !b.is_filled()
+    b.set_srcloc(branelift_ir.SourceLoc.new(7u32))
+    assert b.srcloc() == branelift_ir.SourceLoc.new(7u32)
+
+    let p_int = b.block_params(entry)[0]
+    let p_flt = b.block_params(entry)[1]
+
+    // Constants & integer ALU.
+    let k1 = b.ins_iconst(branelift_ir.I64, 3i64)
+    let _ = b.ins_null(branelift_ir.I64)
+    let a1 = b.ins_iadd(p_int, k1)
+    let a2 = b.ins_isub(a1, k1)
+    let a3 = b.ins_imul(a2, k1)
+    let a4 = b.ins_sdiv(a3, k1)
+    let a5 = b.ins_udiv(a4, k1)
+    let a6 = b.ins_srem(a5, k1)
+    let a7 = b.ins_urem(a6, k1)
+    let a8 = b.ins_ineg(a7)
+    let a9 = b.ins_iabs(a8)
+    let a10 = b.ins_iadd_imm(a9, 4i64)
+    let a11 = b.ins_imul_imm(a10, 5i64)
+    let a12 = b.ins_smin(a11, k1)
+    let a13 = b.ins_smax(a12, k1)
+    let a14 = b.ins_umin(a13, k1)
+    let a15 = b.ins_umax(a14, k1)
+
+    // Bitwise & shifts.
+    let bw1 = b.ins_band(a15, k1)
+    let bw2 = b.ins_bor(bw1, k1)
+    let bw3 = b.ins_bxor(bw2, k1)
+    let bw4 = b.ins_bnot(bw3)
+    let bw5 = b.ins_ishl(bw4, k1)
+    let bw6 = b.ins_ushr(bw5, k1)
+    let bw7 = b.ins_sshr(bw6, k1)
+    let bw8 = b.ins_rotl(bw7, k1)
+    let bw9 = b.ins_rotr(bw8, k1)
+    let bw10 = b.ins_clz(bw9)
+    let bw11 = b.ins_ctz(bw10)
+    let bw12 = b.ins_popcnt(bw11)
+    let bw13 = b.ins_bswap(bw12)
+    let bw14 = b.ins_bitrev(bw13)
+
+    // Compare, select, convert.
+    let c_eq = b.ins_icmp(branelift_ir.IntCC.Equal, bw14, k1)
+    let c_imm = b.ins_icmp_imm(branelift_ir.IntCC.NotEqual, bw14, 0i64)
+    let sel = b.ins_select(c_eq, bw14, k1)
+    let red = b.ins_ireduce(branelift_ir.I32, sel)
+    let uex = b.ins_uextend(branelift_ir.I64, red)
+    let sex = b.ins_sextend(branelift_ir.I64, red)
+    let bc_f = b.ins_bitcast(branelift_ir.F64, branelift_ir.MemFlags.new(), sex)
+
+    // Floating-point.
+    let kf32 = b.ins_f32const(1.5f32)
+    let kf64 = b.ins_f64const(2.5f64)
+    let fp1 = b.ins_fadd(p_flt, kf64)
+    let fp2 = b.ins_fsub(fp1, bc_f)
+    let fp3 = b.ins_fmul(fp2, kf64)
+    let fp4 = b.ins_fdiv(fp3, kf64)
+    let fp5 = b.ins_fsqrt(fp4)
+    let fp6 = b.ins_fneg(fp5)
+    let fp7 = b.ins_fabs(fp6)
+    let fp8 = b.ins_fmin(fp7, kf64)
+    let fp9 = b.ins_fmax(fp8, kf64)
+    let f32_dem = b.ins_fdemote(branelift_ir.F32, fp9)
+    let f64_pro = b.ins_fpromote(branelift_ir.F64, b.ins_fadd(f32_dem, kf32))
+    let _ = b.ins_fcmp(branelift_ir.FloatCC.LessThan, f64_pro, kf64)
+    let fs = b.ins_fcvt_from_sint(branelift_ir.F64, uex)
+    let fu = b.ins_fcvt_from_uint(branelift_ir.F64, uex)
+    let ts = b.ins_fcvt_to_sint(branelift_ir.I64, fs)
+    let tu = b.ins_fcvt_to_uint(branelift_ir.I64, fu)
+
+    // Memory, stack slots, globals, calls, traps, nop.
+    let ss = b.create_sized_stack_slot(branelift_ir.StackSlotData.new(branelift_ir.StackSlotKind.ExplicitSlot, 8u32, 3u8))
+    let _ = b.ins_stack_store(ts, ss, 0i32)
+    let sl = b.ins_stack_load(branelift_ir.I64, ss, 0i32)
+    let sa = b.ins_stack_addr(branelift_ir.I64, ss, 0i32)
+    let _ = b.ins_store(branelift_ir.MemFlags.trusted(), tu, sa, 0i32)
+    let ld = b.ins_load(branelift_ir.I64, branelift_ir.MemFlags.trusted(), sa, 0i32)
+
+    let gv = b.create_global_value(branelift_ir.GlobalValueData.Symbol {
+        name: branelift_ir.ExternalName.testcase("sym"),
+        offset: branelift_ir.Imm64.new(0i64),
+        colocated: true,
+        tls: false,
+    })
+    let gvv = b.ins_global_value(branelift_ir.I64, gv)
+    let svv = b.ins_symbol_value(branelift_ir.I64, gv)
+
+    let callee_sig = branelift_ir.Signature.new(branelift_ir.CallConv.Fast)
+    callee_sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    callee_sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    let sig_ref = b.import_signature(move callee_sig)
+    let fn_ref = b.import_function(branelift_ir.ExtFuncData {
+        name: branelift_ir.ExternalName.testcase("helper"),
+        signature: sig_ref,
+        colocated: false,
+    })
+    let faddr = b.ins_func_addr(branelift_ir.I64, fn_ref)
+    let call_inst = b.ins_call(fn_ref, [sl])
+    let call_res = b.inst_results(call_inst)[0]
+    let ind_inst = b.ins_call_indirect(sig_ref, faddr, [ld])
+    let ind_res = b.inst_results(ind_inst)[0]
+
+    let _ = b.ins_trapz(c_imm, branelift_ir.TRAP_INTEGER_DIVISION_BY_ZERO)
+    let _ = b.ins_trapnz(c_eq, branelift_ir.TRAP_INTEGER_OVERFLOW)
+    let _ = b.ins_nop()
+    let sum1 = b.ins_iadd(b.ins_iadd(gvv, svv), b.ins_iadd(call_res, ind_res))
+    let _ = b.ins_brif(c_imm, cold_blk, [], cold_blk, [])
+    assert b.is_filled()
+
+    b.switch_to_block(cold_blk)
+    b.seal_block(cold_blk)
+    let _ = b.ins_return([sum1])
+
+    let (built1, reused_ctx) = b.finalize_into()
+    assert reused_ctx.is_empty()
+    let clif1 = branelift_ir.write_function(built1)
+    assert clif1.contains("call fn0")
+    assert clif1.contains("call_indirect sig0")
+    assert clif1.contains("stack_store") && clif1.contains("stack_load") && clif1.contains("stack_addr")
+    assert clif1.contains("symbol_value") && clif1.contains("func_addr") && clif1.contains("bitcast.f64")
+    assert clif1.contains("block1 cold:")
+
+    // Reuse context for a second function ending with `trap`.
+    let b2 = FunctionBuilder.with_context(test_func("trapper", [], []), move reused_ctx)
+    let e2 = b2.create_block()
+    b2.switch_to_block(e2)
+    b2.seal_block(e2)
+    let _ = b2.ins_trap(branelift_ir.TRAP_UNREACHABLE_CODE_REACHED)
+    let built2 = b2.finalize()
+    assert branelift_ir.write_function(built2).contains("trap unreachable")
+}
+
+test "Switch seals all generated blocks across I8, I16, I32, I64, and I128" {
+    let tys: [branelift_ir.Type; 5] = [
+        branelift_ir.I8,
+        branelift_ir.I16,
+        branelift_ir.I32,
+        branelift_ir.I64,
+        branelift_ir.I128,
+    ]
+    let keys: [u64; 10] = [0u64, 1u64, 2u64, 10u64, 11u64, 12u64, 20u64, 30u64, 40u64, 50u64]
+    for ti: u64 in 0..tys.len {
+        let ty = tys[ti]
+        let b = FunctionBuilder.new(test_func("sw_seal", [ty], []))
+        let root = b.create_block()
+        let def_blk = b.create_block()
+        b.append_block_params_for_function_params(root)
+        let sw = Switch.new()
+        let case_blks: Vec<branelift_ir.Block> = Vec.with_capacity<branelift_ir.Block>(keys.len)
+        for ki: u64 in 0..keys.len {
+            let cb = b.create_block()
+            sw.set_entry(keys[ki], cb)
+            case_blks.push(cb)
+        }
+        b.switch_to_block(root)
+        b.seal_block(root)
+        let v = b.block_params(root)[0]
+        sw.emit(mut b, v, def_blk)
+        for ki: u64 in 0..case_blks.len() {
+            b.seal_block(case_blks[ki])
+            b.switch_to_block(case_blks[ki])
+            let _ = b.ins_return([])
+        }
+        b.seal_block(def_blk)
+        b.switch_to_block(def_blk)
+        let _ = b.ins_return([])
+        let func = b.finalize()
+        let clif = branelift_ir.write_function(func)
+        assert count_occurrences(clif, "br_table ") == 2u64
+    }
+}

@@ -1,0 +1,343 @@
+/// High-level `Switch` lowering from sparse/dense integer case maps to balanced binary-search
+/// `icmp` + `brif` trees and `br_table` jump tables, ported from `cranelift-frontend`.
+namespace branelift_frontend
+
+/// Minimum contiguous run length that lowers to a `br_table` jump table.
+priv const DENSE_RUN_MIN_LEN: u64 = 3u64
+
+/// Maximum number of ranges handled by linear branch chains before splitting via binary search.
+priv const LINEAR_BRANCH_MAX_RANGES: u64 = 2u64
+
+/// Sorted `(index, target_block)` switch entry used when partitioning contiguous runs.
+@derive(Copy, Eq, Ord)
+priv struct SwitchCase {
+    priv index: u64
+    priv block: branelift_ir.Block
+}
+
+/// A contiguous range of case targets starting at `first_index`.
+priv struct ContiguousCaseRange {
+    priv first_index: u64
+    priv blocks: Vec<branelift_ir.Block>
+}
+
+/// Stack frame for iterative balanced binary search over `ContiguousCaseRange` slices.
+@derive(Copy, Eq)
+priv struct SearchTask {
+    priv block: Option<branelift_ir.Block>
+    priv lo: u64
+    priv hi: u64
+}
+
+/// High-level switch table supporting arbitrary sparse or dense `u64` case indices.
+///
+/// Contiguous runs of at least 3 cases lower to `br_table` jump tables; sparse entries and gaps
+/// between runs lower to a balanced binary-search tree of `icmp` + `brif` branches.
+pub struct Switch {
+    priv cases: Map<u64, branelift_ir.Block>
+}
+
+/// Creates a new empty `Switch`.
+pub fn Switch.new() -> Switch {
+    Switch { cases: Map.new<u64, branelift_ir.Block>() }
+}
+
+/// Returns the number of case entries currently registered in `sw`.
+@inline
+pub fn Switch.len(sw: Switch) -> u64 {
+    sw.cases.len()
+}
+
+/// Returns `true` if `sw` has no case entries.
+@inline
+pub fn Switch.is_empty(sw: Switch) -> bool {
+    sw.cases.is_empty()
+}
+
+/// Registers a switch case mapping `index` to `block`, failing with `FrontendError.InvalidSwitch`
+/// if `index` was already registered.
+pub fn Switch.set_entry_checked(
+    mut sw: Switch,
+    index: u64,
+    block: branelift_ir.Block,
+) fails { FrontendError } {
+    if sw.cases.contains(index) {
+        fail FrontendError.InvalidSwitch
+    }
+    sw.cases.insert(index, block)
+}
+
+/// Registers a switch case mapping `index` to `block`; traps if `index` is already set.
+pub fn Switch.set_entry(mut sw: Switch, index: u64, block: branelift_ir.Block) {
+    assert !sw.cases.contains(index)
+    sw.cases.insert(index, block)
+}
+
+/// Materializes an unsigned 64-bit constant `c` in integer type `ty` (assuming `c` fits in `ty`).
+priv fn emit_iconst_u64(
+    mut builder: FunctionBuilder,
+    ty: branelift_ir.Type,
+    c: u64,
+) -> branelift_ir.Value {
+    if ty == branelift_ir.I128 {
+        let lo: branelift_ir.Value = builder.ins_iconst(branelift_ir.I64, c.to_i64())
+        builder.ins_uextend(branelift_ir.I128, lo)
+    } else {
+        builder.ins_iconst(ty, c.to_i64())
+    }
+}
+
+/// Emits `icmp <cond> x, <y>` where `y` is materialized with the same type as `x`.
+priv fn emit_icmp_u64(
+    mut builder: FunctionBuilder,
+    cond: branelift_ir.IntCC,
+    x: branelift_ir.Value,
+    y: u64,
+) -> branelift_ir.Value {
+    let ty: branelift_ir.Type = builder.func.dfg.value_type(x)
+    let rhs: branelift_ir.Value = emit_iconst_u64(mut builder, ty, y)
+    builder.ins_icmp(cond, x, rhs)
+}
+
+/// Partitions `sw.cases` into sorted, non-overlapping ranges: contiguous runs of length
+/// `>= DENSE_RUN_MIN_LEN` remain grouped for `br_table`, while shorter runs split into singletons.
+priv fn collect_case_ranges(sw: Switch) -> Vec<ContiguousCaseRange> {
+    let sorted: Vec<SwitchCase> = Vec.with_capacity<SwitchCase>(sw.cases.len())
+    sw.cases.for_each { k, blk =>
+        sorted.push(SwitchCase { index: k, block: blk })
+    }
+    sorted.sort()
+
+    let raw_runs: Vec<ContiguousCaseRange> = Vec.new<ContiguousCaseRange>()
+    let last_idx: Option<u64> = .None
+    for i: u64 in 0..sorted.len() {
+        let entry: SwitchCase = sorted[i]
+        let start_new: bool = match last_idx {
+            .None => true,
+            .Some(prev) => !(entry.index > prev && entry.index - prev == 1u64),
+        }
+        if start_new {
+            let blks: Vec<branelift_ir.Block> = [entry.block]
+            raw_runs.push(ContiguousCaseRange { first_index: entry.index, blocks: move blks })
+        } else {
+            let last_pos: u64 = raw_runs.len() - 1u64
+            raw_runs[last_pos].blocks.push(entry.block)
+        }
+        last_idx = .Some(entry.index)
+    }
+
+    let out: Vec<ContiguousCaseRange> = Vec.with_capacity<ContiguousCaseRange>(raw_runs.len())
+    for run in move raw_runs {
+        if run.blocks.len() >= DENSE_RUN_MIN_LEN {
+            out.push(move run)
+        } else {
+            let base: u64 = run.first_index
+            for j: u64 in 0..run.blocks.len() {
+                let single: Vec<branelift_ir.Block> = [run.blocks[j]]
+                out.push(ContiguousCaseRange {
+                    first_index: base + j,
+                    blocks: move single,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Emits a `br_table` jump table for contiguous targets starting at `first_index`.
+priv fn build_jump_table(
+    mut builder: FunctionBuilder,
+    val: branelift_ir.Value,
+    otherwise: branelift_ir.Block,
+    first_index: u64,
+    blocks: [branelift_ir.Block],
+) {
+    assert blocks.len <= 0xFFFF_FFFFu64
+    let default_call: branelift_ir.BlockCall = builder.func.dfg.block_call(otherwise, [])
+    let target_calls: Vec<branelift_ir.BlockCall> = Vec.with_capacity<branelift_ir.BlockCall>(blocks.len)
+    for i: u64 in 0..blocks.len {
+        target_calls.push(builder.func.dfg.block_call(blocks[i], []))
+    }
+    let jt_data = branelift_ir.JumpTableData.new(default_call, move target_calls)
+    let jt: branelift_ir.JumpTable = builder.create_jump_table(move jt_data)
+
+    let discr: branelift_ir.Value = if first_index == 0u64 {
+        val
+    } else {
+        let ty: branelift_ir.Type = builder.func.dfg.value_type(val)
+        let base_val: branelift_ir.Value = emit_iconst_u64(mut builder, ty, first_index)
+        builder.ins_isub(val, base_val)
+    }
+
+    let bits: u32 = builder.func.dfg.value_type(discr).bits()
+    let table_idx: branelift_ir.Value = if bits > 32u32 {
+        let narrow_block: branelift_ir.Block = builder.create_block()
+        let too_big: branelift_ir.Value = emit_icmp_u64(
+            mut builder,
+            branelift_ir.IntCC.UnsignedGreaterThan,
+            discr,
+            0xFFFF_FFFFu64,
+        )
+        let _ = builder.ins_brif(too_big, otherwise, [], narrow_block, [])
+        builder.seal_block(narrow_block)
+        builder.switch_to_block(narrow_block)
+        builder.ins_ireduce(branelift_ir.I32, discr)
+    } else if bits < 32u32 {
+        builder.ins_uextend(branelift_ir.I32, discr)
+    } else {
+        discr
+    }
+
+    let _ = builder.ins_br_table(table_idx, jt)
+}
+
+/// Emits linear branch checks for a small slice `ranges[lo..hi]` (`1 <= hi - lo <= 2`).
+priv fn build_search_branches(
+    mut builder: FunctionBuilder,
+    val: branelift_ir.Value,
+    otherwise: branelift_ir.Block,
+    ranges: [ContiguousCaseRange],
+    lo: u64,
+    hi: u64,
+) {
+    let idx: u64 = hi
+    while idx > lo {
+        idx = idx - 1u64
+        let alternate: branelift_ir.Block = if idx == lo {
+            otherwise
+        } else {
+            builder.create_block()
+        }
+
+        let first_index: u64 = ranges[idx].first_index
+        let blks: [branelift_ir.Block] = ranges[idx].blocks.view_of()
+
+        if first_index == 0u64 {
+            assert alternate == otherwise
+            if blks.len == 1u64 {
+                let _ = builder.ins_brif(val, otherwise, [], blks[0], [])
+            } else {
+                build_jump_table(mut builder, val, otherwise, 0u64, blks)
+            }
+        } else if blks.len == 1u64 {
+            let is_match: branelift_ir.Value =
+                emit_icmp_u64(mut builder, branelift_ir.IntCC.Equal, val, first_index)
+            let _ = builder.ins_brif(is_match, blks[0], [], alternate, [])
+        } else {
+            let in_range: branelift_ir.Value = emit_icmp_u64(
+                mut builder,
+                branelift_ir.IntCC.UnsignedGreaterThanOrEqual,
+                val,
+                first_index,
+            )
+            let jt_block: branelift_ir.Block = builder.create_block()
+            let _ = builder.ins_brif(in_range, jt_block, [], alternate, [])
+            builder.seal_block(jt_block)
+            builder.switch_to_block(jt_block)
+            build_jump_table(mut builder, val, otherwise, first_index, blks)
+        }
+
+        if alternate != otherwise {
+            builder.seal_block(alternate)
+            builder.switch_to_block(alternate)
+        }
+    }
+}
+
+/// Emits a balanced binary-search tree over `ranges` using an explicit work stack.
+priv fn build_search_tree(
+    mut builder: FunctionBuilder,
+    val: branelift_ir.Value,
+    otherwise: branelift_ir.Block,
+    ranges: [ContiguousCaseRange],
+) {
+    if ranges.len == 0u64 {
+        let _ = builder.ins_jump(otherwise, [])
+        return
+    }
+    if ranges.len <= LINEAR_BRANCH_MAX_RANGES {
+        build_search_branches(mut builder, val, otherwise, ranges, 0u64, ranges.len)
+        return
+    }
+
+    let stack: Vec<SearchTask> = [SearchTask { block: .None, lo: 0u64, hi: ranges.len }]
+    while !stack.is_empty() {
+        let task: SearchTask = try { stack.pop()? } catch { std.NotFound => break }
+        if task.block is .Some(blk) {
+            builder.switch_to_block(blk)
+        }
+        let count: u64 = task.hi - task.lo
+        if count <= LINEAR_BRANCH_MAX_RANGES {
+            build_search_branches(mut builder, val, otherwise, ranges, task.lo, task.hi)
+        } else {
+            let mid: u64 = task.lo + count / 2u64
+            let left_block: branelift_ir.Block = builder.create_block()
+            let right_block: branelift_ir.Block = builder.create_block()
+            let pivot: u64 = ranges[mid].first_index
+            let go_right: branelift_ir.Value = emit_icmp_u64(
+                mut builder,
+                branelift_ir.IntCC.UnsignedGreaterThanOrEqual,
+                val,
+                pivot,
+            )
+            let _ = builder.ins_brif(go_right, right_block, [], left_block, [])
+            builder.seal_block(left_block)
+            builder.seal_block(right_block)
+            stack.push(SearchTask { block: .Some(right_block), lo: mid, hi: task.hi })
+            stack.push(SearchTask { block: .Some(left_block), lo: task.lo, hi: mid })
+        }
+    }
+}
+
+/// Validates that `val` has an integer type wide enough for all cases in `sw` and lowers the
+/// switch into `builder`, failing with `FrontendError.InvalidSwitch` if `val`'s type is invalid.
+pub fn Switch.emit_checked(
+    sw: Switch,
+    mut builder: FunctionBuilder,
+    val: branelift_ir.Value,
+    otherwise: branelift_ir.Block,
+) fails { FrontendError } {
+    let val_ty: branelift_ir.Type = builder.func.dfg.value_type(val)
+    if !val_ty.is_int() {
+        fail FrontendError.InvalidSwitch
+    }
+    let max_case: u64 = 0u64
+    sw.cases.for_each { k, _ =>
+        if k > max_case {
+            max_case = k
+        }
+    }
+    if val_ty != branelift_ir.I128 {
+        let (_, max_fit) = val_ty.bounds(false)
+        if max_case > max_fit {
+            fail FrontendError.InvalidSwitch
+        }
+    }
+
+    let ranges: Vec<ContiguousCaseRange> = collect_case_ranges(sw)
+    build_search_tree(mut builder, val, otherwise, ranges.view_of())
+}
+
+/// Lowers `sw` into `builder`, dispatching `val` to matching case blocks or `otherwise`.
+/// Traps if `val`'s type is not an integer wide enough to hold the largest switch case.
+pub fn Switch.emit(
+    sw: Switch,
+    mut builder: FunctionBuilder,
+    val: branelift_ir.Value,
+    otherwise: branelift_ir.Block,
+) {
+    let val_ty: branelift_ir.Type = builder.func.dfg.value_type(val)
+    assert val_ty.is_int()
+    let max_case: u64 = 0u64
+    sw.cases.for_each { k, _ =>
+        if k > max_case {
+            max_case = k
+        }
+    }
+    if val_ty != branelift_ir.I128 {
+        let (_, max_fit) = val_ty.bounds(false)
+        assert max_case <= max_fit
+    }
+    let ranges: Vec<ContiguousCaseRange> = collect_case_ranges(sw)
+    build_search_tree(mut builder, val, otherwise, ranges.view_of())
+}
