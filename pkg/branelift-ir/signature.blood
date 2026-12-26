@@ -1,0 +1,558 @@
+/// Calling conventions, function signatures, external names, stack slots, globals, jump tables, and constant pool.
+namespace branelift_ir
+
+/// Target calling convention identifier.
+@derive(Copy, Eq, Ord, Hash)
+pub enum CallConv {
+    Fast,
+    Cold,
+    Tail,
+    SystemV,
+    WindowsFastcall,
+    AppleAarch64,
+    Probestack,
+    PreserveAll,
+}
+
+/// Returns the CLIF name of calling convention `cc`.
+pub fn CallConv.name(cc: CallConv) -> str {
+    match cc {
+        .Fast => "fast",
+        .Cold => "cold",
+        .Tail => "tail",
+        .SystemV => "system_v",
+        .WindowsFastcall => "windows_fastcall",
+        .AppleAarch64 => "apple_aarch64",
+        .Probestack => "probestack",
+        .PreserveAll => "preserve_all",
+    }
+}
+
+/// Parses a CLIF calling convention name into `Option<CallConv>`.
+pub fn CallConv.from_name(s: str) -> Option<CallConv> {
+    if s == "fast" {
+        .Some(.Fast)
+    } else if s == "cold" {
+        .Some(.Cold)
+    } else if s == "tail" {
+        .Some(.Tail)
+    } else if s == "system_v" {
+        .Some(.SystemV)
+    } else if s == "windows_fastcall" {
+        .Some(.WindowsFastcall)
+    } else if s == "apple_aarch64" {
+        .Some(.AppleAarch64)
+    } else if s == "probestack" {
+        .Some(.Probestack)
+    } else if s == "preserve_all" {
+        .Some(.PreserveAll)
+    } else {
+        .None
+    }
+}
+
+impl Show for CallConv {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+/// ABI integer extension requirement for small arguments or return values.
+@derive(Copy, Eq, Ord, Hash)
+pub enum ArgumentExtension {
+    None,
+    Uext,
+    Sext,
+}
+
+/// Special ABI purpose of a function parameter or return value.
+@derive(Copy, Eq, Ord, Hash)
+pub enum ArgumentPurpose {
+    Normal,
+    StructReturn,
+    VMContext,
+    StructArgument(u32),
+}
+
+/// Writes `p` in CLIF syntax directly into `out`.
+pub fn ArgumentPurpose.write_into(p: ArgumentPurpose, mut out: std.bytes.Bytes) {
+    match p {
+        .Normal => out.push_str("normal"),
+        .StructReturn => out.push_str("sret"),
+        .VMContext => out.push_str("vmctx"),
+        .StructArgument(sz) => {
+            out.push_str("sarg(")
+            out.push_u64(sz.to_u64())
+            out.push_byte(')')
+        }
+    }
+}
+
+impl Show for ArgumentPurpose {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        x.write_into(mut buf)
+        s.push(buf.into_str_lossy())
+    }
+}
+
+/// Descriptor for a single function parameter or return value.
+@derive(Copy, Eq, Ord, Hash)
+pub struct AbiParam {
+    pub value_type: Type
+    pub purpose: ArgumentPurpose
+    pub extension: ArgumentExtension
+}
+
+/// Creates a normal `AbiParam` with no extension.
+@inline
+pub fn AbiParam.new(ty: Type) -> AbiParam {
+    AbiParam {
+        value_type: ty,
+        purpose: ArgumentPurpose.Normal,
+        extension: ArgumentExtension.None,
+    }
+}
+
+/// Creates a special-purpose `AbiParam` with no extension.
+@inline
+pub fn AbiParam.special(ty: Type, purpose: ArgumentPurpose) -> AbiParam {
+    AbiParam {
+        value_type: ty,
+        purpose,
+        extension: ArgumentExtension.None,
+    }
+}
+
+/// Returns a copy of `p` marked with unsigned extension (`uext`).
+@inline
+pub fn AbiParam.uext(p: AbiParam) -> AbiParam {
+    AbiParam { extension: ArgumentExtension.Uext, ..p }
+}
+
+/// Returns a copy of `p` marked with signed extension (`sext`).
+@inline
+pub fn AbiParam.sext(p: AbiParam) -> AbiParam {
+    AbiParam { extension: ArgumentExtension.Sext, ..p }
+}
+
+/// Writes `p` in CLIF syntax directly into `out`.
+pub fn AbiParam.write_into(p: AbiParam, mut out: std.bytes.Bytes) {
+    p.value_type.write_into(mut out)
+    match p.extension {
+        .None => {}
+        .Uext => out.push_str(" uext"),
+        .Sext => out.push_str(" sext"),
+    }
+    if p.purpose != ArgumentPurpose.Normal {
+        out.push_byte(' ')
+        p.purpose.write_into(mut out)
+    }
+}
+
+impl Show for AbiParam {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(24u64)
+        x.write_into(mut buf)
+        s.push(buf.into_str_lossy())
+    }
+}
+
+/// Function signature describing parameter types, return types, and calling convention.
+@derive(Eq, Hash)
+pub struct Signature {
+    pub params: Vec<AbiParam>
+    pub returns: Vec<AbiParam>
+    pub call_conv: CallConv
+}
+
+/// Creates an empty `Signature` using `call_conv`.
+pub fn Signature.new(call_conv: CallConv) -> Signature {
+    Signature {
+        params: Vec.new<AbiParam>(),
+        returns: Vec.new<AbiParam>(),
+        call_conv,
+    }
+}
+
+/// Clears `sig` and sets its calling convention to `call_conv`.
+pub fn Signature.clear(mut sig: Signature, call_conv: CallConv) {
+    sig.params.clear()
+    sig.returns.clear()
+    sig.call_conv = call_conv
+}
+
+/// Writes a comma-separated list of `AbiParam`s directly into `out`.
+priv fn write_abi_param_list(xs: [AbiParam], mut out: std.bytes.Bytes) {
+    for i: u64 in 0..xs.len {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        xs[i].write_into(mut out)
+    }
+}
+
+/// Writes `sig` in CLIF syntax (`(i64, i64) -> i64 system_v`) directly into `out`.
+pub fn Signature.write_into(sig: Signature, mut out: std.bytes.Bytes) {
+    out.push_byte('(')
+    write_abi_param_list(sig.params.view_of(), mut out)
+    out.push_byte(')')
+    if !sig.returns.is_empty() {
+        out.push_str(" -> ")
+        write_abi_param_list(sig.returns.view_of(), mut out)
+    }
+    out.push_byte(' ')
+    out.push_str(sig.call_conv.name())
+}
+
+impl Show for Signature {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(48u64)
+        x.write_into(mut buf)
+        s.push(buf.into_str_lossy())
+    }
+}
+
+/// Well-known linker symbols referenced by `ExternalName.KnownSymbol`.
+@derive(Copy, Eq, Ord, Hash)
+pub enum KnownSymbol {
+    ElfGlobalOffsetTable,
+    CoffTlsIndex,
+}
+
+/// Returns the CLIF name of `sym`.
+pub fn KnownSymbol.name(sym: KnownSymbol) -> str {
+    match sym {
+        .ElfGlobalOffsetTable => "ElfGlobalOffsetTable",
+        .CoffTlsIndex => "CoffTlsIndex",
+    }
+}
+
+impl Show for KnownSymbol {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+/// Well-known runtime library routines referenced by `ExternalName.LibCall`.
+@derive(Copy, Eq, Ord, Hash)
+pub enum LibCall {
+    Probestack,
+    CeilF32,
+    CeilF64,
+    FloorF32,
+    FloorF64,
+    TruncF32,
+    TruncF64,
+    NearestF32,
+    NearestF64,
+    FmaF32,
+    FmaF64,
+    Memcpy,
+    Memset,
+    Memmove,
+    Memcmp,
+    ElfTlsGetAddr,
+}
+
+/// Returns the CLIF name of `lc`.
+pub fn LibCall.name(lc: LibCall) -> str {
+    match lc {
+        .Probestack => "Probestack",
+        .CeilF32 => "CeilF32",
+        .CeilF64 => "CeilF64",
+        .FloorF32 => "FloorF32",
+        .FloorF64 => "FloorF64",
+        .TruncF32 => "TruncF32",
+        .TruncF64 => "TruncF64",
+        .NearestF32 => "NearestF32",
+        .NearestF64 => "NearestF64",
+        .FmaF32 => "FmaF32",
+        .FmaF64 => "FmaF64",
+        .Memcpy => "Memcpy",
+        .Memset => "Memset",
+        .Memmove => "Memmove",
+        .Memcmp => "Memcmp",
+        .ElfTlsGetAddr => "ElfTlsGetAddr",
+    }
+}
+
+impl Show for LibCall {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+/// Symbolic identifier for functions and global symbols defined outside the current function.
+@derive(Eq, Hash)
+pub enum ExternalName {
+    User { namespace_: u32, index: u32 },
+    TestCase(str),
+    LibCall(LibCall),
+    KnownSymbol(KnownSymbol),
+}
+
+/// Creates a user external name `u<namespace_>:<index>`.
+@inline
+pub fn ExternalName.user(namespace_: u32, index: u32) -> ExternalName {
+    ExternalName.User { namespace_, index }
+}
+
+/// Creates a test-case external name `%<name>`.
+@inline
+pub fn ExternalName.testcase(name: str) -> ExternalName {
+    ExternalName.TestCase(name.clone())
+}
+
+/// Writes `name` in CLIF syntax directly into `out`.
+pub fn ExternalName.write_into(name: ExternalName, mut out: std.bytes.Bytes) {
+    match name {
+        .User { namespace_, index } => {
+            out.push_byte('u')
+            out.push_u64(namespace_.to_u64())
+            out.push_byte(':')
+            out.push_u64(index.to_u64())
+        }
+        .TestCase(s) => {
+            out.push_byte('%')
+            out.push_str(s)
+        }
+        .LibCall(lc) => {
+            out.push_byte('%')
+            out.push_str(lc.name())
+        }
+        .KnownSymbol(sym) => {
+            out.push_byte('%')
+            out.push_str(sym.name())
+        }
+    }
+}
+
+impl Show for ExternalName {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(24u64)
+        x.write_into(mut buf)
+        s.push(buf.into_str_lossy())
+    }
+}
+
+/// Declaration of an external function callable via `call`.
+@derive(Eq, Hash)
+pub struct ExtFuncData {
+    pub name: ExternalName
+    pub signature: SigRef
+    pub colocated: bool
+}
+
+/// Writes `ef` in CLIF preamble syntax (`[colocated ]<name> <sig>`) directly into `out`.
+pub fn ExtFuncData.write_into(ef: ExtFuncData, mut out: std.bytes.Bytes) {
+    if ef.colocated {
+        out.push_str("colocated ")
+    }
+    ef.name.write_into(mut out)
+    out.push_byte(' ')
+    ef.signature.write_into(mut out)
+}
+
+/// Kind of stack slot.
+@derive(Copy, Eq, Ord, Hash)
+pub enum StackSlotKind {
+    ExplicitSlot,
+}
+
+/// Metadata for a fixed-size stack slot in a function.
+@derive(Copy, Eq, Ord, Hash)
+pub struct StackSlotData {
+    pub kind: StackSlotKind
+    pub size: u32
+    pub align_shift: u8
+}
+
+/// Creates a `StackSlotData` of `size` bytes with optional power-of-two `align_shift`.
+@inline
+pub fn StackSlotData.new(kind: StackSlotKind, size: u32, align_shift: u8) -> StackSlotData {
+    StackSlotData { kind, size, align_shift }
+}
+
+/// Writes `slot` in CLIF preamble syntax (`explicit_slot N[, align = A]`) directly into `out`.
+pub fn StackSlotData.write_into(slot: StackSlotData, mut out: std.bytes.Bytes) {
+    match slot.kind {
+        .ExplicitSlot => out.push_str("explicit_slot "),
+    }
+    out.push_u64(slot.size.to_u64())
+    if slot.align_shift != 0u8 {
+        out.push_str(", align = ")
+        out.push_u64(1u64 << slot.align_shift.to_u64())
+    }
+}
+
+/// Declaration of a global value computed relative to VM context, memory, or a linker symbol.
+@derive(Eq, Hash)
+pub enum GlobalValueData {
+    VMContext,
+    Load { base: GlobalValue, offset: Offset32, global_type: Type, flags: MemFlags },
+    IAddImm { base: GlobalValue, offset: Imm64, global_type: Type },
+    Symbol { name: ExternalName, offset: Imm64, colocated: bool, tls: bool },
+}
+
+/// Writes `gv` in CLIF preamble syntax directly into `out`.
+pub fn GlobalValueData.write_into(gv: GlobalValueData, mut out: std.bytes.Bytes) {
+    match gv {
+        .VMContext => out.push_str("vmctx"),
+        .Load { base, offset, global_type, flags } => {
+            out.push_str("load.")
+            global_type.write_into(mut out)
+            flags.format_into(mut out)
+            out.push_byte(' ')
+            base.write_into(mut out)
+            offset.write_into(mut out)
+        }
+        .IAddImm { base, offset, global_type } => {
+            out.push_str("iadd_imm.")
+            global_type.write_into(mut out)
+            out.push_byte(' ')
+            base.write_into(mut out)
+            out.push_str(", ")
+            offset.write_into(mut out)
+        }
+        .Symbol { name, offset, colocated, tls } => {
+            out.push_str("symbol ")
+            if colocated {
+                out.push_str("colocated ")
+            }
+            if tls {
+                out.push_str("tls ")
+            }
+            name.write_into(mut out)
+            let off_val: i64 = offset.as_i64()
+            if off_val > 0i64 {
+                out.push_byte('+')
+            }
+            if off_val != 0i64 {
+                offset.write_into(mut out)
+            }
+        }
+    }
+}
+
+/// Jump table target list for `br_table`.
+@derive(Eq, Hash)
+pub struct JumpTableData {
+    pub default_block: BlockCall
+    pub targets: Vec<BlockCall>
+}
+
+/// Creates a `JumpTableData` with `default_block` and indexed `targets`.
+pub fn JumpTableData.new(default_block: BlockCall, move targets: Vec<BlockCall>) -> JumpTableData {
+    JumpTableData {
+        default_block,
+        targets: move targets,
+    }
+}
+
+/// Little-endian raw constant byte payload stored in `ConstantPool` or `dfg.immediates`.
+@derive(Eq, Ord, Hash)
+pub struct ConstantData {
+    pub bytes: Vec<u8>
+}
+
+/// Creates a `ConstantData` owning `bytes`.
+@inline
+pub fn ConstantData.from_vec(move bytes: Vec<u8>) -> ConstantData {
+    ConstantData { bytes: move bytes }
+}
+
+/// Creates a `ConstantData` by copying a byte slice.
+pub fn ConstantData.from_slice(xs: [u8]) -> ConstantData {
+    ConstantData { bytes: xs.to_vec() }
+}
+
+/// Returns the byte length of `c`.
+@inline
+pub fn ConstantData.len(c: ConstantData) -> u64 {
+    c.bytes.len()
+}
+
+/// Returns `true` if `c` contains zero bytes.
+@inline
+pub fn ConstantData.is_empty(c: ConstantData) -> bool {
+    c.bytes.is_empty()
+}
+
+/// Borrows the underlying little-endian bytes of `c`.
+@inline
+pub fn ConstantData.as_slice(c: ConstantData) -> [u8] from { c } {
+    c.bytes.view_of()
+}
+
+/// Writes `c` in Cranelift big-endian hex syntax (`0x...`) directly into `out`.
+pub fn ConstantData.write_into(c: ConstantData, mut out: std.bytes.Bytes) {
+    let xs: [u8] = c.bytes.view_of()
+    if xs.len == 0u64 {
+        return
+    }
+    out.push_str("0x")
+    let i: u64 = xs.len
+    while i > 0u64 {
+        i = i - 1u64
+        out.push_hex(xs[i].to_u64(), 2u64, std.enc.Case.Lower)
+    }
+}
+
+impl Show for ConstantData {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(x.bytes.len() * 2u64 + 2u64)
+        x.write_into(mut buf)
+        s.push(buf.into_str_lossy())
+    }
+}
+
+/// Deduplicating constant pool mapping identical `ConstantData` values to the same `Constant` handle.
+pub struct ConstantPool {
+    priv entries: branelift_entity.PrimaryMap<Constant, ConstantData>
+    priv dedup: Map<ConstantData, Constant>
+}
+
+/// Creates a new empty `ConstantPool`.
+pub fn ConstantPool.new() -> ConstantPool {
+    ConstantPool {
+        entries: branelift_entity.PrimaryMap.new<Constant, ConstantData>(),
+        dedup: Map.new<ConstantData, Constant>(),
+    }
+}
+
+/// Clears all entries from `pool`.
+pub fn ConstantPool.clear(mut pool: ConstantPool) {
+    pool.entries.clear()
+    pool.dedup.clear()
+}
+
+/// Inserts `data` into `pool`, returning its existing `Constant` handle if already present.
+pub fn ConstantPool.insert(mut pool: ConstantPool, move data: ConstantData) -> Constant {
+    if pool.dedup.get_view(data) is .Some(existing) {
+        return existing.to_owned()
+    }
+    let key: Constant = pool.entries.push(data.clone())
+    pool.dedup.insert(move data, key)
+    key
+}
+
+/// Borrows the `ConstantData` associated with `c`.
+@inline
+pub fn ConstantPool.get(pool: ConstantPool, c: Constant) -> view ConstantData from { pool } {
+    pool.entries.at(c)
+}
+
+/// Returns the number of unique constants stored in `pool`.
+@inline
+pub fn ConstantPool.len(pool: ConstantPool) -> u64 {
+    pool.entries.len()
+}
+
+/// Visits every `(Constant, ConstantData)` entry in allocation order.
+pub fn ConstantPool.for_each(
+    pool: ConstantPool,
+    f: |Constant, ConstantData| -> () fails E,
+) fails E {
+    pool.entries.for_each(f)?
+}

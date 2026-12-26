@@ -1,0 +1,498 @@
+/// Cranelift SSA value types (`Type`), scalar integers/floats, and fixed SIMD vectors.
+namespace branelift_ir
+
+/// Start of lane types in Cranelift's compact `u16` type encoding.
+priv const LANE_BASE: u16 = 0x70u16
+
+/// Start of 2-lane SIMD vector types in Cranelift's compact `u16` type encoding.
+priv const VECTOR_BASE: u16 = 0x80u16
+
+/// Exclusive upper bound of fixed SIMD vector types (up to 256 lanes).
+priv const DYNAMIC_VECTOR_BASE: u16 = 0x100u16
+
+/// The type of an SSA value in Cranelift IR, stored as a compact `u16`.
+///
+/// Lane types occupy `0x74..=0x7C` and fixed SIMD vector types encode the lane type in the
+/// low 4 bits and `log2(lane_count)` in bits `4..7` (`VECTOR_BASE` = 2 lanes, up to 256 lanes).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Type {
+    priv raw: u16
+}
+
+/// Invalid placeholder type.
+pub const INVALID: Type = Type { raw: 0x00u16 }
+
+/// 8-bit integer scalar type.
+pub const I8: Type = Type { raw: 0x74u16 }
+/// 16-bit integer scalar type.
+pub const I16: Type = Type { raw: 0x75u16 }
+/// 32-bit integer scalar type.
+pub const I32: Type = Type { raw: 0x76u16 }
+/// 64-bit integer scalar type.
+pub const I64: Type = Type { raw: 0x77u16 }
+/// 128-bit integer scalar type.
+pub const I128: Type = Type { raw: 0x78u16 }
+
+/// 16-bit IEEE 754 floating-point scalar type.
+pub const F16: Type = Type { raw: 0x79u16 }
+/// 32-bit IEEE 754 floating-point scalar type.
+pub const F32: Type = Type { raw: 0x7Au16 }
+/// 64-bit IEEE 754 floating-point scalar type.
+pub const F64: Type = Type { raw: 0x7Bu16 }
+/// 128-bit IEEE 754 floating-point scalar type.
+pub const F128: Type = Type { raw: 0x7Cu16 }
+
+/// 2-lane 8-bit integer SIMD vector.
+pub const I8X2: Type = Type { raw: 0x84u16 }
+/// 4-lane 8-bit integer SIMD vector.
+pub const I8X4: Type = Type { raw: 0x94u16 }
+/// 8-lane 8-bit integer SIMD vector.
+pub const I8X8: Type = Type { raw: 0xA4u16 }
+/// 16-lane 8-bit integer SIMD vector (128-bit).
+pub const I8X16: Type = Type { raw: 0xB4u16 }
+/// 32-lane 8-bit integer SIMD vector (256-bit).
+pub const I8X32: Type = Type { raw: 0xC4u16 }
+
+/// 2-lane 16-bit integer SIMD vector.
+pub const I16X2: Type = Type { raw: 0x85u16 }
+/// 4-lane 16-bit integer SIMD vector.
+pub const I16X4: Type = Type { raw: 0x95u16 }
+/// 8-lane 16-bit integer SIMD vector (128-bit).
+pub const I16X8: Type = Type { raw: 0xA5u16 }
+/// 16-lane 16-bit integer SIMD vector (256-bit).
+pub const I16X16: Type = Type { raw: 0xB5u16 }
+
+/// 2-lane 32-bit integer SIMD vector.
+pub const I32X2: Type = Type { raw: 0x86u16 }
+/// 4-lane 32-bit integer SIMD vector (128-bit).
+pub const I32X4: Type = Type { raw: 0x96u16 }
+/// 8-lane 32-bit integer SIMD vector (256-bit).
+pub const I32X8: Type = Type { raw: 0xA6u16 }
+
+/// 2-lane 64-bit integer SIMD vector (128-bit).
+pub const I64X2: Type = Type { raw: 0x87u16 }
+/// 4-lane 64-bit integer SIMD vector (256-bit).
+pub const I64X4: Type = Type { raw: 0x97u16 }
+
+/// 2-lane 128-bit integer SIMD vector (256-bit).
+pub const I128X2: Type = Type { raw: 0x88u16 }
+
+/// 2-lane 16-bit float SIMD vector.
+pub const F16X2: Type = Type { raw: 0x89u16 }
+/// 4-lane 16-bit float SIMD vector.
+pub const F16X4: Type = Type { raw: 0x99u16 }
+/// 8-lane 16-bit float SIMD vector (128-bit).
+pub const F16X8: Type = Type { raw: 0xA9u16 }
+/// 16-lane 16-bit float SIMD vector (256-bit).
+pub const F16X16: Type = Type { raw: 0xB9u16 }
+
+/// 2-lane 32-bit float SIMD vector.
+pub const F32X2: Type = Type { raw: 0x8Au16 }
+/// 4-lane 32-bit float SIMD vector (128-bit).
+pub const F32X4: Type = Type { raw: 0x9Au16 }
+/// 8-lane 32-bit float SIMD vector (256-bit).
+pub const F32X8: Type = Type { raw: 0xAAu16 }
+
+/// 2-lane 64-bit float SIMD vector (128-bit).
+pub const F64X2: Type = Type { raw: 0x8Bu16 }
+/// 4-lane 64-bit float SIMD vector (256-bit).
+pub const F64X4: Type = Type { raw: 0x9Bu16 }
+
+/// 2-lane 128-bit float SIMD vector (256-bit).
+pub const F128X2: Type = Type { raw: 0x8Cu16 }
+
+/// Constructs a `Type` from its raw `u16` encoding.
+@inline
+pub fn Type.from_raw(raw: u16) -> Type {
+    Type { raw }
+}
+
+/// Returns the raw `u16` encoding of `t`.
+@inline
+pub fn Type.as_raw(t: Type) -> u16 {
+    t.raw
+}
+
+/// Returns `true` if `t` is the `INVALID` placeholder type.
+@inline
+pub fn Type.is_invalid(t: Type) -> bool {
+    t.raw == 0u16
+}
+
+/// Returns `true` if `t` is a scalar lane type (int or float).
+@inline
+pub fn Type.is_lane(t: Type) -> bool {
+    t.raw >= 0x74u16 && t.raw <= 0x7Cu16
+}
+
+/// Returns `true` if `t` is a fixed SIMD vector type (2 or more lanes).
+@inline
+pub fn Type.is_vector(t: Type) -> bool {
+    t.raw >= VECTOR_BASE && t.raw < DYNAMIC_VECTOR_BASE
+}
+
+/// Returns `true` if `t` is a scalar integer type (`I8`..`I128`).
+@inline
+pub fn Type.is_int(t: Type) -> bool {
+    t.raw >= 0x74u16 && t.raw <= 0x78u16
+}
+
+/// Returns `true` if `t` is a scalar floating-point type (`F16`..`F128`).
+@inline
+pub fn Type.is_float(t: Type) -> bool {
+    t.raw >= 0x79u16 && t.raw <= 0x7Cu16
+}
+
+/// Returns the scalar lane type of `t` (for scalars, returns `t` itself).
+@inline
+pub fn Type.lane_type(t: Type) -> Type {
+    if t.raw < VECTOR_BASE {
+        t
+    } else {
+        Type { raw: LANE_BASE | (t.raw & 0x0Fu16) }
+    }
+}
+
+/// Returns the number of bits in a single lane of `t`, or `0` for `INVALID`.
+@inline
+pub fn Type.lane_bits(t: Type) -> u32 {
+    let lane = t.lane_type()
+    if lane == I8 {
+        8u32
+    } else if lane == I16 || lane == F16 {
+        16u32
+    } else if lane == I32 || lane == F32 {
+        32u32
+    } else if lane == I64 || lane == F64 {
+        64u32
+    } else if lane == I128 || lane == F128 {
+        128u32
+    } else {
+        0u32
+    }
+}
+
+/// Returns `log2(lane_count)` for `t` (0 for scalars, 1..=8 for vectors).
+@inline
+pub fn Type.log2_lane_count(t: Type) -> u32 {
+    if t.raw < LANE_BASE {
+        0u32
+    } else {
+        ((t.raw - LANE_BASE) >> 4u16).to_u32()
+    }
+}
+
+/// Returns the number of lanes in `t` (`1` for scalars, power of two `2..=256` for vectors).
+@inline
+pub fn Type.lane_count(t: Type) -> u32 {
+    if t.is_invalid() {
+        0u32
+    } else {
+        1u32 << t.log2_lane_count()
+    }
+}
+
+/// Returns the total bit width of `t` (`lane_bits() * lane_count()`).
+@inline
+pub fn Type.bits(t: Type) -> u32 {
+    t.lane_bits() * t.lane_count()
+}
+
+/// Returns the number of bytes required to store `t` in memory.
+@inline
+pub fn Type.bytes(t: Type) -> u32 {
+    (t.bits() + 7u32) / 8u32
+}
+
+/// Replaces the lane type of `t` while keeping its lane count.
+@inline
+priv fn replace_lanes(t: Type, lane: Type) -> Type {
+    assert lane.is_lane() && !t.is_invalid()
+    Type { raw: (lane.raw & 0x0Fu16) | (t.raw & 0xF0u16) }
+}
+
+/// Returns a type with the same lane count as `t` whose lanes are integer types of the same width.
+pub fn Type.as_int(t: Type) -> Type {
+    let lane = t.lane_type()
+    let int_lane = if lane == I8 {
+        I8
+    } else if lane == I16 || lane == F16 {
+        I16
+    } else if lane == I32 || lane == F32 {
+        I32
+    } else if lane == I64 || lane == F64 {
+        I64
+    } else if lane == I128 || lane == F128 {
+        I128
+    } else {
+        assert false
+        INVALID
+    }
+    replace_lanes(t, int_lane)
+}
+
+/// Returns the comparison result type for `t`: `I8` for scalars, `t.as_int()` for vectors.
+@inline
+pub fn Type.as_truthy(t: Type) -> Type {
+    if t.is_vector() {
+        t.as_int()
+    } else {
+        I8
+    }
+}
+
+/// Returns the scalar integer type with `bits` width (`8`, `16`, `32`, `64`, `128`), or `.None`.
+pub fn Type.int(bits: u32) -> Option<Type> {
+    if bits == 8u32 {
+        .Some(I8)
+    } else if bits == 16u32 {
+        .Some(I16)
+    } else if bits == 32u32 {
+        .Some(I32)
+    } else if bits == 64u32 {
+        .Some(I64)
+    } else if bits == 128u32 {
+        .Some(I128)
+    } else {
+        .None
+    }
+}
+
+/// Returns the scalar integer type occupying `bytes` bytes (`1`, `2`, `4`, `8`, `16`), or `.None`.
+pub fn Type.int_with_byte_size(bytes: u32) -> Option<Type> {
+    if bytes > 16u32 {
+        return .None
+    }
+    Type.int(bytes * 8u32)
+}
+
+/// Returns `log2(n)` if `n` is a non-zero power of two, else `.None`.
+priv fn exact_log2_u32(n: u32) -> Option<u32> {
+    if n == 0u32 || (n & (n - 1u32)) != 0u32 {
+        return .None
+    }
+    let shift: u32 = 0u32
+    let cur: u32 = n
+    while cur > 1u32 {
+        cur = cur >> 1u32
+        shift = shift + 1u32
+    }
+    .Some(shift)
+}
+
+/// Returns a SIMD vector type with `lanes` times as many lanes as `t`, or `.None` if unsupported.
+pub fn Type.by(t: Type, lanes: u32) -> Option<Type> {
+    if t.lane_bits() == 0u32 {
+        return .None
+    }
+    let .Some(log2_n) = exact_log2_u32(lanes) else {
+        return .None
+    }
+    let next: u32 = t.raw.to_u32() + (log2_n << 4u32)
+    if next < DYNAMIC_VECTOR_BASE.to_u32() {
+        .Some(Type { raw: next.to_u16() })
+    } else {
+        .None
+    }
+}
+
+/// Returns a type with the same lane count as `t` and half-width lanes, or `.None`.
+pub fn Type.half_width(t: Type) -> Option<Type> {
+    let lane = t.lane_type()
+    let half = if lane == I16 {
+        I8
+    } else if lane == I32 {
+        I16
+    } else if lane == I64 {
+        I32
+    } else if lane == I128 {
+        I64
+    } else if lane == F32 {
+        F16
+    } else if lane == F64 {
+        F32
+    } else if lane == F128 {
+        F64
+    } else {
+        return .None
+    }
+    .Some(replace_lanes(t, half))
+}
+
+/// Returns a type with the same lane count as `t` and double-width lanes, or `.None`.
+pub fn Type.double_width(t: Type) -> Option<Type> {
+    let lane = t.lane_type()
+    let dbl = if lane == I8 {
+        I16
+    } else if lane == I16 {
+        I32
+    } else if lane == I32 {
+        I64
+    } else if lane == I64 {
+        I128
+    } else if lane == F16 {
+        F32
+    } else if lane == F32 {
+        F64
+    } else if lane == F64 {
+        F128
+    } else {
+        return .None
+    }
+    .Some(replace_lanes(t, dbl))
+}
+
+/// Returns `true` iff `t` and `other` have the same lane count and `t.lane_bits() >= other.lane_bits()`.
+@inline
+pub fn Type.wider_or_equal(t: Type, other: Type) -> bool {
+    t.lane_count() == other.lane_count() && t.lane_bits() >= other.lane_bits()
+}
+
+/// Returns the `(min, max)` representable bit patterns for each integer lane of `t` (as `u64`).
+///
+/// For `I8`..`I64`, signed minimums are sign-extended to 64-bit two's-complement bit patterns.
+/// For `I128`, clamps to 64-bit bounds `(i64::MIN, i64::MAX)` / `(0, u64::MAX)`.
+pub fn Type.bounds(t: Type, signed: bool) -> (u64, u64) {
+    let lane = t.lane_type()
+    if signed {
+        if lane == I8 {
+            ((-128i64).to_u64(), 127u64)
+        } else if lane == I16 {
+            ((-32768i64).to_u64(), 32767u64)
+        } else if lane == I32 {
+            ((-2147483648i64).to_u64(), 2147483647u64)
+        } else if lane == I64 || lane == I128 {
+            (std.i64.MIN.to_u64(), std.i64.MAX.to_u64())
+        } else {
+            assert false
+            (0u64, 0u64)
+        }
+    } else {
+        if lane == I8 {
+            (0u64, 0xFFu64)
+        } else if lane == I16 {
+            (0u64, 0xFFFFu64)
+        } else if lane == I32 {
+            (0u64, 0xFFFF_FFFFu64)
+        } else if lane == I64 || lane == I128 {
+            (0u64, std.u64.MAX)
+        } else {
+            assert false
+            (0u64, 0u64)
+        }
+    }
+}
+
+/// Writes the CLIF textual name of `t` directly into `out` without intermediate allocations.
+pub fn Type.write_into(t: Type, mut out: std.bytes.Bytes) {
+    if t.is_invalid() {
+        out.push_str("invalid")
+        return
+    }
+    let lane = t.lane_type()
+    if lane.is_int() {
+        out.push_byte('i')
+    } else {
+        out.push_byte('f')
+    }
+    out.push_u64(lane.lane_bits().to_u64())
+    if t.is_vector() {
+        out.push_byte('x')
+        out.push_u64(t.lane_count().to_u64())
+    }
+}
+
+/// Returns the CLIF textual name of `t` (e.g. `"i64"`, `"f32x4"`).
+pub fn Type.name(t: Type) -> str {
+    if t == INVALID { return "invalid" }
+    if t == I8 { return "i8" }
+    if t == I16 { return "i16" }
+    if t == I32 { return "i32" }
+    if t == I64 { return "i64" }
+    if t == I128 { return "i128" }
+    if t == F16 { return "f16" }
+    if t == F32 { return "f32" }
+    if t == F64 { return "f64" }
+    if t == F128 { return "f128" }
+    if t == I8X2 { return "i8x2" }
+    if t == I8X4 { return "i8x4" }
+    if t == I8X8 { return "i8x8" }
+    if t == I8X16 { return "i8x16" }
+    if t == I8X32 { return "i8x32" }
+    if t == I16X2 { return "i16x2" }
+    if t == I16X4 { return "i16x4" }
+    if t == I16X8 { return "i16x8" }
+    if t == I16X16 { return "i16x16" }
+    if t == I32X2 { return "i32x2" }
+    if t == I32X4 { return "i32x4" }
+    if t == I32X8 { return "i32x8" }
+    if t == I64X2 { return "i64x2" }
+    if t == I64X4 { return "i64x4" }
+    if t == I128X2 { return "i128x2" }
+    if t == F16X2 { return "f16x2" }
+    if t == F16X4 { return "f16x4" }
+    if t == F16X8 { return "f16x8" }
+    if t == F16X16 { return "f16x16" }
+    if t == F32X2 { return "f32x2" }
+    if t == F32X4 { return "f32x4" }
+    if t == F32X8 { return "f32x8" }
+    if t == F64X2 { return "f64x2" }
+    if t == F64X4 { return "f64x4" }
+    if t == F128X2 { return "f128x2" }
+    let buf = std.bytes.Bytes.with_capacity(12u64)
+    t.write_into(mut buf)
+    buf.into_str_lossy()
+}
+
+/// Parses a scalar lane type name (`"i8"`..`"i128"`, `"f16"`..`"f128"`).
+priv fn parse_scalar_type(s: str) -> Option<Type> {
+    if s == "i8" {
+        .Some(I8)
+    } else if s == "i16" {
+        .Some(I16)
+    } else if s == "i32" {
+        .Some(I32)
+    } else if s == "i64" {
+        .Some(I64)
+    } else if s == "i128" {
+        .Some(I128)
+    } else if s == "f16" {
+        .Some(F16)
+    } else if s == "f32" {
+        .Some(F32)
+    } else if s == "f64" {
+        .Some(F64)
+    } else if s == "f128" {
+        .Some(F128)
+    } else {
+        .None
+    }
+}
+
+/// Parses a CLIF type name (scalar or fixed SIMD vector) into a `Type`.
+pub fn Type.from_name(s: str) -> Option<Type> {
+    if s.is_empty() {
+        return .None
+    }
+    let scalar = parse_scalar_type(s)
+    if scalar.is_some() {
+        return scalar
+    }
+    let x_pos: u64 = try { s.find("x")? } catch { std.NotFound => return .None }
+    let lane_str: view str = s[0..x_pos]
+    let count_str: view str = s[x_pos + 1u64..s.len()]
+    let .Some(lane) = parse_scalar_type(lane_str) else {
+        return .None
+    }
+    let lanes: u64 = try { std.num.parse_u64(count_str)? } catch { std.Malformed | std.Overflow => return .None }
+    if lanes < 2u64 || lanes > 256u64 {
+        return .None
+    }
+    lane.by(lanes.to_u32())
+}
+
+impl Show for Type {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}

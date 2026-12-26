@@ -1,0 +1,276 @@
+/// Integer and floating-point comparison condition codes (`IntCC`, `FloatCC`).
+namespace branelift_ir
+
+/// Condition code for comparing integers in `icmp` and `icmp_imm`.
+@derive(Copy, Eq, Ord, Hash)
+pub enum IntCC {
+    Equal,
+    NotEqual,
+    SignedLessThan,
+    SignedGreaterThanOrEqual,
+    SignedGreaterThan,
+    SignedLessThanOrEqual,
+    UnsignedLessThan,
+    UnsignedGreaterThanOrEqual,
+    UnsignedGreaterThan,
+    UnsignedLessThanOrEqual,
+}
+
+/// Returns all 10 `IntCC` variants.
+pub fn IntCC.all() -> [IntCC; 10] {
+    [
+        IntCC.Equal,
+        IntCC.NotEqual,
+        IntCC.SignedLessThan,
+        IntCC.SignedGreaterThanOrEqual,
+        IntCC.SignedGreaterThan,
+        IntCC.SignedLessThanOrEqual,
+        IntCC.UnsignedLessThan,
+        IntCC.UnsignedGreaterThanOrEqual,
+        IntCC.UnsignedGreaterThan,
+        IntCC.UnsignedLessThanOrEqual,
+    ]
+}
+
+/// Returns the logical complement of `cc`.
+pub fn IntCC.complement(cc: IntCC) -> IntCC {
+    match cc {
+        .Equal => .NotEqual,
+        .NotEqual => .Equal,
+        .SignedLessThan => .SignedGreaterThanOrEqual,
+        .SignedGreaterThanOrEqual => .SignedLessThan,
+        .SignedGreaterThan => .SignedLessThanOrEqual,
+        .SignedLessThanOrEqual => .SignedGreaterThan,
+        .UnsignedLessThan => .UnsignedGreaterThanOrEqual,
+        .UnsignedGreaterThanOrEqual => .UnsignedLessThan,
+        .UnsignedGreaterThan => .UnsignedLessThanOrEqual,
+        .UnsignedLessThanOrEqual => .UnsignedGreaterThan,
+    }
+}
+
+/// Returns the condition code equivalent to swapping the LHS and RHS operands.
+pub fn IntCC.swap_args(cc: IntCC) -> IntCC {
+    match cc {
+        .Equal => .Equal,
+        .NotEqual => .NotEqual,
+        .SignedGreaterThan => .SignedLessThan,
+        .SignedGreaterThanOrEqual => .SignedLessThanOrEqual,
+        .SignedLessThan => .SignedGreaterThan,
+        .SignedLessThanOrEqual => .SignedGreaterThanOrEqual,
+        .UnsignedGreaterThan => .UnsignedLessThan,
+        .UnsignedGreaterThanOrEqual => .UnsignedLessThanOrEqual,
+        .UnsignedLessThan => .UnsignedGreaterThan,
+        .UnsignedLessThanOrEqual => .UnsignedGreaterThanOrEqual,
+    }
+}
+
+/// Returns the corresponding `IntCC` with the equality component removed.
+pub fn IntCC.without_equal(cc: IntCC) -> IntCC {
+    match cc {
+        .SignedGreaterThan | .SignedGreaterThanOrEqual => .SignedGreaterThan,
+        .SignedLessThan | .SignedLessThanOrEqual => .SignedLessThan,
+        .UnsignedGreaterThan | .UnsignedGreaterThanOrEqual => .UnsignedGreaterThan,
+        .UnsignedLessThan | .UnsignedLessThanOrEqual => .UnsignedLessThan,
+        .Equal | .NotEqual => cc,
+    }
+}
+
+/// Returns the unsigned counterpart of `cc`.
+pub fn IntCC.unsigned(cc: IntCC) -> IntCC {
+    match cc {
+        .SignedGreaterThan | .UnsignedGreaterThan => .UnsignedGreaterThan,
+        .SignedGreaterThanOrEqual | .UnsignedGreaterThanOrEqual => .UnsignedGreaterThanOrEqual,
+        .SignedLessThan | .UnsignedLessThan => .UnsignedLessThan,
+        .SignedLessThanOrEqual | .UnsignedLessThanOrEqual => .UnsignedLessThanOrEqual,
+        .Equal | .NotEqual => cc,
+    }
+}
+
+/// Returns the CLIF mnemonic for `cc`.
+pub fn IntCC.name(cc: IntCC) -> str {
+    match cc {
+        .Equal => "eq",
+        .NotEqual => "ne",
+        .SignedLessThan => "slt",
+        .SignedGreaterThanOrEqual => "sge",
+        .SignedGreaterThan => "sgt",
+        .SignedLessThanOrEqual => "sle",
+        .UnsignedLessThan => "ult",
+        .UnsignedGreaterThanOrEqual => "uge",
+        .UnsignedGreaterThan => "ugt",
+        .UnsignedLessThanOrEqual => "ule",
+    }
+}
+
+/// Parses a CLIF integer condition code mnemonic into `Option<IntCC>`.
+pub fn IntCC.from_name(s: str) -> Option<IntCC> {
+    if s == "eq" {
+        .Some(.Equal)
+    } else if s == "ne" {
+        .Some(.NotEqual)
+    } else if s == "slt" {
+        .Some(.SignedLessThan)
+    } else if s == "sge" {
+        .Some(.SignedGreaterThanOrEqual)
+    } else if s == "sgt" {
+        .Some(.SignedGreaterThan)
+    } else if s == "sle" {
+        .Some(.SignedLessThanOrEqual)
+    } else if s == "ult" {
+        .Some(.UnsignedLessThan)
+    } else if s == "uge" {
+        .Some(.UnsignedGreaterThanOrEqual)
+    } else if s == "ugt" {
+        .Some(.UnsignedGreaterThan)
+    } else if s == "ule" {
+        .Some(.UnsignedLessThanOrEqual)
+    } else {
+        .None
+    }
+}
+
+impl Show for IntCC {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+/// Condition code for comparing IEEE 754 floating-point numbers in `fcmp`.
+@derive(Copy, Eq, Ord, Hash)
+pub enum FloatCC {
+    Ordered,
+    Unordered,
+    Equal,
+    NotEqual,
+    OrderedNotEqual,
+    UnorderedOrEqual,
+    LessThan,
+    LessThanOrEqual,
+    GreaterThan,
+    GreaterThanOrEqual,
+    UnorderedOrLessThan,
+    UnorderedOrLessThanOrEqual,
+    UnorderedOrGreaterThan,
+    UnorderedOrGreaterThanOrEqual,
+}
+
+/// Returns all 14 `FloatCC` variants.
+pub fn FloatCC.all() -> [FloatCC; 14] {
+    [
+        FloatCC.Ordered,
+        FloatCC.Unordered,
+        FloatCC.Equal,
+        FloatCC.NotEqual,
+        FloatCC.OrderedNotEqual,
+        FloatCC.UnorderedOrEqual,
+        FloatCC.LessThan,
+        FloatCC.LessThanOrEqual,
+        FloatCC.GreaterThan,
+        FloatCC.GreaterThanOrEqual,
+        FloatCC.UnorderedOrLessThan,
+        FloatCC.UnorderedOrLessThanOrEqual,
+        FloatCC.UnorderedOrGreaterThan,
+        FloatCC.UnorderedOrGreaterThanOrEqual,
+    ]
+}
+
+/// Returns the logical complement of `cc`.
+pub fn FloatCC.complement(cc: FloatCC) -> FloatCC {
+    match cc {
+        .Ordered => .Unordered,
+        .Unordered => .Ordered,
+        .Equal => .NotEqual,
+        .NotEqual => .Equal,
+        .OrderedNotEqual => .UnorderedOrEqual,
+        .UnorderedOrEqual => .OrderedNotEqual,
+        .LessThan => .UnorderedOrGreaterThanOrEqual,
+        .LessThanOrEqual => .UnorderedOrGreaterThan,
+        .GreaterThan => .UnorderedOrLessThanOrEqual,
+        .GreaterThanOrEqual => .UnorderedOrLessThan,
+        .UnorderedOrLessThan => .GreaterThanOrEqual,
+        .UnorderedOrLessThanOrEqual => .GreaterThan,
+        .UnorderedOrGreaterThan => .LessThanOrEqual,
+        .UnorderedOrGreaterThanOrEqual => .LessThan,
+    }
+}
+
+/// Returns the condition code equivalent to swapping the LHS and RHS operands.
+pub fn FloatCC.swap_args(cc: FloatCC) -> FloatCC {
+    match cc {
+        .Ordered => .Ordered,
+        .Unordered => .Unordered,
+        .Equal => .Equal,
+        .NotEqual => .NotEqual,
+        .OrderedNotEqual => .OrderedNotEqual,
+        .UnorderedOrEqual => .UnorderedOrEqual,
+        .LessThan => .GreaterThan,
+        .LessThanOrEqual => .GreaterThanOrEqual,
+        .GreaterThan => .LessThan,
+        .GreaterThanOrEqual => .LessThanOrEqual,
+        .UnorderedOrLessThan => .UnorderedOrGreaterThan,
+        .UnorderedOrLessThanOrEqual => .UnorderedOrGreaterThanOrEqual,
+        .UnorderedOrGreaterThan => .UnorderedOrLessThan,
+        .UnorderedOrGreaterThanOrEqual => .UnorderedOrLessThanOrEqual,
+    }
+}
+
+/// Returns the CLIF mnemonic for `cc`.
+pub fn FloatCC.name(cc: FloatCC) -> str {
+    match cc {
+        .Ordered => "ord",
+        .Unordered => "uno",
+        .Equal => "eq",
+        .NotEqual => "ne",
+        .OrderedNotEqual => "one",
+        .UnorderedOrEqual => "ueq",
+        .LessThan => "lt",
+        .LessThanOrEqual => "le",
+        .GreaterThan => "gt",
+        .GreaterThanOrEqual => "ge",
+        .UnorderedOrLessThan => "ult",
+        .UnorderedOrLessThanOrEqual => "ule",
+        .UnorderedOrGreaterThan => "ugt",
+        .UnorderedOrGreaterThanOrEqual => "uge",
+    }
+}
+
+/// Parses a CLIF floating-point condition code mnemonic into `Option<FloatCC>`.
+pub fn FloatCC.from_name(s: str) -> Option<FloatCC> {
+    if s == "ord" {
+        .Some(.Ordered)
+    } else if s == "uno" {
+        .Some(.Unordered)
+    } else if s == "eq" {
+        .Some(.Equal)
+    } else if s == "ne" {
+        .Some(.NotEqual)
+    } else if s == "one" {
+        .Some(.OrderedNotEqual)
+    } else if s == "ueq" {
+        .Some(.UnorderedOrEqual)
+    } else if s == "lt" {
+        .Some(.LessThan)
+    } else if s == "le" {
+        .Some(.LessThanOrEqual)
+    } else if s == "gt" {
+        .Some(.GreaterThan)
+    } else if s == "ge" {
+        .Some(.GreaterThanOrEqual)
+    } else if s == "ult" {
+        .Some(.UnorderedOrLessThan)
+    } else if s == "ule" {
+        .Some(.UnorderedOrLessThanOrEqual)
+    } else if s == "ugt" {
+        .Some(.UnorderedOrGreaterThan)
+    } else if s == "uge" {
+        .Some(.UnorderedOrGreaterThanOrEqual)
+    } else {
+        .None
+    }
+}
+
+impl Show for FloatCC {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}

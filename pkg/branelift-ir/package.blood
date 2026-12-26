@@ -1,0 +1,9 @@
+/// `branelift-ir`: Cranelift intermediate representation (types, entities, opcodes, DFG, layout, function, flags, and CLIF printer).
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_ir"
+    version: "0.1.0"
+    src: "."
+    deps: [Dep { name: "branelift_entity" }]
+    caps: []
+}

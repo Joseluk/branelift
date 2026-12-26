@@ -1,0 +1,413 @@
+/// Memory flags (`MemFlags`), trap codes (`TrapCode`), atomic RMW ops (`AtomicRmwOp`), and `SourceLoc`.
+namespace branelift_ir
+
+/// Endianness override for memory operations.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Endianness {
+    Little,
+    Big,
+}
+
+/// Disjoint memory alias region hint carried in `MemFlags`.
+@derive(Copy, Eq, Ord, Hash)
+pub enum AliasRegion {
+    Heap,
+    Table,
+    Vmctx,
+}
+
+/// Bitmask flags describing memory access semantics (`notrap`, `aligned`, `readonly`,
+/// endianness, `checked`, `can_move`, and optional `AliasRegion`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct MemFlags {
+    pub bits: u16
+}
+
+priv const MF_NOTRAP: u16 = 0x0001u16
+priv const MF_ALIGNED: u16 = 0x0002u16
+priv const MF_READONLY: u16 = 0x0004u16
+priv const MF_LITTLE: u16 = 0x0008u16
+priv const MF_BIG: u16 = 0x0010u16
+priv const MF_CHECKED: u16 = 0x0020u16
+priv const MF_CAN_MOVE: u16 = 0x0040u16
+priv const MF_ALIAS_SHIFT: u16 = 7u16
+priv const MF_ALIAS_MASK: u16 = 0x0180u16
+
+/// Returns default empty `MemFlags` (trapping, unaligned, native endianness).
+@inline
+pub fn MemFlags.new() -> MemFlags {
+    MemFlags { bits: 0u16 }
+}
+
+/// Returns `MemFlags` for a trusted access (`notrap` and `aligned`).
+@inline
+pub fn MemFlags.trusted() -> MemFlags {
+    MemFlags { bits: MF_NOTRAP | MF_ALIGNED }
+}
+
+/// Returns `true` if this memory access cannot trap.
+@inline
+pub fn MemFlags.notrap(m: MemFlags) -> bool {
+    (m.bits & MF_NOTRAP) != 0u16
+}
+
+/// Returns `true` if the effective address is guaranteed aligned.
+@inline
+pub fn MemFlags.aligned(m: MemFlags) -> bool {
+    (m.bits & MF_ALIGNED) != 0u16
+}
+
+/// Returns `true` if the referenced memory is read-only.
+@inline
+pub fn MemFlags.readonly(m: MemFlags) -> bool {
+    (m.bits & MF_READONLY) != 0u16
+}
+
+/// Returns `true` if the `checked` flag is set.
+@inline
+pub fn MemFlags.checked(m: MemFlags) -> bool {
+    (m.bits & MF_CHECKED) != 0u16
+}
+
+/// Returns `true` if the memory access is safe to code-motion when data deps hold.
+@inline
+pub fn MemFlags.can_move(m: MemFlags) -> bool {
+    (m.bits & MF_CAN_MOVE) != 0u16
+}
+
+/// Returns the explicit endianness override, or `.None` for target native endianness.
+@inline
+pub fn MemFlags.endianness(m: MemFlags) -> Option<Endianness> {
+    if (m.bits & MF_LITTLE) != 0u16 {
+        .Some(.Little)
+    } else if (m.bits & MF_BIG) != 0u16 {
+        .Some(.Big)
+    } else {
+        .None
+    }
+}
+
+/// Returns the alias region tag if set.
+@inline
+pub fn MemFlags.alias_region(m: MemFlags) -> Option<AliasRegion> {
+    let code: u16 = (m.bits & MF_ALIAS_MASK) >> MF_ALIAS_SHIFT
+    if code == 1u16 {
+        .Some(.Heap)
+    } else if code == 2u16 {
+        .Some(.Table)
+    } else if code == 3u16 {
+        .Some(.Vmctx)
+    } else {
+        .None
+    }
+}
+
+/// Returns new `MemFlags` with `notrap` enabled.
+@inline
+pub fn MemFlags.with_notrap(m: MemFlags) -> MemFlags {
+    MemFlags { bits: m.bits | MF_NOTRAP }
+}
+
+/// Returns new `MemFlags` with `aligned` enabled.
+@inline
+pub fn MemFlags.with_aligned(m: MemFlags) -> MemFlags {
+    MemFlags { bits: m.bits | MF_ALIGNED }
+}
+
+/// Returns new `MemFlags` with `readonly` enabled.
+@inline
+pub fn MemFlags.with_readonly(m: MemFlags) -> MemFlags {
+    MemFlags { bits: m.bits | MF_READONLY }
+}
+
+/// Returns new `MemFlags` with `checked` enabled.
+@inline
+pub fn MemFlags.with_checked(m: MemFlags) -> MemFlags {
+    MemFlags { bits: m.bits | MF_CHECKED }
+}
+
+/// Returns new `MemFlags` with `can_move` enabled.
+@inline
+pub fn MemFlags.with_can_move(m: MemFlags) -> MemFlags {
+    MemFlags { bits: m.bits | MF_CAN_MOVE }
+}
+
+/// Returns new `MemFlags` with explicit endianness `e`.
+@inline
+pub fn MemFlags.with_endianness(m: MemFlags, e: Endianness) -> MemFlags {
+    let cleared: u16 = m.bits & ((MF_LITTLE | MF_BIG) ^ 0xFFFFu16)
+    match e {
+        .Little => MemFlags { bits: cleared | MF_LITTLE },
+        .Big => MemFlags { bits: cleared | MF_BIG },
+    }
+}
+
+/// Returns new `MemFlags` with the specified alias region.
+@inline
+pub fn MemFlags.with_alias_region(m: MemFlags, r: Option<AliasRegion>) -> MemFlags {
+    let cleared: u16 = m.bits & (MF_ALIAS_MASK ^ 0xFFFFu16)
+    let tag: u16 = match r {
+        .None => 0u16,
+        .Some(.Heap) => 1u16,
+        .Some(.Table) => 2u16,
+        .Some(.Vmctx) => 3u16,
+    }
+    MemFlags { bits: cleared | (tag << MF_ALIAS_SHIFT) }
+}
+
+/// Formats `m` in Cranelift CLIF flag notation (leading space before each flag) into `out`.
+pub fn MemFlags.format_into(m: MemFlags, mut out: std.bytes.Bytes) {
+    if m.notrap() {
+        out.push_str(" notrap")
+    }
+    if m.aligned() {
+        out.push_str(" aligned")
+    }
+    if m.readonly() {
+        out.push_str(" readonly")
+    }
+    if m.checked() {
+        out.push_str(" checked")
+    }
+    if m.can_move() {
+        out.push_str(" can_move")
+    }
+    match m.endianness() {
+        .Some(.Little) => out.push_str(" little"),
+        .Some(.Big) => out.push_str(" big"),
+        .None => {}
+    }
+    match m.alias_region() {
+        .Some(.Heap) => out.push_str(" heap"),
+        .Some(.Table) => out.push_str(" table"),
+        .Some(.Vmctx) => out.push_str(" vmctx"),
+        .None => {}
+    }
+}
+
+impl Show for MemFlags {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(32u64)
+        x.format_into(mut buf)
+        s.push(buf.into_str_lossy())
+    }
+}
+
+/// Trap reason attached to `trap`, `trapz`, `trapnz`, and `resumable_trap`.
+@derive(Copy, Eq, Ord, Hash)
+pub enum TrapCode {
+    StackOverflow,
+    HeapOutOfBounds,
+    IntegerOverflow,
+    IntegerDivisionByZero,
+    BadConversionToInteger,
+    UnreachableCodeReached,
+    User(u8),
+}
+
+/// Standard trap code: stack overflow (`stk_ovf`).
+pub const TRAP_STACK_OVERFLOW: TrapCode = TrapCode.StackOverflow
+/// Standard trap code: heap out of bounds (`heap_oob`).
+pub const TRAP_HEAP_OUT_OF_BOUNDS: TrapCode = TrapCode.HeapOutOfBounds
+/// Standard trap code: integer overflow (`int_ovf`).
+pub const TRAP_INTEGER_OVERFLOW: TrapCode = TrapCode.IntegerOverflow
+/// Standard trap code: integer division by zero (`int_divz`).
+pub const TRAP_INTEGER_DIVISION_BY_ZERO: TrapCode = TrapCode.IntegerDivisionByZero
+/// Standard trap code: bad float-to-integer conversion (`bad_toint`).
+pub const TRAP_BAD_CONVERSION_TO_INTEGER: TrapCode = TrapCode.BadConversionToInteger
+/// Standard trap code: unreachable code reached (`unreachable`).
+pub const TRAP_UNREACHABLE_CODE_REACHED: TrapCode = TrapCode.UnreachableCodeReached
+
+/// Writes the CLIF name of `tc` directly into `out`.
+pub fn TrapCode.write_into(tc: TrapCode, mut out: std.bytes.Bytes) {
+    match tc {
+        .StackOverflow => out.push_str("stk_ovf"),
+        .HeapOutOfBounds => out.push_str("heap_oob"),
+        .IntegerOverflow => out.push_str("int_ovf"),
+        .IntegerDivisionByZero => out.push_str("int_divz"),
+        .BadConversionToInteger => out.push_str("bad_toint"),
+        .UnreachableCodeReached => out.push_str("unreachable"),
+        .User(n) => {
+            out.push_str("user")
+            out.push_u64(n.to_u64())
+        }
+    }
+}
+
+/// Returns the CLIF name of `tc`.
+pub fn TrapCode.name(tc: TrapCode) -> str {
+    match tc {
+        .StackOverflow => "stk_ovf",
+        .HeapOutOfBounds => "heap_oob",
+        .IntegerOverflow => "int_ovf",
+        .IntegerDivisionByZero => "int_divz",
+        .BadConversionToInteger => "bad_toint",
+        .UnreachableCodeReached => "unreachable",
+        .User(n) => {
+            let buf = std.bytes.Bytes.with_capacity(8u64)
+            buf.push_str("user")
+            buf.push_u64(n.to_u64())
+            buf.into_str_lossy()
+        }
+    }
+}
+
+/// Parses a CLIF trap code name into `Option<TrapCode>`.
+pub fn TrapCode.from_name(s: str) -> Option<TrapCode> {
+    if s == "stk_ovf" {
+        .Some(.StackOverflow)
+    } else if s == "heap_oob" {
+        .Some(.HeapOutOfBounds)
+    } else if s == "int_ovf" {
+        .Some(.IntegerOverflow)
+    } else if s == "int_divz" {
+        .Some(.IntegerDivisionByZero)
+    } else if s == "bad_toint" {
+        .Some(.BadConversionToInteger)
+    } else if s == "unreachable" {
+        .Some(.UnreachableCodeReached)
+    } else if s.starts_with("user") && s.len() > 4u64 {
+        let tail: view str = s[4u64..s.len()]
+        let n: u64 = try { std.num.parse_u64(tail)? } catch { std.Malformed | std.Overflow => return .None }
+        if n <= 255u64 {
+            .Some(.User(n.to_u8()))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+impl Show for TrapCode {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+/// Arithmetic operation for `atomic_rmw`.
+@derive(Copy, Eq, Ord, Hash)
+pub enum AtomicRmwOp {
+    Add,
+    Sub,
+    And,
+    Nand,
+    Or,
+    Xor,
+    Xchg,
+    Umin,
+    Umax,
+    Smin,
+    Smax,
+}
+
+/// Returns all 11 `AtomicRmwOp` variants.
+pub fn AtomicRmwOp.all() -> [AtomicRmwOp; 11] {
+    [
+        AtomicRmwOp.Add,
+        AtomicRmwOp.Sub,
+        AtomicRmwOp.And,
+        AtomicRmwOp.Nand,
+        AtomicRmwOp.Or,
+        AtomicRmwOp.Xor,
+        AtomicRmwOp.Xchg,
+        AtomicRmwOp.Umin,
+        AtomicRmwOp.Umax,
+        AtomicRmwOp.Smin,
+        AtomicRmwOp.Smax,
+    ]
+}
+
+/// Returns the CLIF mnemonic for `op`.
+pub fn AtomicRmwOp.name(op: AtomicRmwOp) -> str {
+    match op {
+        .Add => "add",
+        .Sub => "sub",
+        .And => "and",
+        .Nand => "nand",
+        .Or => "or",
+        .Xor => "xor",
+        .Xchg => "xchg",
+        .Umin => "umin",
+        .Umax => "umax",
+        .Smin => "smin",
+        .Smax => "smax",
+    }
+}
+
+/// Parses a CLIF `AtomicRmwOp` mnemonic into `Option<AtomicRmwOp>`.
+pub fn AtomicRmwOp.from_name(s: str) -> Option<AtomicRmwOp> {
+    if s == "add" {
+        .Some(.Add)
+    } else if s == "sub" {
+        .Some(.Sub)
+    } else if s == "and" {
+        .Some(.And)
+    } else if s == "nand" {
+        .Some(.Nand)
+    } else if s == "or" {
+        .Some(.Or)
+    } else if s == "xor" {
+        .Some(.Xor)
+    } else if s == "xchg" {
+        .Some(.Xchg)
+    } else if s == "umin" {
+        .Some(.Umin)
+    } else if s == "umax" {
+        .Some(.Umax)
+    } else if s == "smin" {
+        .Some(.Smin)
+    } else if s == "smax" {
+        .Some(.Smax)
+    } else {
+        .None
+    }
+}
+
+impl Show for AtomicRmwOp {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+/// Compact 32-bit opaque source location attached to instructions (`0xFFFF_FFFF` = default/none).
+@derive(Copy, Eq, Ord, Hash)
+pub struct SourceLoc {
+    pub bits: u32
+}
+
+/// Returns the default (unset) `SourceLoc`.
+@inline
+pub fn SourceLoc.default() -> SourceLoc {
+    SourceLoc { bits: 0xFFFF_FFFFu32 }
+}
+
+/// Creates a `SourceLoc` from a `u32` offset/identifier.
+@inline
+pub fn SourceLoc.new(bits: u32) -> SourceLoc {
+    SourceLoc { bits }
+}
+
+/// Returns `true` if `loc` is the default (unset) source location.
+@inline
+pub fn SourceLoc.is_default(loc: SourceLoc) -> bool {
+    loc.bits == 0xFFFF_FFFFu32
+}
+
+/// Writes `loc` in Cranelift CLIF format (`@xxxx`) directly into `out`.
+pub fn SourceLoc.write_into(loc: SourceLoc, mut out: std.bytes.Bytes) {
+    if loc.is_default() {
+        out.push_str("@----")
+    } else {
+        out.push_byte('@')
+        out.push_hex(loc.bits.to_u64(), 4u64, std.enc.Case.Lower)
+    }
+}
+
+impl Show for SourceLoc {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(12u64)
+        x.write_into(mut buf)
+        s.push(buf.into_str_lossy())
+    }
+}

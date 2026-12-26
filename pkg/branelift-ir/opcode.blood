@@ -1,0 +1,425 @@
+/// Cranelift IR `Opcode` enumeration, CLIF names, and static opcode metadata predicates.
+namespace branelift_ir
+
+/// Complete Cranelift IR instruction opcode enumeration.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Opcode {
+    // Control flow
+    Jump,
+    Brif,
+    BrTable,
+    Debugtrap,
+    Trap,
+    Trapz,
+    Trapnz,
+    ResumableTrap,
+    Return,
+    Call,
+    CallIndirect,
+    ReturnCall,
+    ReturnCallIndirect,
+    Nop,
+
+    // Constants & addresses
+    Iconst,
+    F32const,
+    F64const,
+    Vconst,
+    Null,
+    FuncAddr,
+    SymbolValue,
+    GlobalValue,
+    StackAddr,
+    GetPinnedReg,
+    SetPinnedReg,
+
+    // Memory
+    Load,
+    Store,
+    Uload8,
+    Sload8,
+    Uload16,
+    Sload16,
+    Uload32,
+    Sload32,
+    Istore8,
+    Istore16,
+    Istore32,
+    StackLoad,
+    StackStore,
+    AtomicLoad,
+    AtomicStore,
+    AtomicRmw,
+    AtomicCas,
+    Fence,
+
+    // Integer arithmetic
+    Iadd,
+    Isub,
+    Ineg,
+    Iabs,
+    Imul,
+    Umulhi,
+    Smulhi,
+    Udiv,
+    Sdiv,
+    Urem,
+    Srem,
+    IaddImm,
+    ImulImm,
+    UdivImm,
+    SdivImm,
+    UremImm,
+    SremImm,
+    IrsubImm,
+    IaddCin,
+    IaddCout,
+    UaddOverflow,
+    SaddOverflow,
+    UsubOverflow,
+    SsubOverflow,
+    UmulOverflow,
+    SmulOverflow,
+    Smin,
+    Smax,
+    Umin,
+    Umax,
+
+    // Bitwise & shifts
+    Band,
+    Bor,
+    Bxor,
+    Bnot,
+    BandNot,
+    BorNot,
+    BxorNot,
+    BandImm,
+    BorImm,
+    BxorImm,
+    Ishl,
+    Ushr,
+    Sshr,
+    Rotl,
+    Rotr,
+    IshlImm,
+    UshrImm,
+    SshrImm,
+    RotlImm,
+    RotrImm,
+    Clz,
+    Cls,
+    Ctz,
+    Popcnt,
+    Bitrev,
+    Bswap,
+
+    // Integer comparisons & conversions
+    Icmp,
+    IcmpImm,
+    Select,
+    SelectSpectreGuard,
+    Bitselect,
+    Uextend,
+    Sextend,
+    Ireduce,
+    Iconcat,
+    Isplit,
+    Bmask,
+
+    // Floating-point
+    Fadd,
+    Fsub,
+    Fmul,
+    Fdiv,
+    Sqrt,
+    Fma,
+    Fmin,
+    Fmax,
+    Fneg,
+    Fabs,
+    Fcopysign,
+    Fcmp,
+    Ceil,
+    Floor,
+    Trunc,
+    Nearest,
+    Fpromote,
+    Fdemote,
+    FcvtFromUint,
+    FcvtFromSint,
+    FcvtToUint,
+    FcvtToSint,
+    FcvtToUintSat,
+    FcvtToSintSat,
+    Bitcast,
+
+    // SIMD vector ops
+    Splat,
+    Swizzle,
+    Insertlane,
+    Extractlane,
+    Shuffle,
+    VanyTrue,
+    VallTrue,
+    VhighBits,
+    Snarrow,
+    Unarrow,
+    UaddSat,
+    SaddSat,
+    UsubSat,
+    SsubSat,
+    SwidenLow,
+    SwidenHigh,
+    UwidenLow,
+    UwidenHigh,
+}
+
+/// Returns the canonical CLIF mnemonic for `op`.
+pub fn Opcode.name(op: Opcode) -> str {
+    match op {
+        .Jump => "jump",
+        .Brif => "brif",
+        .BrTable => "br_table",
+        .Debugtrap => "debugtrap",
+        .Trap => "trap",
+        .Trapz => "trapz",
+        .Trapnz => "trapnz",
+        .ResumableTrap => "resumable_trap",
+        .Return => "return",
+        .Call => "call",
+        .CallIndirect => "call_indirect",
+        .ReturnCall => "return_call",
+        .ReturnCallIndirect => "return_call_indirect",
+        .Nop => "nop",
+        .Iconst => "iconst",
+        .F32const => "f32const",
+        .F64const => "f64const",
+        .Vconst => "vconst",
+        .Null => "null",
+        .FuncAddr => "func_addr",
+        .SymbolValue => "symbol_value",
+        .GlobalValue => "global_value",
+        .StackAddr => "stack_addr",
+        .GetPinnedReg => "get_pinned_reg",
+        .SetPinnedReg => "set_pinned_reg",
+        .Load => "load",
+        .Store => "store",
+        .Uload8 => "uload8",
+        .Sload8 => "sload8",
+        .Uload16 => "uload16",
+        .Sload16 => "sload16",
+        .Uload32 => "uload32",
+        .Sload32 => "sload32",
+        .Istore8 => "istore8",
+        .Istore16 => "istore16",
+        .Istore32 => "istore32",
+        .StackLoad => "stack_load",
+        .StackStore => "stack_store",
+        .AtomicLoad => "atomic_load",
+        .AtomicStore => "atomic_store",
+        .AtomicRmw => "atomic_rmw",
+        .AtomicCas => "atomic_cas",
+        .Fence => "fence",
+        .Iadd => "iadd",
+        .Isub => "isub",
+        .Ineg => "ineg",
+        .Iabs => "iabs",
+        .Imul => "imul",
+        .Umulhi => "umulhi",
+        .Smulhi => "smulhi",
+        .Udiv => "udiv",
+        .Sdiv => "sdiv",
+        .Urem => "urem",
+        .Srem => "srem",
+        .IaddImm => "iadd_imm",
+        .ImulImm => "imul_imm",
+        .UdivImm => "udiv_imm",
+        .SdivImm => "sdiv_imm",
+        .UremImm => "urem_imm",
+        .SremImm => "srem_imm",
+        .IrsubImm => "irsub_imm",
+        .IaddCin => "iadd_cin",
+        .IaddCout => "iadd_cout",
+        .UaddOverflow => "uadd_overflow",
+        .SaddOverflow => "sadd_overflow",
+        .UsubOverflow => "usub_overflow",
+        .SsubOverflow => "ssub_overflow",
+        .UmulOverflow => "umul_overflow",
+        .SmulOverflow => "smul_overflow",
+        .Smin => "smin",
+        .Smax => "smax",
+        .Umin => "umin",
+        .Umax => "umax",
+        .Band => "band",
+        .Bor => "bor",
+        .Bxor => "bxor",
+        .Bnot => "bnot",
+        .BandNot => "band_not",
+        .BorNot => "bor_not",
+        .BxorNot => "bxor_not",
+        .BandImm => "band_imm",
+        .BorImm => "bor_imm",
+        .BxorImm => "bxor_imm",
+        .Ishl => "ishl",
+        .Ushr => "ushr",
+        .Sshr => "sshr",
+        .Rotl => "rotl",
+        .Rotr => "rotr",
+        .IshlImm => "ishl_imm",
+        .UshrImm => "ushr_imm",
+        .SshrImm => "sshr_imm",
+        .RotlImm => "rotl_imm",
+        .RotrImm => "rotr_imm",
+        .Clz => "clz",
+        .Cls => "cls",
+        .Ctz => "ctz",
+        .Popcnt => "popcnt",
+        .Bitrev => "bitrev",
+        .Bswap => "bswap",
+        .Icmp => "icmp",
+        .IcmpImm => "icmp_imm",
+        .Select => "select",
+        .SelectSpectreGuard => "select_spectre_guard",
+        .Bitselect => "bitselect",
+        .Uextend => "uextend",
+        .Sextend => "sextend",
+        .Ireduce => "ireduce",
+        .Iconcat => "iconcat",
+        .Isplit => "isplit",
+        .Bmask => "bmask",
+        .Fadd => "fadd",
+        .Fsub => "fsub",
+        .Fmul => "fmul",
+        .Fdiv => "fdiv",
+        .Sqrt => "sqrt",
+        .Fma => "fma",
+        .Fmin => "fmin",
+        .Fmax => "fmax",
+        .Fneg => "fneg",
+        .Fabs => "fabs",
+        .Fcopysign => "fcopysign",
+        .Fcmp => "fcmp",
+        .Ceil => "ceil",
+        .Floor => "floor",
+        .Trunc => "trunc",
+        .Nearest => "nearest",
+        .Fpromote => "fpromote",
+        .Fdemote => "fdemote",
+        .FcvtFromUint => "fcvt_from_uint",
+        .FcvtFromSint => "fcvt_from_sint",
+        .FcvtToUint => "fcvt_to_uint",
+        .FcvtToSint => "fcvt_to_sint",
+        .FcvtToUintSat => "fcvt_to_uint_sat",
+        .FcvtToSintSat => "fcvt_to_sint_sat",
+        .Bitcast => "bitcast",
+        .Splat => "splat",
+        .Swizzle => "swizzle",
+        .Insertlane => "insertlane",
+        .Extractlane => "extractlane",
+        .Shuffle => "shuffle",
+        .VanyTrue => "vany_true",
+        .VallTrue => "vall_true",
+        .VhighBits => "vhigh_bits",
+        .Snarrow => "snarrow",
+        .Unarrow => "unarrow",
+        .UaddSat => "uadd_sat",
+        .SaddSat => "sadd_sat",
+        .UsubSat => "usub_sat",
+        .SsubSat => "ssub_sat",
+        .SwidenLow => "swiden_low",
+        .SwidenHigh => "swiden_high",
+        .UwidenLow => "uwiden_low",
+        .UwidenHigh => "uwiden_high",
+    }
+}
+
+impl Show for Opcode {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+/// Returns `true` if `op` transfers control to one or more basic blocks.
+pub fn Opcode.is_branch(op: Opcode) -> bool {
+    op is .Jump | .Brif | .BrTable
+}
+
+/// Returns `true` if `op` terminates a basic block (no fallthrough).
+pub fn Opcode.is_terminator(op: Opcode) -> bool {
+    op is .Jump | .Brif | .BrTable | .Trap | .Return | .ReturnCall | .ReturnCallIndirect
+}
+
+/// Returns `true` if `op` returns from the current function (including tail calls).
+pub fn Opcode.is_return(op: Opcode) -> bool {
+    op is .Return | .ReturnCall | .ReturnCallIndirect
+}
+
+/// Returns `true` if `op` performs a direct, indirect, or tail call.
+pub fn Opcode.is_call(op: Opcode) -> bool {
+    op is .Call | .CallIndirect | .ReturnCall | .ReturnCallIndirect
+}
+
+/// Returns `true` if `op` can trap at runtime.
+pub fn Opcode.can_trap(op: Opcode) -> bool {
+    op is .Trap | .Trapz | .Trapnz | .ResumableTrap | .Debugtrap
+        | .Udiv | .Sdiv | .Urem | .Srem
+        | .UdivImm | .SdivImm | .UremImm | .SremImm
+        | .Load | .Store | .Uload8 | .Sload8 | .Uload16 | .Sload16 | .Uload32 | .Sload32
+        | .Istore8 | .Istore16 | .Istore32
+        | .AtomicLoad | .AtomicStore | .AtomicRmw | .AtomicCas
+        | .FcvtToUint | .FcvtToSint
+}
+
+/// Returns `true` if `op` reads from memory.
+pub fn Opcode.can_load(op: Opcode) -> bool {
+    op is .Load | .Uload8 | .Sload8 | .Uload16 | .Sload16 | .Uload32 | .Sload32
+        | .StackLoad | .AtomicLoad | .AtomicRmw | .AtomicCas
+}
+
+/// Returns `true` if `op` writes to memory.
+pub fn Opcode.can_store(op: Opcode) -> bool {
+    op is .Store | .Istore8 | .Istore16 | .Istore32
+        | .StackStore | .AtomicStore | .AtomicRmw | .AtomicCas
+}
+
+/// Returns `true` if `op` has observable side effects beyond its SSA results.
+pub fn Opcode.has_side_effects(op: Opcode) -> bool {
+    op.can_trap()
+        || op.can_store()
+        || op.is_call()
+        || op.is_terminator()
+        || op is .Fence | .SetPinnedReg
+}
+
+/// Returns `true` if `op` is polymorphic and tracks a controlling type variable.
+pub fn Opcode.can_have_typevar(op: Opcode) -> bool {
+    !(op is .Jump | .Brif | .BrTable | .Debugtrap | .Trap | .ResumableTrap
+        | .Return | .Call | .CallIndirect | .ReturnCall | .ReturnCallIndirect
+        | .Nop | .F32const | .F64const | .Fence | .Shuffle | .Swizzle)
+}
+
+/// Returns `true` if `op`'s controlling type variable is determined by an input value operand
+/// (so CLIF printing omits the `.type` suffix when the operand is defined in the same block).
+pub fn Opcode.uses_typevar_operand(op: Opcode) -> bool {
+    op.can_have_typevar() && !(op is .Iconst | .Vconst | .Null | .FuncAddr | .SymbolValue | .GlobalValue
+        | .StackAddr | .GetPinnedReg | .Load | .Uload8 | .Sload8 | .Uload16 | .Sload16
+        | .Uload32 | .Sload32 | .StackLoad | .AtomicLoad | .Uextend | .Sextend | .Ireduce
+        | .Bmask | .Fpromote | .Fdemote | .FcvtFromUint | .FcvtFromSint | .FcvtToUint
+        | .FcvtToSint | .FcvtToUintSat | .FcvtToSintSat | .Bitcast | .Splat)
+}
+
+/// Returns the fixed number of SSA results produced by `op` (`0` for void/call instructions,
+/// `2` for overflow/split/cout ops, `1` for normal value-producing ops).
+pub fn Opcode.fixed_result_count(op: Opcode) -> u32 {
+    if op is .Jump | .Brif | .BrTable | .Debugtrap | .Trap | .Trapz | .Trapnz | .ResumableTrap
+        | .Return | .ReturnCall | .ReturnCallIndirect | .Nop | .SetPinnedReg
+        | .Store | .Istore8 | .Istore16 | .Istore32 | .StackStore | .AtomicStore | .Fence
+        | .Call | .CallIndirect {
+        0u32
+    } else if op is .IaddCout | .UaddOverflow | .SaddOverflow | .UsubOverflow | .SsubOverflow
+        | .UmulOverflow | .SmulOverflow | .Isplit {
+        2u32
+    } else {
+        1u32
+    }
+}

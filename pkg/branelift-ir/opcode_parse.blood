@@ -1,0 +1,212 @@
+/// Complete `Opcode` table (`Opcode.all`) and CLIF mnemonic parser (`Opcode.from_name`).
+namespace branelift_ir
+
+/// Returns a `Vec<Opcode>` containing every `Opcode` variant in declaration order.
+pub fn Opcode.all() -> Vec<Opcode> {
+    [
+        .Jump, .Brif, .BrTable, .Debugtrap, .Trap, .Trapz, .Trapnz, .ResumableTrap,
+        .Return, .Call, .CallIndirect, .ReturnCall, .ReturnCallIndirect, .Nop,
+        .Iconst, .F32const, .F64const, .Vconst, .Null, .FuncAddr, .SymbolValue,
+        .GlobalValue, .StackAddr, .GetPinnedReg, .SetPinnedReg,
+        .Load, .Store, .Uload8, .Sload8, .Uload16, .Sload16, .Uload32, .Sload32,
+        .Istore8, .Istore16, .Istore32, .StackLoad, .StackStore,
+        .AtomicLoad, .AtomicStore, .AtomicRmw, .AtomicCas, .Fence,
+        .Iadd, .Isub, .Ineg, .Iabs, .Imul, .Umulhi, .Smulhi, .Udiv, .Sdiv, .Urem, .Srem,
+        .IaddImm, .ImulImm, .UdivImm, .SdivImm, .UremImm, .SremImm, .IrsubImm,
+        .IaddCin, .IaddCout, .UaddOverflow, .SaddOverflow, .UsubOverflow, .SsubOverflow,
+        .UmulOverflow, .SmulOverflow, .Smin, .Smax, .Umin, .Umax,
+        .Band, .Bor, .Bxor, .Bnot, .BandNot, .BorNot, .BxorNot,
+        .BandImm, .BorImm, .BxorImm, .Ishl, .Ushr, .Sshr, .Rotl, .Rotr,
+        .IshlImm, .UshrImm, .SshrImm, .RotlImm, .RotrImm,
+        .Clz, .Cls, .Ctz, .Popcnt, .Bitrev, .Bswap,
+        .Icmp, .IcmpImm, .Select, .SelectSpectreGuard, .Bitselect,
+        .Uextend, .Sextend, .Ireduce, .Iconcat, .Isplit, .Bmask,
+        .Fadd, .Fsub, .Fmul, .Fdiv, .Sqrt, .Fma, .Fmin, .Fmax, .Fneg, .Fabs,
+        .Fcopysign, .Fcmp, .Ceil, .Floor, .Trunc, .Nearest, .Fpromote, .Fdemote,
+        .FcvtFromUint, .FcvtFromSint, .FcvtToUint, .FcvtToSint,
+        .FcvtToUintSat, .FcvtToSintSat, .Bitcast,
+        .Splat, .Swizzle, .Insertlane, .Extractlane, .Shuffle,
+        .VanyTrue, .VallTrue, .VhighBits, .Snarrow, .Unarrow,
+        .UaddSat, .SaddSat, .UsubSat, .SsubSat,
+        .SwidenLow, .SwidenHigh, .UwidenLow, .UwidenHigh,
+    ]
+}
+
+/// Parses control-flow, constant, and memory opcodes.
+priv fn parse_opcode_core(s: str) -> Option<Opcode> {
+    if s == "jump" { .Some(.Jump) }
+    else if s == "brif" { .Some(.Brif) }
+    else if s == "br_table" { .Some(.BrTable) }
+    else if s == "debugtrap" { .Some(.Debugtrap) }
+    else if s == "trap" { .Some(.Trap) }
+    else if s == "trapz" { .Some(.Trapz) }
+    else if s == "trapnz" { .Some(.Trapnz) }
+    else if s == "resumable_trap" { .Some(.ResumableTrap) }
+    else if s == "return" { .Some(.Return) }
+    else if s == "call" { .Some(.Call) }
+    else if s == "call_indirect" { .Some(.CallIndirect) }
+    else if s == "return_call" { .Some(.ReturnCall) }
+    else if s == "return_call_indirect" { .Some(.ReturnCallIndirect) }
+    else if s == "nop" { .Some(.Nop) }
+    else if s == "iconst" { .Some(.Iconst) }
+    else if s == "f32const" { .Some(.F32const) }
+    else if s == "f64const" { .Some(.F64const) }
+    else if s == "vconst" { .Some(.Vconst) }
+    else if s == "null" { .Some(.Null) }
+    else if s == "func_addr" { .Some(.FuncAddr) }
+    else if s == "symbol_value" { .Some(.SymbolValue) }
+    else if s == "global_value" { .Some(.GlobalValue) }
+    else if s == "stack_addr" { .Some(.StackAddr) }
+    else if s == "get_pinned_reg" { .Some(.GetPinnedReg) }
+    else if s == "set_pinned_reg" { .Some(.SetPinnedReg) }
+    else if s == "load" { .Some(.Load) }
+    else if s == "store" { .Some(.Store) }
+    else if s == "uload8" { .Some(.Uload8) }
+    else if s == "sload8" { .Some(.Sload8) }
+    else if s == "uload16" { .Some(.Uload16) }
+    else if s == "sload16" { .Some(.Sload16) }
+    else if s == "uload32" { .Some(.Uload32) }
+    else if s == "sload32" { .Some(.Sload32) }
+    else if s == "istore8" { .Some(.Istore8) }
+    else if s == "istore16" { .Some(.Istore16) }
+    else if s == "istore32" { .Some(.Istore32) }
+    else if s == "stack_load" { .Some(.StackLoad) }
+    else if s == "stack_store" { .Some(.StackStore) }
+    else if s == "atomic_load" { .Some(.AtomicLoad) }
+    else if s == "atomic_store" { .Some(.AtomicStore) }
+    else if s == "atomic_rmw" { .Some(.AtomicRmw) }
+    else if s == "atomic_cas" { .Some(.AtomicCas) }
+    else if s == "fence" { .Some(.Fence) }
+    else { .None }
+}
+
+/// Parses integer arithmetic, bitwise, shift, comparison, and conversion opcodes.
+priv fn parse_opcode_int(s: str) -> Option<Opcode> {
+    if s == "iadd" { .Some(.Iadd) }
+    else if s == "isub" { .Some(.Isub) }
+    else if s == "ineg" { .Some(.Ineg) }
+    else if s == "iabs" { .Some(.Iabs) }
+    else if s == "imul" { .Some(.Imul) }
+    else if s == "umulhi" { .Some(.Umulhi) }
+    else if s == "smulhi" { .Some(.Smulhi) }
+    else if s == "udiv" { .Some(.Udiv) }
+    else if s == "sdiv" { .Some(.Sdiv) }
+    else if s == "urem" { .Some(.Urem) }
+    else if s == "srem" { .Some(.Srem) }
+    else if s == "iadd_imm" { .Some(.IaddImm) }
+    else if s == "imul_imm" { .Some(.ImulImm) }
+    else if s == "udiv_imm" { .Some(.UdivImm) }
+    else if s == "sdiv_imm" { .Some(.SdivImm) }
+    else if s == "urem_imm" { .Some(.UremImm) }
+    else if s == "srem_imm" { .Some(.SremImm) }
+    else if s == "irsub_imm" { .Some(.IrsubImm) }
+    else if s == "iadd_cin" { .Some(.IaddCin) }
+    else if s == "iadd_cout" { .Some(.IaddCout) }
+    else if s == "uadd_overflow" { .Some(.UaddOverflow) }
+    else if s == "sadd_overflow" { .Some(.SaddOverflow) }
+    else if s == "usub_overflow" { .Some(.UsubOverflow) }
+    else if s == "ssub_overflow" { .Some(.SsubOverflow) }
+    else if s == "umul_overflow" { .Some(.UmulOverflow) }
+    else if s == "smul_overflow" { .Some(.SmulOverflow) }
+    else if s == "smin" { .Some(.Smin) }
+    else if s == "smax" { .Some(.Smax) }
+    else if s == "umin" { .Some(.Umin) }
+    else if s == "umax" { .Some(.Umax) }
+    else if s == "band" { .Some(.Band) }
+    else if s == "bor" { .Some(.Bor) }
+    else if s == "bxor" { .Some(.Bxor) }
+    else if s == "bnot" { .Some(.Bnot) }
+    else if s == "band_not" { .Some(.BandNot) }
+    else if s == "bor_not" { .Some(.BorNot) }
+    else if s == "bxor_not" { .Some(.BxorNot) }
+    else if s == "band_imm" { .Some(.BandImm) }
+    else if s == "bor_imm" { .Some(.BorImm) }
+    else if s == "bxor_imm" { .Some(.BxorImm) }
+    else if s == "ishl" { .Some(.Ishl) }
+    else if s == "ushr" { .Some(.Ushr) }
+    else if s == "sshr" { .Some(.Sshr) }
+    else if s == "rotl" { .Some(.Rotl) }
+    else if s == "rotr" { .Some(.Rotr) }
+    else if s == "ishl_imm" { .Some(.IshlImm) }
+    else if s == "ushr_imm" { .Some(.UshrImm) }
+    else if s == "sshr_imm" { .Some(.SshrImm) }
+    else if s == "rotl_imm" { .Some(.RotlImm) }
+    else if s == "rotr_imm" { .Some(.RotrImm) }
+    else if s == "clz" { .Some(.Clz) }
+    else if s == "cls" { .Some(.Cls) }
+    else if s == "ctz" { .Some(.Ctz) }
+    else if s == "popcnt" { .Some(.Popcnt) }
+    else if s == "bitrev" { .Some(.Bitrev) }
+    else if s == "bswap" { .Some(.Bswap) }
+    else if s == "icmp" { .Some(.Icmp) }
+    else if s == "icmp_imm" { .Some(.IcmpImm) }
+    else if s == "select" { .Some(.Select) }
+    else if s == "select_spectre_guard" { .Some(.SelectSpectreGuard) }
+    else if s == "bitselect" { .Some(.Bitselect) }
+    else if s == "uextend" { .Some(.Uextend) }
+    else if s == "sextend" { .Some(.Sextend) }
+    else if s == "ireduce" { .Some(.Ireduce) }
+    else if s == "iconcat" { .Some(.Iconcat) }
+    else if s == "isplit" { .Some(.Isplit) }
+    else if s == "bmask" { .Some(.Bmask) }
+    else { .None }
+}
+
+/// Parses floating-point and SIMD vector opcodes.
+priv fn parse_opcode_fp_simd(s: str) -> Option<Opcode> {
+    if s == "fadd" { .Some(.Fadd) }
+    else if s == "fsub" { .Some(.Fsub) }
+    else if s == "fmul" { .Some(.Fmul) }
+    else if s == "fdiv" { .Some(.Fdiv) }
+    else if s == "sqrt" { .Some(.Sqrt) }
+    else if s == "fma" { .Some(.Fma) }
+    else if s == "fmin" { .Some(.Fmin) }
+    else if s == "fmax" { .Some(.Fmax) }
+    else if s == "fneg" { .Some(.Fneg) }
+    else if s == "fabs" { .Some(.Fabs) }
+    else if s == "fcopysign" { .Some(.Fcopysign) }
+    else if s == "fcmp" { .Some(.Fcmp) }
+    else if s == "ceil" { .Some(.Ceil) }
+    else if s == "floor" { .Some(.Floor) }
+    else if s == "trunc" { .Some(.Trunc) }
+    else if s == "nearest" { .Some(.Nearest) }
+    else if s == "fpromote" { .Some(.Fpromote) }
+    else if s == "fdemote" { .Some(.Fdemote) }
+    else if s == "fcvt_from_uint" { .Some(.FcvtFromUint) }
+    else if s == "fcvt_from_sint" { .Some(.FcvtFromSint) }
+    else if s == "fcvt_to_uint" { .Some(.FcvtToUint) }
+    else if s == "fcvt_to_sint" { .Some(.FcvtToSint) }
+    else if s == "fcvt_to_uint_sat" { .Some(.FcvtToUintSat) }
+    else if s == "fcvt_to_sint_sat" { .Some(.FcvtToSintSat) }
+    else if s == "bitcast" { .Some(.Bitcast) }
+    else if s == "splat" { .Some(.Splat) }
+    else if s == "swizzle" { .Some(.Swizzle) }
+    else if s == "insertlane" { .Some(.Insertlane) }
+    else if s == "extractlane" { .Some(.Extractlane) }
+    else if s == "shuffle" { .Some(.Shuffle) }
+    else if s == "vany_true" { .Some(.VanyTrue) }
+    else if s == "vall_true" { .Some(.VallTrue) }
+    else if s == "vhigh_bits" { .Some(.VhighBits) }
+    else if s == "snarrow" { .Some(.Snarrow) }
+    else if s == "unarrow" { .Some(.Unarrow) }
+    else if s == "uadd_sat" { .Some(.UaddSat) }
+    else if s == "sadd_sat" { .Some(.SaddSat) }
+    else if s == "usub_sat" { .Some(.UsubSat) }
+    else if s == "ssub_sat" { .Some(.SsubSat) }
+    else if s == "swiden_low" { .Some(.SwidenLow) }
+    else if s == "swiden_high" { .Some(.SwidenHigh) }
+    else if s == "uwiden_low" { .Some(.UwidenLow) }
+    else if s == "uwiden_high" { .Some(.UwidenHigh) }
+    else { .None }
+}
+
+/// Parses a CLIF opcode mnemonic into `Option<Opcode>`.
+pub fn Opcode.from_name(s: str) -> Option<Opcode> {
+    if parse_opcode_core(s) is .Some(op) {
+        return .Some(op)
+    }
+    if parse_opcode_int(s) is .Some(op) {
+        return .Some(op)
+    }
+    parse_opcode_fp_simd(s)
+}

@@ -1,0 +1,479 @@
+/// Zero-allocation Cranelift CLIF textual IR printer writing straight into `std.bytes.Bytes`.
+namespace branelift_ir
+
+/// Writes a comma-separated list of SSA `Value`s directly into `out`.
+priv fn write_value_list(xs: [Value], mut out: std.bytes.Bytes) {
+    for i: u64 in 0..xs.len {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        xs[i].write_into(mut out)
+    }
+}
+
+/// Writes a `BlockCall` (`blockN` or `blockN(v0, v1)`) directly into `out`.
+priv fn write_block_call(dfg: DataFlowGraph, bc: BlockCall, mut out: std.bytes.Bytes) {
+    let target: Block = dfg.block_call_target(bc)
+    target.write_into(mut out)
+    let args: [Value] = dfg.block_call_args(bc)
+    if args.len > 0u64 {
+        out.push_byte('(')
+        write_value_list(args, mut out)
+        out.push_byte(')')
+    }
+}
+
+/// Writes a `JumpTableData` (`block0, [block1, block2]`) directly into `out`.
+priv fn write_jump_table(dfg: DataFlowGraph, jt: JumpTableData, mut out: std.bytes.Bytes) {
+    write_block_call(dfg, jt.default_block, mut out)
+    out.push_str(", [")
+    let targets: [BlockCall] = jt.targets.view_of()
+    for i: u64 in 0..targets.len {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        write_block_call(dfg, targets[i], mut out)
+    }
+    out.push_byte(']')
+}
+
+/// Returns the `.type` suffix required for `inst` in CLIF text, or `.None` if inferable.
+priv fn inst_type_suffix(f: Function, inst: Inst) -> Option<Type> {
+    let data = f.dfg.insts.at(inst)
+    let op: Opcode = data.opcode()
+    if !op.can_have_typevar() {
+        return .None
+    }
+    if op.uses_typevar_operand() {
+        if data.typevar_operand(f.dfg.value_lists) is .Some(ctrl_var) {
+            let def_block: Option<Block> = match f.dfg.value_def(ctrl_var) {
+                .Inst { inst: def_inst, .. } => f.layout.inst_block(def_inst),
+                .Param { block, .. } => .Some(block),
+                .Alias { .. } | .Union { .. } => .None,
+            }
+            if def_block.is_some() && def_block == f.layout.inst_block(inst) {
+                return .None
+            }
+        }
+    }
+    let rty: Type = f.dfg.ctrl_typevar(inst)
+    if rty.is_invalid() {
+        .None
+    } else {
+        .Some(rty)
+    }
+}
+
+/// Writes the function preamble (stack slots, globals, signatures, external functions, constants).
+/// Returns `true` if at least one preamble line was emitted.
+priv fn write_preamble(f: Function, mut out: std.bytes.Bytes) -> bool {
+    let any: bool = false
+
+    f.stack_slots.for_each { ss, slot =>
+        any = true
+        out.push_str("    ")
+        ss.write_into(mut out)
+        out.push_str(" = ")
+        slot.write_into(mut out)
+        out.push_byte('\n')
+    }
+
+    f.global_values.for_each { gv, gv_data =>
+        any = true
+        out.push_str("    ")
+        gv.write_into(mut out)
+        out.push_str(" = ")
+        gv_data.write_into(mut out)
+        out.push_byte('\n')
+    }
+
+    f.dfg.signatures.for_each { sig_ref, sig_data =>
+        any = true
+        out.push_str("    ")
+        sig_ref.write_into(mut out)
+        out.push_str(" = ")
+        sig_data.write_into(mut out)
+        out.push_byte('\n')
+    }
+
+    f.dfg.ext_funcs.for_each { fn_ref, ext_func =>
+        if !branelift_entity.ReservedValue.is_reserved_value(ext_func.signature) {
+            any = true
+            out.push_str("    ")
+            fn_ref.write_into(mut out)
+            out.push_str(" = ")
+            ext_func.write_into(mut out)
+            out.push_byte('\n')
+        }
+    }
+
+    f.dfg.constants.for_each { cref, cval =>
+        any = true
+        out.push_str("    ")
+        cref.write_into(mut out)
+        out.push_str(" = ")
+        cval.write_into(mut out)
+        out.push_byte('\n')
+    }
+
+    any
+}
+
+/// Builds a reverse-alias lookup table mapping each target `Value` to aliases pointing directly to it.
+priv fn build_alias_map(dfg: DataFlowGraph) -> branelift_entity.SecondaryMap<Value, Vec<Value>> {
+    let aliases = branelift_entity.SecondaryMap.new<Value, Vec<Value>>(Vec.new<Value>())
+    let n: u64 = dfg.num_values()
+    for i: u64 in 0..n {
+        let v: Value = branelift_entity.EntityRef.new(i)
+        if dfg.value_alias_dest(v) is .Some(target) {
+            let cur: Vec<Value> = aliases.get_cloned(target)
+            cur.push(v)
+            aliases.set(target, move cur)
+        }
+    }
+    aliases
+}
+
+/// Writes any alias declarations targeting `target` (including transitive aliases) into `out`.
+priv fn write_value_aliases(
+    aliases: branelift_entity.SecondaryMap<Value, Vec<Value>>,
+    target: Value,
+    mut out: std.bytes.Bytes,
+) {
+    let todo: Vec<Value> = [target]
+    while !todo.is_empty() {
+        let cur: Value = try { todo.pop()? } catch { std.NotFound => break }
+        let list: view Vec<Value> = aliases.get_view(cur)
+        let xs: [Value] = list.view_of()
+        for i: u64 in 0..xs.len {
+            let a: Value = xs[i]
+            out.push_str("    ")
+            a.write_into(mut out)
+            out.push_str(" -> ")
+            cur.write_into(mut out)
+            out.push_byte('\n')
+            todo.push(a)
+        }
+    }
+}
+
+/// Writes the operands of `inst` (preceded by a space when non-empty) directly into `out`.
+priv fn write_inst_operands(f: Function, inst: Inst, mut out: std.bytes.Bytes) {
+    let data = f.dfg.insts.at(inst)
+    let ctrl_ty: Type = f.dfg.ctrl_typevar(inst)
+    match data {
+        .Nullary { .. } => {}
+        .Unary { arg, .. } => {
+            out.push_byte(' ')
+            arg.write_into(mut out)
+        }
+        .UnaryImm { imm, .. } => {
+            out.push_byte(' ')
+            let extended: Imm64 = if ctrl_ty.bits() != 0u32 {
+                imm.sign_extend_from_width(ctrl_ty.bits())
+            } else {
+                imm
+            }
+            extended.write_into(mut out)
+        }
+        .UnaryIeee32 { imm, .. } => {
+            out.push_byte(' ')
+            imm.write_into(mut out)
+        }
+        .UnaryIeee64 { imm, .. } => {
+            out.push_byte(' ')
+            imm.write_into(mut out)
+        }
+        .UnaryConst { constant_handle, .. } => {
+            out.push_byte(' ')
+            constant_handle.write_into(mut out)
+        }
+        .UnaryGlobalValue { global_value, .. } => {
+            out.push_byte(' ')
+            global_value.write_into(mut out)
+        }
+        .Binary { args, .. } => {
+            out.push_byte(' ')
+            args[0].write_into(mut out)
+            out.push_str(", ")
+            args[1].write_into(mut out)
+        }
+        .BinaryImm64 { arg, imm, .. } => {
+            out.push_byte(' ')
+            arg.write_into(mut out)
+            out.push_str(", ")
+            imm.write_into(mut out)
+        }
+        .BinaryImm8 { arg, imm, .. } => {
+            out.push_byte(' ')
+            arg.write_into(mut out)
+            out.push_str(", ")
+            out.push_u64(imm.to_u64())
+        }
+        .Ternary { args, .. } => {
+            out.push_byte(' ')
+            args[0].write_into(mut out)
+            out.push_str(", ")
+            args[1].write_into(mut out)
+            out.push_str(", ")
+            args[2].write_into(mut out)
+        }
+        .TernaryImm8 { args, imm, .. } => {
+            out.push_byte(' ')
+            args[0].write_into(mut out)
+            out.push_str(", ")
+            args[1].write_into(mut out)
+            out.push_str(", ")
+            out.push_u64(imm.to_u64())
+        }
+        .IntCompare { cond, args, .. } => {
+            out.push_byte(' ')
+            out.push_str(cond.name())
+            out.push_byte(' ')
+            args[0].write_into(mut out)
+            out.push_str(", ")
+            args[1].write_into(mut out)
+        }
+        .IntCompareImm { cond, arg, imm, .. } => {
+            out.push_byte(' ')
+            out.push_str(cond.name())
+            out.push_byte(' ')
+            arg.write_into(mut out)
+            out.push_str(", ")
+            imm.write_into(mut out)
+        }
+        .FloatCompare { cond, args, .. } => {
+            out.push_byte(' ')
+            out.push_str(cond.name())
+            out.push_byte(' ')
+            args[0].write_into(mut out)
+            out.push_str(", ")
+            args[1].write_into(mut out)
+        }
+        .Load { flags, arg, offset, .. } => {
+            flags.format_into(mut out)
+            out.push_byte(' ')
+            arg.write_into(mut out)
+            offset.write_into(mut out)
+        }
+        .LoadNoOffset { flags, arg, .. } => {
+            flags.format_into(mut out)
+            out.push_byte(' ')
+            arg.write_into(mut out)
+        }
+        .Store { flags, args, offset, .. } => {
+            flags.format_into(mut out)
+            out.push_byte(' ')
+            args[0].write_into(mut out)
+            out.push_str(", ")
+            args[1].write_into(mut out)
+            offset.write_into(mut out)
+        }
+        .StoreNoOffset { flags, args, .. } => {
+            flags.format_into(mut out)
+            out.push_byte(' ')
+            args[0].write_into(mut out)
+            out.push_str(", ")
+            args[1].write_into(mut out)
+        }
+        .StackLoad { stack_slot, offset, .. } => {
+            out.push_byte(' ')
+            stack_slot.write_into(mut out)
+            offset.write_into(mut out)
+        }
+        .StackStore { arg, stack_slot, offset, .. } => {
+            out.push_byte(' ')
+            arg.write_into(mut out)
+            out.push_str(", ")
+            stack_slot.write_into(mut out)
+            offset.write_into(mut out)
+        }
+        .Call { func_ref, args, .. } => {
+            out.push_byte(' ')
+            func_ref.write_into(mut out)
+            out.push_byte('(')
+            write_value_list(args.as_slice(f.dfg.value_lists), mut out)
+            out.push_byte(')')
+        }
+        .CallIndirect { sig_ref, args, .. } => {
+            let xs: [Value] = args.as_slice(f.dfg.value_lists)
+            out.push_byte(' ')
+            sig_ref.write_into(mut out)
+            out.push_str(", ")
+            if xs.len > 0u64 {
+                xs[0].write_into(mut out)
+                out.push_byte('(')
+                write_value_list(xs[1u64..xs.len], mut out)
+                out.push_byte(')')
+            } else {
+                out.push_str("()")
+            }
+        }
+        .Jump { destination, .. } => {
+            out.push_byte(' ')
+            write_block_call(f.dfg, destination, mut out)
+        }
+        .Brif { arg, blocks, .. } => {
+            out.push_byte(' ')
+            arg.write_into(mut out)
+            out.push_str(", ")
+            write_block_call(f.dfg, blocks[0], mut out)
+            out.push_str(", ")
+            write_block_call(f.dfg, blocks[1], mut out)
+        }
+        .BranchTable { arg, table, .. } => {
+            out.push_byte(' ')
+            arg.write_into(mut out)
+            out.push_str(", ")
+            let jt: view JumpTableData = f.jump_tables.at(table)
+            write_jump_table(f.dfg, jt, mut out)
+        }
+        .Trap { code, .. } => {
+            out.push_byte(' ')
+            code.write_into(mut out)
+        }
+        .CondTrap { arg, code, .. } => {
+            out.push_byte(' ')
+            arg.write_into(mut out)
+            out.push_str(", ")
+            code.write_into(mut out)
+        }
+        .AtomicRmw { flags, op, args, .. } => {
+            flags.format_into(mut out)
+            out.push_byte(' ')
+            out.push_str(op.name())
+            out.push_byte(' ')
+            args[0].write_into(mut out)
+            out.push_str(", ")
+            args[1].write_into(mut out)
+        }
+        .AtomicCas { flags, args, .. } => {
+            flags.format_into(mut out)
+            out.push_byte(' ')
+            args[0].write_into(mut out)
+            out.push_str(", ")
+            args[1].write_into(mut out)
+            out.push_str(", ")
+            args[2].write_into(mut out)
+        }
+        .FuncAddr { func_ref, .. } => {
+            out.push_byte(' ')
+            func_ref.write_into(mut out)
+        }
+        .Shuffle { args, imm, .. } => {
+            out.push_byte(' ')
+            args[0].write_into(mut out)
+            out.push_str(", ")
+            args[1].write_into(mut out)
+            out.push_str(", ")
+            let mask: view ConstantData = f.dfg.immediates.at(imm)
+            mask.write_into(mut out)
+        }
+        .MultiAry { args, .. } => {
+            let xs: [Value] = args.as_slice(f.dfg.value_lists)
+            if xs.len > 0u64 {
+                out.push_byte(' ')
+                write_value_list(xs, mut out)
+            }
+        }
+    }
+}
+
+/// Writes a single instruction line (and any aliases attached to its results) into `out`.
+priv fn write_instruction(
+    f: Function,
+    aliases: branelift_entity.SecondaryMap<Value, Vec<Value>>,
+    inst: Inst,
+    mut out: std.bytes.Bytes,
+) {
+    let loc: SourceLoc = f.srcloc(inst)
+    if !loc.is_default() {
+        loc.write_into(mut out)
+        out.push_byte(' ')
+    }
+    out.push_str("    ")
+
+    let res: [Value] = f.dfg.inst_results(inst)
+    if res.len > 0u64 {
+        write_value_list(res, mut out)
+        out.push_str(" = ")
+    }
+
+    let op: Opcode = f.dfg.insts.at(inst).opcode()
+    out.push_str(op.name())
+    if inst_type_suffix(f, inst) is .Some(suf) {
+        out.push_byte('.')
+        suf.write_into(mut out)
+    }
+
+    write_inst_operands(f, inst, mut out)
+    out.push_byte('\n')
+
+    for i: u64 in 0..res.len {
+        write_value_aliases(aliases, res[i], mut out)
+    }
+}
+
+/// Writes a basic block header and all of its instructions into `out`.
+priv fn write_block(
+    f: Function,
+    aliases: branelift_entity.SecondaryMap<Value, Vec<Value>>,
+    block: Block,
+    mut out: std.bytes.Bytes,
+) {
+    block.write_into(mut out)
+    let params: [Value] = f.dfg.block_params(block)
+    if params.len > 0u64 {
+        out.push_byte('(')
+        for i: u64 in 0..params.len {
+            if i > 0u64 {
+                out.push_str(", ")
+            }
+            let p: Value = params[i]
+            p.write_into(mut out)
+            out.push_str(": ")
+            f.dfg.value_type(p).write_into(mut out)
+        }
+        out.push_byte(')')
+    }
+    if f.layout.is_cold(block) || f.dfg.is_block_cold(block) {
+        out.push_str(" cold")
+    }
+    out.push_str(":\n")
+
+    for i: u64 in 0..params.len {
+        write_value_aliases(aliases, params[i], mut out)
+    }
+
+    f.layout.for_each_inst(block) { inst =>
+        write_instruction(f, aliases, inst, mut out)
+    }
+}
+
+/// Writes the complete Cranelift CLIF textual representation of `f` directly into `out`.
+pub fn write_function_into(f: Function, mut out: std.bytes.Bytes) {
+    out.push_str("function ")
+    f.name.write_into(mut out)
+    f.signature.write_into(mut out)
+    out.push_str(" {\n")
+
+    let aliases = build_alias_map(f.dfg)
+    let any: bool = write_preamble(f, mut out)
+
+    f.layout.for_each_block { block =>
+        if any {
+            out.push_byte('\n')
+        }
+        write_block(f, aliases, block, mut out)
+        any = true
+    }
+
+    out.push_str("}\n")
+}
+
+/// Formats `f` as a Cranelift CLIF text string.
+pub fn write_function(f: Function) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    write_function_into(f, mut out)
+    out.into_str_lossy()
+}

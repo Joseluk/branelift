@@ -1,0 +1,508 @@
+/// Strongly-typed 32-bit IR entity references (`Block`, `Value`, `Inst`, `StackSlot`, etc.).
+namespace branelift_ir
+
+/// Formats an entity prefix and `u32` index into `s`.
+@inline
+priv fn show_entity(prefix: str, raw: u32, mut s: str) {
+    s.push(prefix)
+    std.text.push_u64(mut s, raw.to_u64())
+}
+
+/// Writes an entity prefix and `u32` index directly into `out`.
+@inline
+priv fn write_entity(prefix: str, raw: u32, mut out: std.bytes.Bytes) {
+    out.push_str(prefix)
+    out.push_u64(raw.to_u64())
+}
+
+/// An opaque reference to a basic block (`blockN`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Block {
+    priv raw: u32
+}
+
+impl branelift_entity.EntityRef for Block {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        Block { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for Block {
+    @inline
+    fn reserved_value() -> Self {
+        Block { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for Block {
+    fn show(x: Self, mut s: str) { show_entity("block", x.raw, mut s) }
+}
+
+@inline pub fn Block.from_u32(x: u32) -> Block { assert x < branelift_entity.RESERVED_U32; Block { raw: x } }
+@inline pub fn Block.as_u32(x: Block) -> u32 { x.raw }
+@inline pub fn Block.from_bits(x: u32) -> Block { Block { raw: x } }
+@inline pub fn Block.as_bits(x: Block) -> u32 { x.raw }
+@inline pub fn Block.write_into(x: Block, mut out: std.bytes.Bytes) { write_entity("block", x.raw, mut out) }
+
+/// An opaque reference to an SSA value (`vN`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Value {
+    priv raw: u32
+}
+
+impl branelift_entity.EntityRef for Value {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        Value { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for Value {
+    @inline
+    fn reserved_value() -> Self {
+        Value { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for Value {
+    fn show(x: Self, mut s: str) { show_entity("v", x.raw, mut s) }
+}
+
+@inline pub fn Value.from_u32(x: u32) -> Value { assert x < branelift_entity.RESERVED_U32; Value { raw: x } }
+@inline pub fn Value.as_u32(x: Value) -> u32 { x.raw }
+@inline pub fn Value.from_bits(x: u32) -> Value { Value { raw: x } }
+@inline pub fn Value.as_bits(x: Value) -> u32 { x.raw }
+@inline pub fn Value.write_into(x: Value, mut out: std.bytes.Bytes) { write_entity("v", x.raw, mut out) }
+
+/// An opaque reference to an instruction (`instN`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Inst {
+    priv raw: u32
+}
+
+impl branelift_entity.EntityRef for Inst {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        Inst { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for Inst {
+    @inline
+    fn reserved_value() -> Self {
+        Inst { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for Inst {
+    fn show(x: Self, mut s: str) { show_entity("inst", x.raw, mut s) }
+}
+
+@inline pub fn Inst.from_u32(x: u32) -> Inst { assert x < branelift_entity.RESERVED_U32; Inst { raw: x } }
+@inline pub fn Inst.as_u32(x: Inst) -> u32 { x.raw }
+@inline pub fn Inst.from_bits(x: u32) -> Inst { Inst { raw: x } }
+@inline pub fn Inst.as_bits(x: Inst) -> u32 { x.raw }
+@inline pub fn Inst.write_into(x: Inst, mut out: std.bytes.Bytes) { write_entity("inst", x.raw, mut out) }
+
+/// An opaque reference to a stack slot (`ssN`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct StackSlot {
+    priv raw: u32
+}
+
+impl branelift_entity.EntityRef for StackSlot {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        StackSlot { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for StackSlot {
+    @inline
+    fn reserved_value() -> Self {
+        StackSlot { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for StackSlot {
+    fn show(x: Self, mut s: str) { show_entity("ss", x.raw, mut s) }
+}
+
+@inline pub fn StackSlot.from_u32(x: u32) -> StackSlot { assert x < branelift_entity.RESERVED_U32; StackSlot { raw: x } }
+@inline pub fn StackSlot.as_u32(x: StackSlot) -> u32 { x.raw }
+@inline pub fn StackSlot.from_bits(x: u32) -> StackSlot { StackSlot { raw: x } }
+@inline pub fn StackSlot.as_bits(x: StackSlot) -> u32 { x.raw }
+@inline pub fn StackSlot.write_into(x: StackSlot, mut out: std.bytes.Bytes) { write_entity("ss", x.raw, mut out) }
+
+/// An opaque reference to a global value (`gvN`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct GlobalValue {
+    priv raw: u32
+}
+
+impl branelift_entity.EntityRef for GlobalValue {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        GlobalValue { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for GlobalValue {
+    @inline
+    fn reserved_value() -> Self {
+        GlobalValue { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for GlobalValue {
+    fn show(x: Self, mut s: str) { show_entity("gv", x.raw, mut s) }
+}
+
+@inline pub fn GlobalValue.from_u32(x: u32) -> GlobalValue { assert x < branelift_entity.RESERVED_U32; GlobalValue { raw: x } }
+@inline pub fn GlobalValue.as_u32(x: GlobalValue) -> u32 { x.raw }
+@inline pub fn GlobalValue.from_bits(x: u32) -> GlobalValue { GlobalValue { raw: x } }
+@inline pub fn GlobalValue.as_bits(x: GlobalValue) -> u32 { x.raw }
+@inline pub fn GlobalValue.write_into(x: GlobalValue, mut out: std.bytes.Bytes) { write_entity("gv", x.raw, mut out) }
+
+/// An opaque reference to a jump table (`jtN`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct JumpTable {
+    priv raw: u32
+}
+
+impl branelift_entity.EntityRef for JumpTable {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        JumpTable { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for JumpTable {
+    @inline
+    fn reserved_value() -> Self {
+        JumpTable { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for JumpTable {
+    fn show(x: Self, mut s: str) { show_entity("jt", x.raw, mut s) }
+}
+
+@inline pub fn JumpTable.from_u32(x: u32) -> JumpTable { assert x < branelift_entity.RESERVED_U32; JumpTable { raw: x } }
+@inline pub fn JumpTable.as_u32(x: JumpTable) -> u32 { x.raw }
+@inline pub fn JumpTable.from_bits(x: u32) -> JumpTable { JumpTable { raw: x } }
+@inline pub fn JumpTable.as_bits(x: JumpTable) -> u32 { x.raw }
+@inline pub fn JumpTable.write_into(x: JumpTable, mut out: std.bytes.Bytes) { write_entity("jt", x.raw, mut out) }
+
+/// An opaque reference to an imported function signature (`sigN`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct SigRef {
+    priv raw: u32
+}
+
+impl branelift_entity.EntityRef for SigRef {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        SigRef { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for SigRef {
+    @inline
+    fn reserved_value() -> Self {
+        SigRef { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for SigRef {
+    fn show(x: Self, mut s: str) { show_entity("sig", x.raw, mut s) }
+}
+
+@inline pub fn SigRef.from_u32(x: u32) -> SigRef { assert x < branelift_entity.RESERVED_U32; SigRef { raw: x } }
+@inline pub fn SigRef.as_u32(x: SigRef) -> u32 { x.raw }
+@inline pub fn SigRef.from_bits(x: u32) -> SigRef { SigRef { raw: x } }
+@inline pub fn SigRef.as_bits(x: SigRef) -> u32 { x.raw }
+@inline pub fn SigRef.write_into(x: SigRef, mut out: std.bytes.Bytes) { write_entity("sig", x.raw, mut out) }
+
+/// An opaque reference to an external function (`fnN`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct FuncRef {
+    priv raw: u32
+}
+
+impl branelift_entity.EntityRef for FuncRef {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        FuncRef { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for FuncRef {
+    @inline
+    fn reserved_value() -> Self {
+        FuncRef { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for FuncRef {
+    fn show(x: Self, mut s: str) { show_entity("fn", x.raw, mut s) }
+}
+
+@inline pub fn FuncRef.from_u32(x: u32) -> FuncRef { assert x < branelift_entity.RESERVED_U32; FuncRef { raw: x } }
+@inline pub fn FuncRef.as_u32(x: FuncRef) -> u32 { x.raw }
+@inline pub fn FuncRef.from_bits(x: u32) -> FuncRef { FuncRef { raw: x } }
+@inline pub fn FuncRef.as_bits(x: FuncRef) -> u32 { x.raw }
+@inline pub fn FuncRef.write_into(x: FuncRef, mut out: std.bytes.Bytes) { write_entity("fn", x.raw, mut out) }
+
+/// An opaque reference to a constant pool entry (`constN`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Constant {
+    priv raw: u32
+}
+
+impl branelift_entity.EntityRef for Constant {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        Constant { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for Constant {
+    @inline
+    fn reserved_value() -> Self {
+        Constant { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for Constant {
+    fn show(x: Self, mut s: str) { show_entity("const", x.raw, mut s) }
+}
+
+@inline pub fn Constant.from_u32(x: u32) -> Constant { assert x < branelift_entity.RESERVED_U32; Constant { raw: x } }
+@inline pub fn Constant.as_u32(x: Constant) -> u32 { x.raw }
+@inline pub fn Constant.from_bits(x: u32) -> Constant { Constant { raw: x } }
+@inline pub fn Constant.as_bits(x: Constant) -> u32 { x.raw }
+@inline pub fn Constant.write_into(x: Constant, mut out: std.bytes.Bytes) { write_entity("const", x.raw, mut out) }
+
+/// An opaque reference to a large inline immediate (`immN`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Immediate {
+    priv raw: u32
+}
+
+impl branelift_entity.EntityRef for Immediate {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        Immediate { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for Immediate {
+    @inline
+    fn reserved_value() -> Self {
+        Immediate { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for Immediate {
+    fn show(x: Self, mut s: str) { show_entity("imm", x.raw, mut s) }
+}
+
+@inline pub fn Immediate.from_u32(x: u32) -> Immediate { assert x < branelift_entity.RESERVED_U32; Immediate { raw: x } }
+@inline pub fn Immediate.as_u32(x: Immediate) -> u32 { x.raw }
+@inline pub fn Immediate.from_bits(x: u32) -> Immediate { Immediate { raw: x } }
+@inline pub fn Immediate.as_bits(x: Immediate) -> u32 { x.raw }
+@inline pub fn Immediate.write_into(x: Immediate, mut out: std.bytes.Bytes) { write_entity("imm", x.raw, mut out) }
+
+/// An opaque reference to an exception table (`exN`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct ExceptionTable {
+    priv raw: u32
+}
+
+impl branelift_entity.EntityRef for ExceptionTable {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        ExceptionTable { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for ExceptionTable {
+    @inline
+    fn reserved_value() -> Self {
+        ExceptionTable { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for ExceptionTable {
+    fn show(x: Self, mut s: str) { show_entity("ex", x.raw, mut s) }
+}
+
+@inline pub fn ExceptionTable.from_u32(x: u32) -> ExceptionTable { assert x < branelift_entity.RESERVED_U32; ExceptionTable { raw: x } }
+@inline pub fn ExceptionTable.as_u32(x: ExceptionTable) -> u32 { x.raw }
+@inline pub fn ExceptionTable.from_bits(x: u32) -> ExceptionTable { ExceptionTable { raw: x } }
+@inline pub fn ExceptionTable.as_bits(x: ExceptionTable) -> u32 { x.raw }
+@inline pub fn ExceptionTable.write_into(x: ExceptionTable, mut out: std.bytes.Bytes) { write_entity("ex", x.raw, mut out) }
+
+/// An opaque handle to a `BlockCallData` entry stored in `dfg.block_calls`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct BlockCall {
+    priv raw: u32
+}
+
+impl branelift_entity.EntityRef for BlockCall {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < branelift_entity.RESERVED_U32.to_u64()
+        BlockCall { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        x.raw.to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for BlockCall {
+    @inline
+    fn reserved_value() -> Self {
+        BlockCall { raw: branelift_entity.RESERVED_U32 }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == branelift_entity.RESERVED_U32
+    }
+}
+
+impl Show for BlockCall {
+    fn show(x: Self, mut s: str) { show_entity("bc", x.raw, mut s) }
+}
+
+@inline pub fn BlockCall.from_u32(x: u32) -> BlockCall { assert x < branelift_entity.RESERVED_U32; BlockCall { raw: x } }
+@inline pub fn BlockCall.as_u32(x: BlockCall) -> u32 { x.raw }
+@inline pub fn BlockCall.from_bits(x: u32) -> BlockCall { BlockCall { raw: x } }
+@inline pub fn BlockCall.as_bits(x: BlockCall) -> u32 { x.raw }
+@inline pub fn BlockCall.write_into(x: BlockCall, mut out: std.bytes.Bytes) { write_entity("bc", x.raw, mut out) }

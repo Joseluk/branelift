@@ -1,0 +1,272 @@
+/// Immediate scalar operands (`Imm64`, `Offset32`, `Ieee32`, `Ieee64`) and CLIF numeric formatters.
+namespace branelift_ir
+
+/// Writes a non-zero `u64` in Cranelift grouped hex format (e.g. `0xfff0`, `0x0001_ffff`).
+priv fn write_clif_hex_u64(x: u64, mut out: std.bytes.Bytes) {
+    let shift: u64 = 48u64
+    while shift > 0u64 && ((x >> shift) & 0xFFFFu64) == 0u64 {
+        shift = shift - 16u64
+    }
+    out.push_str("0x")
+    out.push_hex((x >> shift) & 0xFFFFu64, 4u64, std.enc.Case.Lower)
+    while shift > 0u64 {
+        shift = shift - 16u64
+        out.push_byte('_')
+        out.push_hex((x >> shift) & 0xFFFFu64, 4u64, std.enc.Case.Lower)
+    }
+}
+
+/// Writes an IEEE 754 float bit pattern (`bits`) with exponent width `w` and significand width `t`
+/// in Cranelift's exact C99 hex-float CLIF syntax directly into `out`.
+priv fn write_ieee_float_into(bits: u64, w: u32, t: u32, mut out: std.bytes.Bytes) {
+    let max_e: u64 = (1u64 << w.to_u64()) - 1u64
+    let t_mask: u64 = (1u64 << t.to_u64()) - 1u64
+    let t_bits: u64 = bits & t_mask
+    let e_bits: u64 = (bits >> t.to_u64()) & max_e
+    let sign_bit: u64 = (bits >> (w + t).to_u64()) & 1u64
+
+    let bias: i64 = (1i64 << (w - 1u32).to_i64()) - 1i64
+    let exp: i64 = e_bits.to_i64() - bias
+    let emin: i64 = 1i64 - bias
+
+    let digits: u32 = (t + 3u32) / 4u32
+    let left_t: u64 = t_bits << ((4u32 * digits) - t).to_u64()
+
+    if sign_bit != 0u64 {
+        out.push_byte('-')
+    }
+
+    if e_bits == 0u64 {
+        if t_bits == 0u64 {
+            out.push_str("0.0")
+        } else {
+            out.push_str("0x0.")
+            out.push_hex(left_t, digits.to_u64(), std.enc.Case.Lower)
+            out.push_byte('p')
+            out.push_i64(emin)
+        }
+    } else if e_bits == max_e {
+        if sign_bit == 0u64 {
+            out.push_byte('+')
+        }
+        if t_bits == 0u64 {
+            out.push_str("Inf")
+        } else {
+            let quiet_mask: u64 = 1u64 << (t - 1u32).to_u64()
+            let payload: u64 = t_bits & (quiet_mask - 1u64)
+            if (t_bits & quiet_mask) != 0u64 {
+                if payload != 0u64 {
+                    out.push_str("NaN:0x")
+                    out.push_hex(payload, 0u64, std.enc.Case.Lower)
+                } else {
+                    out.push_str("NaN")
+                }
+            } else {
+                out.push_str("sNaN:0x")
+                out.push_hex(payload, 0u64, std.enc.Case.Lower)
+            }
+        }
+    } else {
+        out.push_str("0x1.")
+        out.push_hex(left_t, digits.to_u64(), std.enc.Case.Lower)
+        out.push_byte('p')
+        out.push_i64(exp)
+    }
+}
+
+/// 64-bit signed immediate integer operand.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Imm64 {
+    pub bits: i64
+}
+
+/// Creates a new `Imm64` from a signed 64-bit integer.
+@inline
+pub fn Imm64.new(x: i64) -> Imm64 {
+    Imm64 { bits: x }
+}
+
+/// Creates a new `Imm64` from raw `u64` bits.
+@inline
+pub fn Imm64.from_u64(x: u64) -> Imm64 {
+    Imm64 { bits: x.cast_signed() }
+}
+
+/// Returns the signed `i64` value of `imm`.
+@inline
+pub fn Imm64.as_i64(imm: Imm64) -> i64 {
+    imm.bits
+}
+
+/// Returns the raw `u64` bit pattern of `imm`.
+@inline
+pub fn Imm64.as_u64(imm: Imm64) -> u64 {
+    imm.bits.cast_unsigned()
+}
+
+/// Sign-extends `imm` from the low `bit_width` bits (a power of two).
+pub fn Imm64.sign_extend_from_width(imm: Imm64, bit_width: u32) -> Imm64 {
+    if bit_width == 0u32 || bit_width >= 64u32 {
+        return imm
+    }
+    let delta: u64 = (64u32 - bit_width).to_u64()
+    let shifted: u64 = imm.bits.cast_unsigned() << delta
+    Imm64 { bits: shifted.cast_signed() >> delta.to_i64() }
+}
+
+/// Zero-extends `imm` from the low `bit_width` bits (a power of two).
+pub fn Imm64.zero_extend_from_width(imm: Imm64, bit_width: u32) -> Imm64 {
+    if bit_width == 0u32 || bit_width >= 64u32 {
+        return imm
+    }
+    let delta: u64 = (64u32 - bit_width).to_u64()
+    let masked: u64 = (imm.bits.cast_unsigned() << delta) >> delta
+    Imm64 { bits: masked.cast_signed() }
+}
+
+/// Writes `imm` in Cranelift CLIF format (decimal if `< 10_000`, grouped hex otherwise).
+pub fn Imm64.write_into(imm: Imm64, mut out: std.bytes.Bytes) {
+    if imm.bits < 10_000i64 {
+        out.push_i64(imm.bits)
+    } else {
+        write_clif_hex_u64(imm.bits.cast_unsigned(), mut out)
+    }
+}
+
+impl Show for Imm64 {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(24u64)
+        x.write_into(mut buf)
+        s.push(buf.into_str_lossy())
+    }
+}
+
+/// 32-bit signed immediate offset for loads, stores, stack addresses, and global values.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Offset32 {
+    pub bits: i32
+}
+
+/// Creates a new `Offset32` from a signed 32-bit integer.
+@inline
+pub fn Offset32.new(x: i32) -> Offset32 {
+    Offset32 { bits: x }
+}
+
+/// Returns the signed `i32` offset value.
+@inline
+pub fn Offset32.as_i32(o: Offset32) -> i32 {
+    o.bits
+}
+
+/// Writes `o` in Cranelift CLIF offset format (empty for `0`, else signed `+N` / `-N`).
+pub fn Offset32.write_into(o: Offset32, mut out: std.bytes.Bytes) {
+    if o.bits == 0i32 {
+        return
+    }
+    if o.bits < 0i32 {
+        out.push_byte('-')
+    } else {
+        out.push_byte('+')
+    }
+    let mag: u64 = o.bits.to_i64().unsigned_abs()
+    if mag < 10_000u64 {
+        out.push_u64(mag)
+    } else {
+        write_clif_hex_u64(mag, mut out)
+    }
+}
+
+impl Show for Offset32 {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        x.write_into(mut buf)
+        s.push(buf.into_str_lossy())
+    }
+}
+
+/// IEEE 754 binary32 immediate stored as its exact `u32` bit pattern.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Ieee32 {
+    pub bits: u32
+}
+
+/// Creates an `Ieee32` from a Blood `f32`.
+@inline
+pub fn Ieee32.with_float(x: f32) -> Ieee32 {
+    Ieee32 { bits: std.f32.to_bits(x) }
+}
+
+/// Creates an `Ieee32` directly from a `u32` bit pattern.
+@inline
+pub fn Ieee32.with_bits(bits: u32) -> Ieee32 {
+    Ieee32 { bits }
+}
+
+/// Converts `v` back into a Blood `f32`.
+@inline
+pub fn Ieee32.as_f32(v: Ieee32) -> f32 {
+    std.f32.from_bits(v.bits)
+}
+
+/// Returns the raw `u32` bit pattern of `v`.
+@inline
+pub fn Ieee32.bits(v: Ieee32) -> u32 {
+    v.bits
+}
+
+/// Writes `v` in Cranelift CLIF hexadecimal float syntax directly into `out`.
+pub fn Ieee32.write_into(v: Ieee32, mut out: std.bytes.Bytes) {
+    write_ieee_float_into(v.bits.to_u64(), 8u32, 23u32, mut out)
+}
+
+impl Show for Ieee32 {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(24u64)
+        x.write_into(mut buf)
+        s.push(buf.into_str_lossy())
+    }
+}
+
+/// IEEE 754 binary64 immediate stored as its exact `u64` bit pattern.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Ieee64 {
+    pub bits: u64
+}
+
+/// Creates an `Ieee64` from a Blood `f64`.
+@inline
+pub fn Ieee64.with_float(x: f64) -> Ieee64 {
+    Ieee64 { bits: std.f64.to_bits(x) }
+}
+
+/// Creates an `Ieee64` directly from a `u64` bit pattern.
+@inline
+pub fn Ieee64.with_bits(bits: u64) -> Ieee64 {
+    Ieee64 { bits }
+}
+
+/// Converts `v` back into a Blood `f64`.
+@inline
+pub fn Ieee64.as_f64(v: Ieee64) -> f64 {
+    std.f64.from_bits(v.bits)
+}
+
+/// Returns the raw `u64` bit pattern of `v`.
+@inline
+pub fn Ieee64.bits(v: Ieee64) -> u64 {
+    v.bits
+}
+
+/// Writes `v` in Cranelift CLIF hexadecimal float syntax directly into `out`.
+pub fn Ieee64.write_into(v: Ieee64, mut out: std.bytes.Bytes) {
+    write_ieee_float_into(v.bits, 11u32, 52u32, mut out)
+}
+
+impl Show for Ieee64 {
+    fn show(x: Self, mut s: str) {
+        let buf = std.bytes.Bytes.with_capacity(32u64)
+        x.write_into(mut buf)
+        s.push(buf.into_str_lossy())
+    }
+}

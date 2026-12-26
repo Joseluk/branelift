@@ -1,0 +1,204 @@
+/// Instruction formats (`InstructionData`) and block-call argument bundles (`BlockCallData`).
+namespace branelift_ir
+
+/// Target basic block and SSA value arguments for a branch or jump table entry.
+@derive(Copy, Eq, Hash)
+pub struct BlockCallData {
+    pub block: Block
+    pub args: branelift_entity.EntityList<Value>
+}
+
+/// Cranelift IR instruction payload covering every standard instruction format.
+@derive(Copy, Eq, Hash)
+pub enum InstructionData {
+    Nullary { opcode: Opcode },
+    Unary { opcode: Opcode, arg: Value },
+    UnaryImm { opcode: Opcode, imm: Imm64 },
+    UnaryIeee32 { opcode: Opcode, imm: Ieee32 },
+    UnaryIeee64 { opcode: Opcode, imm: Ieee64 },
+    UnaryConst { opcode: Opcode, constant_handle: Constant },
+    UnaryGlobalValue { opcode: Opcode, global_value: GlobalValue },
+    Binary { opcode: Opcode, args: [Value; 2] },
+    BinaryImm64 { opcode: Opcode, arg: Value, imm: Imm64 },
+    BinaryImm8 { opcode: Opcode, arg: Value, imm: u8 },
+    Ternary { opcode: Opcode, args: [Value; 3] },
+    TernaryImm8 { opcode: Opcode, args: [Value; 2], imm: u8 },
+    IntCompare { opcode: Opcode, cond: IntCC, args: [Value; 2] },
+    IntCompareImm { opcode: Opcode, cond: IntCC, arg: Value, imm: Imm64 },
+    FloatCompare { opcode: Opcode, cond: FloatCC, args: [Value; 2] },
+    Load { opcode: Opcode, flags: MemFlags, arg: Value, offset: Offset32 },
+    LoadNoOffset { opcode: Opcode, flags: MemFlags, arg: Value },
+    Store { opcode: Opcode, flags: MemFlags, args: [Value; 2], offset: Offset32 },
+    StoreNoOffset { opcode: Opcode, flags: MemFlags, args: [Value; 2] },
+    StackLoad { opcode: Opcode, stack_slot: StackSlot, offset: Offset32 },
+    StackStore { opcode: Opcode, arg: Value, stack_slot: StackSlot, offset: Offset32 },
+    Call { opcode: Opcode, func_ref: FuncRef, args: branelift_entity.EntityList<Value> },
+    CallIndirect { opcode: Opcode, sig_ref: SigRef, args: branelift_entity.EntityList<Value> },
+    Jump { opcode: Opcode, destination: BlockCall },
+    Brif { opcode: Opcode, arg: Value, blocks: [BlockCall; 2] },
+    BranchTable { opcode: Opcode, arg: Value, table: JumpTable },
+    Trap { opcode: Opcode, code: TrapCode },
+    CondTrap { opcode: Opcode, arg: Value, code: TrapCode },
+    AtomicRmw { opcode: Opcode, flags: MemFlags, op: AtomicRmwOp, args: [Value; 2] },
+    AtomicCas { opcode: Opcode, flags: MemFlags, args: [Value; 3] },
+    FuncAddr { opcode: Opcode, func_ref: FuncRef },
+    Shuffle { opcode: Opcode, args: [Value; 2], imm: Immediate },
+    MultiAry { opcode: Opcode, args: branelift_entity.EntityList<Value> },
+}
+
+/// Returns the `Opcode` of `inst`.
+pub fn InstructionData.opcode(inst: InstructionData) -> Opcode {
+    match inst {
+        .Nullary { opcode } => opcode,
+        .Unary { opcode, .. } => opcode,
+        .UnaryImm { opcode, .. } => opcode,
+        .UnaryIeee32 { opcode, .. } => opcode,
+        .UnaryIeee64 { opcode, .. } => opcode,
+        .UnaryConst { opcode, .. } => opcode,
+        .UnaryGlobalValue { opcode, .. } => opcode,
+        .Binary { opcode, .. } => opcode,
+        .BinaryImm64 { opcode, .. } => opcode,
+        .BinaryImm8 { opcode, .. } => opcode,
+        .Ternary { opcode, .. } => opcode,
+        .TernaryImm8 { opcode, .. } => opcode,
+        .IntCompare { opcode, .. } => opcode,
+        .IntCompareImm { opcode, .. } => opcode,
+        .FloatCompare { opcode, .. } => opcode,
+        .Load { opcode, .. } => opcode,
+        .LoadNoOffset { opcode, .. } => opcode,
+        .Store { opcode, .. } => opcode,
+        .StoreNoOffset { opcode, .. } => opcode,
+        .StackLoad { opcode, .. } => opcode,
+        .StackStore { opcode, .. } => opcode,
+        .Call { opcode, .. } => opcode,
+        .CallIndirect { opcode, .. } => opcode,
+        .Jump { opcode, .. } => opcode,
+        .Brif { opcode, .. } => opcode,
+        .BranchTable { opcode, .. } => opcode,
+        .Trap { opcode, .. } => opcode,
+        .CondTrap { opcode, .. } => opcode,
+        .AtomicRmw { opcode, .. } => opcode,
+        .AtomicCas { opcode, .. } => opcode,
+        .FuncAddr { opcode, .. } => opcode,
+        .Shuffle { opcode, .. } => opcode,
+        .MultiAry { opcode, .. } => opcode,
+    }
+}
+
+/// Visits every direct SSA `Value` operand of `inst` without allocating.
+pub fn InstructionData.for_each_value(
+    inst: InstructionData,
+    pool: branelift_entity.ListPool<Value>,
+    f: |Value| -> () fails E,
+) fails E {
+    match inst {
+        .Nullary { .. } | .UnaryImm { .. } | .UnaryIeee32 { .. } | .UnaryIeee64 { .. }
+        | .UnaryConst { .. } | .UnaryGlobalValue { .. } | .StackLoad { .. }
+        | .Jump { .. } | .Trap { .. } | .FuncAddr { .. } => {}
+        .Unary { arg, .. }
+        | .BinaryImm64 { arg, .. }
+        | .BinaryImm8 { arg, .. }
+        | .IntCompareImm { arg, .. }
+        | .Load { arg, .. }
+        | .LoadNoOffset { arg, .. }
+        | .StackStore { arg, .. }
+        | .Brif { arg, .. }
+        | .BranchTable { arg, .. }
+        | .CondTrap { arg, .. } => {
+            f(arg)?
+        }
+        .Binary { args, .. }
+        | .TernaryImm8 { args, .. }
+        | .IntCompare { args, .. }
+        | .FloatCompare { args, .. }
+        | .Store { args, .. }
+        | .StoreNoOffset { args, .. }
+        | .AtomicRmw { args, .. }
+        | .Shuffle { args, .. } => {
+            f(args[0])?
+            f(args[1])?
+        }
+        .Ternary { args, .. } | .AtomicCas { args, .. } => {
+            f(args[0])?
+            f(args[1])?
+            f(args[2])?
+        }
+        .Call { args, .. } | .CallIndirect { args, .. } | .MultiAry { args, .. } => {
+            let xs: [Value] = args.as_slice(pool)
+            for i: u64 in 0..xs.len {
+                f(xs[i])?
+            }
+        }
+    }
+}
+
+/// Collects all direct SSA `Value` operands of `inst` into a `Vec<Value>`.
+pub fn InstructionData.arguments(
+    inst: InstructionData,
+    pool: branelift_entity.ListPool<Value>,
+) -> Vec<Value> {
+    let out: Vec<Value> = Vec.new<Value>()
+    inst.for_each_value(pool) { v =>
+        out.push(v)
+    }
+    out
+}
+
+/// Returns the first value operand that determines a polymorphic instruction's controlling typevar,
+/// or `.None` if `inst` has no value operand.
+pub fn InstructionData.typevar_operand(
+    inst: InstructionData,
+    pool: branelift_entity.ListPool<Value>,
+) -> Option<Value> {
+    match inst {
+        .Unary { arg, .. }
+        | .BinaryImm64 { arg, .. }
+        | .BinaryImm8 { arg, .. }
+        | .IntCompareImm { arg, .. }
+        | .Load { arg, .. }
+        | .LoadNoOffset { arg, .. }
+        | .StackStore { arg, .. }
+        | .Brif { arg, .. }
+        | .BranchTable { arg, .. }
+        | .CondTrap { arg, .. } => .Some(arg),
+        .Binary { args, .. }
+        | .TernaryImm8 { args, .. }
+        | .IntCompare { args, .. }
+        | .FloatCompare { args, .. }
+        | .Store { args, .. }
+        | .StoreNoOffset { args, .. }
+        | .Shuffle { args, .. } => .Some(args[0]),
+        .AtomicRmw { args, .. } => .Some(args[1]),
+        .Ternary { args, .. } => {
+            if inst.opcode() is .Select | .SelectSpectreGuard {
+                .Some(args[1])
+            } else {
+                .Some(args[0])
+            }
+        }
+        .AtomicCas { args, .. } => .Some(args[1]),
+        .Call { args, .. } | .CallIndirect { args, .. } | .MultiAry { args, .. } => {
+            args.first(pool)
+        }
+        _ => .None,
+    }
+}
+
+/// Returns the single direct `BlockCall` destination if `inst` is an unconditional `Jump`.
+pub fn InstructionData.branch_destination(inst: InstructionData) -> Option<BlockCall> {
+    match inst {
+        .Jump { destination, .. } => .Some(destination),
+        _ => .None,
+    }
+}
+
+/// Returns the inline `BlockCall` destinations directly embedded in `inst` (`Jump` or `Brif`).
+///
+/// For `BranchTable`, targets live in `func.jump_tables[table]`.
+pub fn InstructionData.block_calls(inst: InstructionData) -> Vec<BlockCall> {
+    match inst {
+        .Jump { destination, .. } => [destination],
+        .Brif { blocks, .. } => [blocks[0], blocks[1]],
+        _ => Vec.new<BlockCall>(),
+    }
+}

@@ -1,0 +1,377 @@
+/// Unit tests for `branelift_ir` core types, entities, condcodes, immediates, opcodes, DFG, and layout.
+namespace branelift_ir
+
+test "types scalar and vector metadata, width transforms, bounds, and name roundtrip" {
+    assert INVALID.is_invalid()
+    assert INVALID.bits() == 0u32
+    assert INVALID.lane_bits() == 0u32
+    assert INVALID.lane_count() == 0u32
+    assert INVALID.name() == "invalid"
+
+    assert I8.is_int() && !I8.is_float() && !I8.is_vector()
+    assert I64.bits() == 64u32 && I64.bytes() == 8u32 && I64.lane_count() == 1u32
+    assert F32.is_float() && !F32.is_int() && F32.bits() == 32u32 && F32.as_int() == I32
+    assert F64.as_int() == I64 && F64.as_truthy() == I8
+
+    assert I32X4.is_vector()
+    assert I32X4.lane_type() == I32
+    assert I32X4.lane_bits() == 32u32
+    assert I32X4.lane_count() == 4u32
+    assert I32X4.bits() == 128u32
+    assert I32X4.bytes() == 16u32
+    assert I32.by(4u32) == .Some(I32X4)
+    assert F64.by(4u32) == .Some(F64X4)
+    assert I8.by(32u32) == .Some(I8X32)
+    assert I8.by(3u32) == .None
+    assert I8.by(512u32) == .None
+    assert INVALID.by(4u32) == .None
+
+    assert I32.half_width() == .Some(I16)
+    assert I32X4.half_width() == .Some(I16X4)
+    assert I8.half_width() == .None
+    assert F64.half_width() == .Some(F32)
+    assert I32.double_width() == .Some(I64)
+    assert I32X4.double_width() == .Some(I64X4)
+    assert I128.double_width() == .None
+    assert F32X4.double_width() == .Some(F64X4)
+    assert F32X4.as_int() == I32X4
+    assert F32X4.as_truthy() == I32X4
+
+    assert I64.wider_or_equal(I32)
+    assert !I32.wider_or_equal(I64)
+    assert I32X4.wider_or_equal(I16X4)
+    assert !I32X4.wider_or_equal(I32X2)
+
+    assert I8.bounds(false) == (0u64, 255u64)
+    assert I8.bounds(true) == ((-128i64).to_u64(), 127u64)
+    assert I16.bounds(false) == (0u64, 65535u64)
+    assert I32.bounds(false) == (0u64, 0xFFFF_FFFFu64)
+    assert I64.bounds(true) == (std.i64.MIN.to_u64(), std.i64.MAX.to_u64())
+
+    let all_named: [Type; 28] = [
+        I8, I16, I32, I64, I128, F16, F32, F64, F128,
+        I8X2, I8X4, I8X8, I8X16, I8X32,
+        I16X2, I16X4, I16X8, I16X16,
+        I32X2, I32X4, I32X8, I64X2, I64X4,
+        F16X2, F16X4, F16X8, F32X4, F64X2,
+    ]
+    for i: u64 in 0..all_named.len {
+        let t = all_named[i]
+        assert Type.from_name(t.name()) == .Some(t)
+    }
+    let big = I8.by(64u32) ?? INVALID
+    assert big.name() == "i8x64"
+    assert Type.from_name("i8x64") == .Some(big)
+    assert Type.from_name("bogus") == .None
+    assert Type.from_name("i8x3") == .None
+}
+
+test "entities support EntityRef, ReservedValue, PackedOption, and Cranelift Show formatting" {
+    let b = Block.from_u32(7u32)
+    assert b.as_u32() == 7u32
+    assert branelift_entity.EntityRef.index(b) == 7u64
+    assert std.text.show(b) == "block7"
+    assert !branelift_entity.ReservedValue.is_reserved_value(b)
+    let pb = branelift_entity.PackedOption.from<Block>(b)
+    assert pb.is_some()
+    assert pb.expand() == .Some(b)
+    assert branelift_entity.PackedOption.none<Block>().is_none()
+
+    assert std.text.show(Value.from_u32(42u32)) == "v42"
+    assert std.text.show(Inst.from_u32(3u32)) == "inst3"
+    assert std.text.show(StackSlot.from_u32(0u32)) == "ss0"
+    assert std.text.show(GlobalValue.from_u32(2u32)) == "gv2"
+    assert std.text.show(JumpTable.from_u32(1u32)) == "jt1"
+    assert std.text.show(SigRef.from_u32(5u32)) == "sig5"
+    assert std.text.show(FuncRef.from_u32(9u32)) == "fn9"
+    assert std.text.show(Constant.from_u32(4u32)) == "const4"
+    assert std.text.show(Immediate.from_u32(6u32)) == "imm6"
+    assert std.text.show(ExceptionTable.from_u32(8u32)) == "ex8"
+    assert std.text.show(BlockCall.from_u32(11u32)) == "bc11"
+
+    let r_val: Value = branelift_entity.ReservedValue.reserved_value()
+    assert branelift_entity.ReservedValue.is_reserved_value(r_val)
+    assert Value.from_bits(r_val.as_bits()) == r_val
+}
+
+test "condcodes IntCC and FloatCC complement, swap_args, transforms, and name roundtrip" {
+    let iccs = IntCC.all()
+    for i: u64 in 0..iccs.len {
+        let cc = iccs[i]
+        assert cc.complement().complement() == cc
+        assert cc.swap_args().swap_args() == cc
+        assert IntCC.from_name(cc.name()) == .Some(cc)
+        assert std.text.show(cc) == cc.name()
+    }
+    assert IntCC.SignedLessThanOrEqual.without_equal() == IntCC.SignedLessThan
+    assert IntCC.SignedLessThanOrEqual.unsigned() == IntCC.UnsignedLessThanOrEqual
+    assert IntCC.Equal.unsigned() == IntCC.Equal
+    assert IntCC.from_name("nope") == .None
+
+    let fccs = FloatCC.all()
+    for i: u64 in 0..fccs.len {
+        let cc = fccs[i]
+        assert cc.complement().complement() == cc
+        assert cc.swap_args().swap_args() == cc
+        assert FloatCC.from_name(cc.name()) == .Some(cc)
+        assert std.text.show(cc) == cc.name()
+    }
+    assert FloatCC.LessThan.complement() == FloatCC.UnorderedOrGreaterThanOrEqual
+    assert FloatCC.LessThan.swap_args() == FloatCC.GreaterThan
+    assert FloatCC.from_name("invalid") == .None
+}
+
+test "immediates, MemFlags, TrapCode, AtomicRmwOp, and SourceLoc behave and format accurately" {
+    let i_small = Imm64.new(42i64)
+    assert i_small.as_i64() == 42i64
+    assert std.text.show(i_small) == "42"
+    let i_neg = Imm64.new(-7i64)
+    assert std.text.show(i_neg) == "-7"
+    let i_hex = Imm64.from_u64(0x1_FFFFu64)
+    assert std.text.show(i_hex) == "0x0001_ffff"
+    assert Imm64.new(0xFFi64).sign_extend_from_width(8u32).as_i64() == -1i64
+    assert Imm64.new(-1i64).zero_extend_from_width(8u32).as_i64() == 255i64
+
+    assert std.text.show(Offset32.new(0i32)) == ""
+    assert std.text.show(Offset32.new(16i32)) == "+16"
+    assert std.text.show(Offset32.new(-8i32)) == "-8"
+
+    let f32_one = Ieee32.with_float(1.0f32)
+    assert f32_one.as_f32() == 1.0f32
+    assert std.text.show(f32_one) == "0x1.000000p0"
+    assert std.text.show(Ieee32.with_float(0.0f32)) == "0.0"
+    assert std.text.show(Ieee32.with_bits(0x7F80_0000u32)) == "+Inf"
+    assert std.text.show(Ieee32.with_bits(0xFF80_0000u32)) == "-Inf"
+    assert std.text.show(Ieee32.with_bits(0x7FC0_0000u32)) == "+NaN"
+
+    let f64_two = Ieee64.with_float(-2.5f64)
+    assert f64_two.as_f64() == -2.5f64
+    assert std.text.show(f64_two) == "-0x1.4000000000000p1"
+
+    let mf = MemFlags.new()
+    assert !mf.notrap() && !mf.aligned() && !mf.readonly() && !mf.checked() && !mf.can_move()
+    assert mf.endianness() == .None
+    assert std.text.show(mf) == ""
+
+    let mf_t = MemFlags.trusted()
+        .with_readonly()
+        .with_checked()
+        .with_can_move()
+        .with_endianness(.Little)
+        .with_alias_region(.Some(.Heap))
+    assert mf_t.notrap() && mf_t.aligned() && mf_t.readonly() && mf_t.checked() && mf_t.can_move()
+    assert mf_t.endianness() == .Some(.Little)
+    assert mf_t.alias_region() == .Some(.Heap)
+    assert std.text.show(mf_t) == " notrap aligned readonly checked can_move little heap"
+
+    let traps: [TrapCode; 8] = [
+        TRAP_STACK_OVERFLOW,
+        TRAP_HEAP_OUT_OF_BOUNDS,
+        TRAP_INTEGER_OVERFLOW,
+        TRAP_INTEGER_DIVISION_BY_ZERO,
+        TRAP_BAD_CONVERSION_TO_INTEGER,
+        TRAP_UNREACHABLE_CODE_REACHED,
+        TrapCode.User(0u8),
+        TrapCode.User(42u8),
+    ]
+    for i: u64 in 0..traps.len {
+        let tc = traps[i]
+        assert TrapCode.from_name(tc.name()) == .Some(tc)
+    }
+    assert TrapCode.from_name("user999") == .None
+    assert TrapCode.from_name("bogus") == .None
+
+    let rmws = AtomicRmwOp.all()
+    for i: u64 in 0..rmws.len {
+        let op = rmws[i]
+        assert AtomicRmwOp.from_name(op.name()) == .Some(op)
+    }
+    assert AtomicRmwOp.from_name("bogus") == .None
+
+    let def_loc = SourceLoc.default()
+    assert def_loc.is_default()
+    let loc = SourceLoc.new(0x00ABu32)
+    assert !loc.is_default()
+    assert std.text.show(loc) == "@00ab"
+}
+
+test "every Opcode roundtrips through name and from_name with consistent metadata" {
+    let all_ops = Opcode.all()
+    assert all_ops.len() == 153u64
+    let seen_names: Set<str> = Set.new<str>()
+    for i: u64 in 0..all_ops.len() {
+        let op = all_ops[i]
+        let name = op.name()
+        assert !name.is_empty()
+        assert seen_names.insert(name.clone())
+        assert Opcode.from_name(name) == .Some(op)
+        assert std.text.show(op) == name
+    }
+    assert Opcode.from_name("not_an_opcode") == .None
+
+    assert Opcode.Jump.is_branch() && Opcode.Jump.is_terminator()
+    assert Opcode.Brif.is_branch() && Opcode.Brif.is_terminator()
+    assert Opcode.BrTable.is_branch() && Opcode.BrTable.is_terminator()
+    assert Opcode.Return.is_return() && Opcode.Return.is_terminator()
+    assert Opcode.Call.is_call() && !Opcode.Call.is_terminator()
+    assert Opcode.ReturnCall.is_call() && Opcode.ReturnCall.is_return() && Opcode.ReturnCall.is_terminator()
+    assert Opcode.Load.can_load() && Opcode.Load.can_trap() && !Opcode.Load.can_store()
+    assert Opcode.Store.can_store() && Opcode.Store.can_trap() && Opcode.Store.has_side_effects()
+    assert Opcode.AtomicRmw.can_load() && Opcode.AtomicRmw.can_store() && Opcode.AtomicRmw.has_side_effects()
+    assert !Opcode.Iadd.has_side_effects() && Opcode.Iadd.can_have_typevar()
+}
+
+test "signatures, ConstantPool deduplication, and settings TargetTriple/Flags" {
+    let ccs: [CallConv; 8] = [
+        .Fast, .Cold, .Tail, .SystemV, .WindowsFastcall, .AppleAarch64, .Probestack, .PreserveAll,
+    ]
+    for i: u64 in 0..ccs.len {
+        assert CallConv.from_name(ccs[i].name()) == .Some(ccs[i])
+    }
+    assert CallConv.from_name("unknown") == .None
+
+    let sig = Signature.new(CallConv.SystemV)
+    sig.params.push(AbiParam.new(I64))
+    sig.params.push(AbiParam.new(I8).uext())
+    sig.params.push(AbiParam.special(I64, ArgumentPurpose.VMContext))
+    sig.returns.push(AbiParam.new(I32).sext())
+    assert std.text.show(sig) == "(i64, i8 uext, i64 vmctx) -> i32 sext system_v"
+
+    let pool = ConstantPool.new()
+    let c0 = pool.insert(ConstantData.from_slice([0x04u8, 0x03u8, 0x02u8, 0x01u8]))
+    let c1 = pool.insert(ConstantData.from_slice([0x04u8, 0x03u8, 0x02u8, 0x01u8]))
+    let c2 = pool.insert(ConstantData.from_slice([0xFFu8, 0x00u8]))
+    assert c0 == c1
+    assert c0 != c2
+    assert pool.len() == 2u64
+    assert std.text.show(pool.get(c0)) == "0x01020304"
+
+    let lin_x64 = TargetTriple.new(Arch.X86_64, OperatingSystem.Linux)
+    assert lin_x64.pointer_type() == I64
+    assert lin_x64.default_call_conv() == CallConv.SystemV
+    let win_x64 = TargetTriple.new(Arch.X86_64, OperatingSystem.Windows)
+    assert win_x64.default_call_conv() == CallConv.WindowsFastcall
+    let mac_arm = TargetTriple.new(Arch.Aarch64, OperatingSystem.MacOS)
+    assert mac_arm.default_call_conv() == CallConv.AppleAarch64
+    let wasm32 = TargetTriple.new(Arch.Wasm32, OperatingSystem.Wasi)
+    assert wasm32.pointer_type() == I32
+
+    let fl = Flags.default().with_opt_level(OptLevel.Speed).with_pic(true)
+    assert fl.opt_level == OptLevel.Speed
+    assert fl.is_pic
+    assert fl.enable_verifier
+}
+
+test "DataFlowGraph values, aliases, unions, block calls, and instruction replacement" {
+    let dfg = DataFlowGraph.new()
+    let b0 = dfg.create_block()
+    let b1 = dfg.create_block()
+    let v0 = dfg.append_block_param(b0, I64)
+    let v1 = dfg.append_block_param(b0, I64)
+    assert dfg.block_params(b0).len == 2u64
+    assert dfg.value_type(v0) == I64
+
+    let add_i = dfg.create_inst(InstructionData.Binary { opcode: Opcode.Iadd, args: [v0, v1] })
+    assert dfg.create_inst_results(add_i, I64) == 1u64
+    let v2 = dfg.first_result(add_i)
+    assert dfg.value_type(v2) == I64
+    assert dfg.ctrl_typevar(add_i) == I64
+    assert dfg.inst_args(add_i) == [v0, v1]
+
+    // Multi-result overflow op produces (I64, I8).
+    let ovf_i = dfg.create_inst(InstructionData.Binary { opcode: Opcode.UaddOverflow, args: [v0, v1] })
+    assert dfg.create_inst_results(ovf_i, I64) == 2u64
+    let ovf_res = dfg.inst_results(ovf_i)
+    assert ovf_res.len == 2u64
+    assert dfg.value_type(ovf_res[0]) == I64
+    assert dfg.value_type(ovf_res[1]) == I8
+
+    // Transitive alias chain resolves to canonical target.
+    let v_a = dfg.append_block_param(b1, I64)
+    let v_b = dfg.append_block_param(b1, I64)
+    dfg.change_to_alias(v_a, v2)
+    dfg.change_to_alias(v_b, v_a)
+    assert dfg.resolve_aliases(v_b) == v2
+    assert dfg.value_def(v_b) == ValueData.Inst { ty: I64, num: 0u16, inst: add_i }
+
+    // E-graph union value preserves type and both operands.
+    let u = dfg.create_union(v0, v2)
+    assert dfg.value_type(u) == I64
+    assert dfg.value_def(u) == ValueData.Union { ty: I64, x: v0, y: v2 }
+
+    // BlockCall stores destination and arguments cleanly.
+    let bc = dfg.block_call(b1, [v2, v0])
+    assert dfg.block_call_target(bc) == b1
+    let bc_args = dfg.block_call_args(bc)
+    assert bc_args.len == 2u64 && bc_args[0] == v2 && bc_args[1] == v0
+
+    // Replace instruction in place without altering existing result handles.
+    dfg.replace_inst(add_i, InstructionData.Binary { opcode: Opcode.Isub, args: [v1, v0] })
+    assert dfg.insts.at(add_i).opcode() == Opcode.Isub
+    assert dfg.inst_args(add_i) == [v1, v0]
+    assert dfg.first_result(add_i) == v2
+}
+
+test "Layout doubly-linked block and instruction mutations preserve invariants" {
+    let lay = Layout.new()
+    let b0 = Block.from_u32(0u32)
+    let b1 = Block.from_u32(1u32)
+    let b2 = Block.from_u32(2u32)
+    let b3 = Block.from_u32(3u32)
+
+    assert lay.entry_block() == .None
+    assert lay.last_block() == .None
+
+    lay.append_block(b1)
+    lay.insert_block(b0, b1)
+    lay.append_block(b3)
+    lay.insert_block(b2, b3)
+    assert lay.blocks_vec() == [b0, b1, b2, b3]
+    assert lay.entry_block() == .Some(b0)
+    assert lay.last_block() == .Some(b3)
+    assert lay.prev_block(b2) == .Some(b1)
+    assert lay.next_block(b2) == .Some(b3)
+
+    // Remove middle, head, and tail blocks.
+    lay.remove_block(b2)
+    assert lay.blocks_vec() == [b0, b1, b3]
+    assert !lay.is_block_inserted(b2)
+    lay.remove_block(b0)
+    assert lay.entry_block() == .Some(b1)
+    lay.remove_block(b3)
+    assert lay.blocks_vec() == [b1]
+    assert lay.last_block() == .Some(b1)
+
+    // Instruction append, prepend, insert before head/middle, and remove.
+    let i0 = Inst.from_u32(0u32)
+    let i1 = Inst.from_u32(1u32)
+    let i2 = Inst.from_u32(2u32)
+    let i3 = Inst.from_u32(3u32)
+
+    lay.append_inst(i2, b1)
+    lay.prepend_inst(i0, b1)
+    lay.insert_inst(i1, i2)
+    lay.append_inst(i3, b1)
+    assert lay.block_insts_vec(b1) == [i0, i1, i2, i3]
+    assert lay.first_inst(b1) == .Some(i0)
+    assert lay.last_inst(b1) == .Some(i3)
+    assert lay.inst_block(i1) == .Some(b1)
+    assert lay.prev_inst(i2) == .Some(i1)
+    assert lay.next_inst(i2) == .Some(i3)
+
+    lay.remove_inst(i1)
+    assert lay.block_insts_vec(b1) == [i0, i2, i3]
+    assert !lay.is_inst_inserted(i1)
+    lay.remove_inst(i0)
+    assert lay.first_inst(b1) == .Some(i2)
+    lay.remove_inst(i3)
+    assert lay.block_insts_vec(b1) == [i2]
+    assert lay.last_inst(b1) == .Some(i2)
+    lay.remove_inst(i2)
+    assert lay.first_inst(b1) == .None
+    assert lay.last_inst(b1) == .None
+
+    lay.remove_block(b1)
+    assert lay.entry_block() == .None
+    assert lay.last_block() == .None
+}

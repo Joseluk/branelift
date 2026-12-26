@@ -1,0 +1,292 @@
+/// End-to-end CLIF printer (`write_function` / `write_function_into`) tests on multi-block IR functions.
+namespace branelift_ir
+
+test "CLIF printer emits empty and stack-slot functions matching Cranelift format" {
+    let f = Function.new()
+    assert write_function(f) == "function u0:0() fast {\n}\n"
+
+    f.name = ExternalName.testcase("foo")
+    f.create_stack_slot(StackSlotData.new(StackSlotKind.ExplicitSlot, 16u32, 3u8))
+    let b0 = f.dfg.create_block()
+    f.layout.append_block(b0)
+    f.dfg.append_block_param(b0, I64)
+    append_inst_return(mut f, b0, [])
+
+    let expected = "function %foo() fast {\n    ss0 = explicit_slot 16, align = 8\n\nblock0(v0: i64):\n    return\n}\n"
+    assert write_function(f) == expected
+}
+
+test "CLIF printer emits multi-block conditional diamond with block parameters" {
+    let sig = Signature.new(CallConv.SystemV)
+    sig.params.push(AbiParam.new(I64))
+    sig.params.push(AbiParam.new(I64))
+    sig.returns.push(AbiParam.new(I64))
+    let f = Function.with_name_signature(ExternalName.testcase("max2"), move sig)
+
+    let b0 = f.dfg.create_block()
+    let b1 = f.dfg.create_block()
+    let b2 = f.dfg.create_block()
+    let b3 = f.dfg.create_block()
+    f.layout.append_block(b0)
+    f.layout.append_block(b1)
+    f.layout.append_block(b2)
+    f.layout.append_block(b3)
+
+    let v0 = f.dfg.append_block_param(b0, I64)
+    let v1 = f.dfg.append_block_param(b0, I64)
+    let cmp = append_inst_icmp(mut f, b0, IntCC.SignedGreaterThan, v0, v1)
+    append_inst_brif(mut f, b0, cmp, b1, [], b2, [])
+
+    append_inst_jump(mut f, b1, b3, [v0])
+    append_inst_jump(mut f, b2, b3, [v1])
+
+    let res = f.dfg.append_block_param(b3, I64)
+    append_inst_return(mut f, b3, [res])
+
+    let expected = "function %max2(i64, i64) -> i64 system_v {\nblock0(v0: i64, v1: i64):\n    v2 = icmp sgt v0, v1\n    brif v2, block1, block2\n\nblock1:\n    jump block3(v0)\n\nblock2:\n    jump block3(v1)\n\nblock3(v3: i64):\n    return v3\n}\n"
+    assert write_function(f) == expected
+}
+
+test "CLIF printer emits counted loop with back-edge arguments" {
+    let sig = Signature.new(CallConv.SystemV)
+    sig.params.push(AbiParam.new(I64))
+    sig.returns.push(AbiParam.new(I64))
+    let f = Function.with_name_signature(ExternalName.testcase("sum_to"), move sig)
+
+    let entry = f.dfg.create_block()
+    let header = f.dfg.create_block()
+    let body = f.dfg.create_block()
+    let exit = f.dfg.create_block()
+    f.layout.append_block(entry)
+    f.layout.append_block(header)
+    f.layout.append_block(body)
+    f.layout.append_block(exit)
+
+    let n = f.dfg.append_block_param(entry, I64)
+    let zero = append_inst_iconst(mut f, entry, I64, 0i64)
+    append_inst_jump(mut f, entry, header, [zero, zero])
+
+    let i_val = f.dfg.append_block_param(header, I64)
+    let acc = f.dfg.append_block_param(header, I64)
+    let cond = append_inst_icmp(mut f, header, IntCC.SignedLessThan, i_val, n)
+    append_inst_brif(mut f, header, cond, body, [], exit, [acc])
+
+    let next_acc = append_inst_iadd(mut f, body, acc, i_val)
+    let next_i = append_inst_iadd_imm(mut f, body, i_val, 1i64)
+    append_inst_jump(mut f, body, header, [next_i, next_acc])
+
+    let final_acc = f.dfg.append_block_param(exit, I64)
+    append_inst_return(mut f, exit, [final_acc])
+
+    let clif = write_function(f)
+    assert clif.contains("function %sum_to(i64) -> i64 system_v {\n")
+    assert clif.contains("    v1 = iconst.i64 0\n")
+    assert clif.contains("    jump block1(v1, v1)\n")
+    assert clif.contains("block1(v2: i64, v3: i64):\n")
+    assert clif.contains("    v4 = icmp slt v2, v0\n")
+    assert clif.contains("    brif v4, block2, block3(v3)\n")
+    // Cross-block operands require the `.i64` type suffix on polymorphic `iadd`/`iadd_imm`.
+    assert clif.contains("    v5 = iadd.i64 v3, v2\n")
+    assert clif.contains("    v6 = iadd_imm.i64 v2, 1\n")
+    assert clif.contains("    jump block1(v6, v5)\n")
+    assert clif.contains("block3(v7: i64):\n    return v7\n}\n")
+}
+
+test "CLIF printer emits stack slots, globals, calls, floats, SIMD, and aliases" {
+    let sig = Signature.new(CallConv.Fast)
+    sig.params.push(AbiParam.new(I64))
+    sig.returns.push(AbiParam.new(F64))
+    let f = Function.with_name_signature(ExternalName.testcase("showcase"), move sig)
+
+    let ss0 = f.create_stack_slot(StackSlotData.new(StackSlotKind.ExplicitSlot, 8u32, 0u8))
+    let gv0 = f.create_global_value(GlobalValueData.VMContext)
+    let gv1 = f.create_global_value(GlobalValueData.Load {
+        base: gv0,
+        offset: Offset32.new(16i32),
+        global_type: I64,
+        flags: MemFlags.trusted(),
+    })
+
+    let callee_sig = Signature.new(CallConv.SystemV)
+    callee_sig.params.push(AbiParam.new(I64))
+    callee_sig.returns.push(AbiParam.new(I64))
+    let sig0 = f.dfg.import_signature(move callee_sig)
+    let fn0 = f.dfg.import_function(ExtFuncData {
+        name: ExternalName.testcase("helper"),
+        signature: sig0,
+        colocated: true,
+    })
+
+    let vec_const = f.dfg.insert_constant(ConstantData.from_slice([
+        1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8,
+        3u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8,
+    ]))
+    let shuf_mask = f.dfg.insert_immediate(ConstantData.from_slice([
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    ]))
+
+    let b0 = f.dfg.create_block()
+    let b_cold = f.dfg.create_block()
+    f.layout.append_block(b0)
+    f.layout.append_block(b_cold)
+    f.layout.set_cold(b_cold)
+
+    let ptr = f.dfg.append_block_param(b0, I64)
+    let gv_val = append_inst_global_value(mut f, b0, I64, gv1)
+    let loaded = append_inst_load(mut f, b0, I64, MemFlags.trusted().with_readonly(), gv_val, 8i32)
+    append_inst_stack_store(mut f, b0, loaded, ss0, 0i32)
+    let reloaded = append_inst_stack_load(mut f, b0, I64, ss0, 0i32)
+    let call_i = append_inst_call(mut f, b0, fn0, [reloaded])
+    let call_res = f.dfg.first_result(call_i)
+    let _ = append_inst_store(mut f, b0, MemFlags.new(), call_res, ptr, -4i32)
+
+    let a_f64 = append_inst_f64const(mut f, b0, 1.0f64)
+    let b_f64 = append_inst_f64const(mut f, b0, 2.5f64)
+    let sum_f64 = append_inst_fadd(mut f, b0, a_f64, b_f64)
+    let _ = append_inst_fcmp(mut f, b0, FloatCC.LessThan, a_f64, b_f64)
+
+    let v_c = append_inst_vconst(mut f, b0, I32X4, vec_const)
+    let scalar32 = append_inst_iconst(mut f, b0, I32, 7i64)
+    let v_sp = append_inst_splat(mut f, b0, I32X4, scalar32)
+    let _ = append_inst_shuffle(mut f, b0, v_c, v_sp, shuf_mask)
+    append_inst_return(mut f, b0, [sum_f64])
+
+    append_inst_trap(mut f, b_cold, TRAP_UNREACHABLE_CODE_REACHED)
+
+    let out = std.bytes.Bytes.new()
+    write_function_into(f, mut out)
+    let clif = out.into_str_lossy()
+
+    assert clif.contains("    ss0 = explicit_slot 8\n")
+    assert clif.contains("    gv0 = vmctx\n")
+    assert clif.contains("    gv1 = load.i64 notrap aligned gv0+16\n")
+    assert clif.contains("    sig0 = (i64) -> i64 system_v\n")
+    assert clif.contains("    fn0 = colocated %helper sig0\n")
+    assert clif.contains("    const0 = 0x00000004000000030000000200000001\n")
+    assert clif.contains(" = global_value.i64 gv1\n")
+    assert clif.contains(" = load.i64 notrap aligned readonly v1+8\n")
+    assert clif.contains("    stack_store v2, ss0\n")
+    assert clif.contains(" = stack_load.i64 ss0\n")
+    assert clif.contains(" = call fn0(v3)\n")
+    assert clif.contains("    store v4, v0-4\n")
+    assert clif.contains(" = f64const 0x1.0000000000000p0\n")
+    assert clif.contains(" = f64const 0x1.4000000000000p1\n")
+    assert clif.contains(" = fadd v5, v6\n")
+    assert clif.contains(" = fcmp lt v5, v6\n")
+    assert clif.contains(" = vconst.i32x4 const0\n")
+    assert clif.contains(" = splat.i32x4 v10\n")
+    assert clif.contains(" = shuffle v9, v11, 0x0f0e0d0c0b0a09080706050403020100\n")
+    assert clif.contains("block1 cold:\n    trap unreachable\n")
+}
+
+test "CLIF printer emits br_table, aliases, and source locations" {
+    let f = Function.with_name_signature(
+        ExternalName.testcase("dispatch"),
+        Signature.new(CallConv.Fast),
+    )
+    let b0 = f.dfg.create_block()
+    let b1 = f.dfg.create_block()
+    let b2 = f.dfg.create_block()
+    f.layout.append_block(b0)
+    f.layout.append_block(b1)
+    f.layout.append_block(b2)
+
+    let idx = f.dfg.append_block_param(b0, I32)
+    let alias_src = f.dfg.append_block_param(b1, I32)
+    let alias_v = f.dfg.append_block_param(b2, I32)
+    f.dfg.change_to_alias(alias_v, alias_src)
+
+    let bc_def = f.dfg.block_call(b2, [idx])
+    let bc_t0 = f.dfg.block_call(b1, [idx])
+    let jt0 = f.create_jump_table(JumpTableData.new(bc_def, [bc_t0]))
+    let br_inst = append_inst_br_table(mut f, b0, idx, jt0)
+    f.set_srcloc(br_inst, SourceLoc.new(0x0010u32))
+
+    append_inst_return(mut f, b1, [])
+    append_inst_return(mut f, b2, [])
+
+    let clif = write_function(f)
+    assert clif.contains("@0010     br_table v0, block2(v0), [block1(v0)]\n")
+    assert clif.contains("    v2 -> v1\n")
+}
+
+test "CLIF printer emits call_indirect, func_addr, f32const, and atomics" {
+    let f = Function.with_name_signature(
+        ExternalName.testcase("atomics_and_indirect"),
+        Signature.new(CallConv.SystemV),
+    )
+    let callee_sig = Signature.new(CallConv.SystemV)
+    callee_sig.params.push(AbiParam.new(I64))
+    callee_sig.returns.push(AbiParam.new(I64))
+    let sig0 = f.dfg.import_signature(move callee_sig)
+    let fn0 = f.dfg.import_function(ExtFuncData {
+        name: ExternalName.user(1u32, 2u32),
+        signature: sig0,
+        colocated: false,
+    })
+
+    let b0 = f.dfg.create_block()
+    f.layout.append_block(b0)
+    let addr = f.dfg.append_block_param(b0, I64)
+    let one = append_inst_iconst(mut f, b0, I64, 1i64)
+    let zero = append_inst_iconst(mut f, b0, I64, 0i64)
+    let delta32 = append_inst_iconst(mut f, b0, I32, 5i64)
+    let _ = append_inst_f32const(mut f, b0, 1.0f32)
+
+    let fa_inst = append_inst_with_results(
+        mut f,
+        b0,
+        InstructionData.FuncAddr { opcode: Opcode.FuncAddr, func_ref: fn0 },
+        I64,
+    )
+    let fn_ptr = f.dfg.first_result(fa_inst)
+    let ci_inst = append_inst_call_indirect(mut f, b0, sig0, fn_ptr, [addr])
+    let ci_res = f.dfg.first_result(ci_inst)
+
+    let rmw_inst = append_inst_with_results(
+        mut f,
+        b0,
+        InstructionData.AtomicRmw {
+            opcode: Opcode.AtomicRmw,
+            flags: MemFlags.trusted(),
+            op: AtomicRmwOp.Add,
+            args: [ci_res, one],
+        },
+        I64,
+    )
+    let old_val = f.dfg.first_result(rmw_inst)
+    let rmw32_inst = append_inst_with_results(
+        mut f,
+        b0,
+        InstructionData.AtomicRmw {
+            opcode: Opcode.AtomicRmw,
+            flags: MemFlags.trusted(),
+            op: AtomicRmwOp.Add,
+            args: [ci_res, delta32],
+        },
+        I32,
+    )
+    assert f.dfg.insts.at(rmw32_inst).typevar_operand(f.dfg.value_lists) == .Some(delta32)
+    assert f.dfg.value_type(f.dfg.first_result(rmw32_inst)) == I32
+    let _ = append_inst_with_results(
+        mut f,
+        b0,
+        InstructionData.AtomicCas {
+            opcode: Opcode.AtomicCas,
+            flags: MemFlags.trusted(),
+            args: [ci_res, old_val, zero],
+        },
+        I64,
+    )
+    append_inst_return(mut f, b0, [])
+
+    let clif = write_function(f)
+    assert clif.contains("    fn0 = u1:2 sig0\n")
+    assert clif.contains(" = f32const 0x1.000000p0\n")
+    assert clif.contains(" = func_addr.i64 fn0\n")
+    assert clif.contains(" = call_indirect sig0, v5(v0)\n")
+    assert clif.contains(" = atomic_rmw notrap aligned add v6, v1\n")
+    assert clif.contains(" = atomic_rmw notrap aligned add v6, v3\n")
+    assert clif.contains(" = atomic_cas notrap aligned v6, v7, v2\n")
+}

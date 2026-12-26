@@ -1,0 +1,560 @@
+/// Cranelift IR `Function` container and ergonomic `InstBuilder`-style append helpers.
+namespace branelift_ir
+
+/// Complete Cranelift IR representation of a single function.
+pub struct Function {
+    pub name: ExternalName
+    pub signature: Signature
+    pub dfg: DataFlowGraph
+    pub layout: Layout
+    pub stack_slots: branelift_entity.PrimaryMap<StackSlot, StackSlotData>
+    pub global_values: branelift_entity.PrimaryMap<GlobalValue, GlobalValueData>
+    pub jump_tables: branelift_entity.PrimaryMap<JumpTable, JumpTableData>
+    pub srclocs: branelift_entity.SecondaryMap<Inst, SourceLoc>
+}
+
+/// Creates a new empty `Function` named `u0:0` with a blank `fast` signature.
+pub fn Function.new() -> Function {
+    Function.with_name_signature(ExternalName.user(0u32, 0u32), Signature.new(CallConv.Fast))
+}
+
+/// Creates a new empty `Function` with the given `name` and `signature`.
+pub fn Function.with_name_signature(move name: ExternalName, move signature: Signature) -> Function {
+    Function {
+        name: move name,
+        signature: move signature,
+        dfg: DataFlowGraph.new(),
+        layout: Layout.new(),
+        stack_slots: branelift_entity.PrimaryMap.new<StackSlot, StackSlotData>(),
+        global_values: branelift_entity.PrimaryMap.new<GlobalValue, GlobalValueData>(),
+        jump_tables: branelift_entity.PrimaryMap.new<JumpTable, JumpTableData>(),
+        srclocs: branelift_entity.SecondaryMap.new<Inst, SourceLoc>(SourceLoc.default()),
+    }
+}
+
+/// Resets `f` to an empty state while keeping allocated table capacities.
+pub fn Function.clear(mut f: Function) {
+    f.name = ExternalName.user(0u32, 0u32)
+    f.signature.clear(CallConv.Fast)
+    f.dfg.clear()
+    f.layout.clear()
+    f.stack_slots.clear()
+    f.global_values.clear()
+    f.jump_tables.clear()
+    f.srclocs.clear()
+}
+
+/// Allocates a new stack slot in `f`.
+@inline
+pub fn Function.create_stack_slot(mut f: Function, data: StackSlotData) -> StackSlot {
+    f.stack_slots.push(move data)
+}
+
+/// Allocates a new global value declaration in `f`.
+@inline
+pub fn Function.create_global_value(mut f: Function, move data: GlobalValueData) -> GlobalValue {
+    f.global_values.push(move data)
+}
+
+/// Allocates a new jump table in `f`.
+@inline
+pub fn Function.create_jump_table(mut f: Function, move data: JumpTableData) -> JumpTable {
+    f.jump_tables.push(move data)
+}
+
+/// Records the `SourceLoc` for `inst`.
+@inline
+pub fn Function.set_srcloc(mut f: Function, inst: Inst, loc: SourceLoc) {
+    f.srclocs.set(inst, loc)
+}
+
+/// Returns the `SourceLoc` attached to `inst` (or `SourceLoc.default()`).
+@inline
+pub fn Function.srcloc(f: Function, inst: Inst) -> SourceLoc {
+    f.srclocs.get_view(inst)
+}
+
+/// Appends an instruction `data` to `block`, creates its SSA results for `ctrl_ty`, and returns
+/// its `Inst` handle.
+pub fn append_inst_with_results(
+    mut f: Function,
+    block: Block,
+    data: InstructionData,
+    ctrl_ty: Type,
+) -> Inst {
+    let inst: Inst = f.dfg.create_inst(data)
+    f.dfg.create_inst_results(inst, ctrl_ty)
+    f.layout.append_inst(inst, block)
+    inst
+}
+
+/// Appends `iconst.<ty> <imm>` to `block` and returns its result `Value`.
+pub fn append_inst_iconst(mut f: Function, block: Block, ty: Type, imm: i64) -> Value {
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.UnaryImm { opcode: Opcode.Iconst, imm: Imm64.new(imm) },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `f32const <val>` to `block` and returns its result `Value`.
+pub fn append_inst_f32const(mut f: Function, block: Block, val: f32) -> Value {
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.UnaryIeee32 { opcode: Opcode.F32const, imm: Ieee32.with_float(val) },
+        F32,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `f64const <val>` to `block` and returns its result `Value`.
+pub fn append_inst_f64const(mut f: Function, block: Block, val: f64) -> Value {
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.UnaryIeee64 { opcode: Opcode.F64const, imm: Ieee64.with_float(val) },
+        F64,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `vconst.<ty> <const_handle>` to `block` and returns its result `Value`.
+pub fn append_inst_vconst(
+    mut f: Function,
+    block: Block,
+    ty: Type,
+    constant_handle: Constant,
+) -> Value {
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.UnaryConst { opcode: Opcode.Vconst, constant_handle },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends a binary instruction `<op> <lhs>, <rhs>` inheriting `lhs`'s type, returning its result.
+pub fn append_inst_binary(
+    mut f: Function,
+    block: Block,
+    opcode: Opcode,
+    lhs: Value,
+    rhs: Value,
+) -> Value {
+    let ty: Type = f.dfg.value_type(lhs)
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.Binary { opcode, args: [lhs, rhs] },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `iadd <lhs>, <rhs>` to `block` and returns its result `Value`.
+@inline
+pub fn append_inst_iadd(mut f: Function, block: Block, lhs: Value, rhs: Value) -> Value {
+    append_inst_binary(mut f, block, Opcode.Iadd, lhs, rhs)
+}
+
+/// Appends `isub <lhs>, <rhs>` to `block` and returns its result `Value`.
+@inline
+pub fn append_inst_isub(mut f: Function, block: Block, lhs: Value, rhs: Value) -> Value {
+    append_inst_binary(mut f, block, Opcode.Isub, lhs, rhs)
+}
+
+/// Appends `imul <lhs>, <rhs>` to `block` and returns its result `Value`.
+@inline
+pub fn append_inst_imul(mut f: Function, block: Block, lhs: Value, rhs: Value) -> Value {
+    append_inst_binary(mut f, block, Opcode.Imul, lhs, rhs)
+}
+
+/// Appends `iadd_imm <arg>, <imm>` to `block` and returns its result `Value`.
+pub fn append_inst_iadd_imm(mut f: Function, block: Block, arg: Value, imm: i64) -> Value {
+    let ty: Type = f.dfg.value_type(arg)
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.BinaryImm64 { opcode: Opcode.IaddImm, arg, imm: Imm64.new(imm) },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `fadd <lhs>, <rhs>` to `block` and returns its result `Value`.
+@inline
+pub fn append_inst_fadd(mut f: Function, block: Block, lhs: Value, rhs: Value) -> Value {
+    append_inst_binary(mut f, block, Opcode.Fadd, lhs, rhs)
+}
+
+/// Appends `fsub <lhs>, <rhs>` to `block` and returns its result `Value`.
+@inline
+pub fn append_inst_fsub(mut f: Function, block: Block, lhs: Value, rhs: Value) -> Value {
+    append_inst_binary(mut f, block, Opcode.Fsub, lhs, rhs)
+}
+
+/// Appends `fmul <lhs>, <rhs>` to `block` and returns its result `Value`.
+@inline
+pub fn append_inst_fmul(mut f: Function, block: Block, lhs: Value, rhs: Value) -> Value {
+    append_inst_binary(mut f, block, Opcode.Fmul, lhs, rhs)
+}
+
+/// Appends `fdiv <lhs>, <rhs>` to `block` and returns its result `Value`.
+@inline
+pub fn append_inst_fdiv(mut f: Function, block: Block, lhs: Value, rhs: Value) -> Value {
+    append_inst_binary(mut f, block, Opcode.Fdiv, lhs, rhs)
+}
+
+/// Appends `icmp <cond> <lhs>, <rhs>` to `block` and returns its comparison result `Value`.
+pub fn append_inst_icmp(
+    mut f: Function,
+    block: Block,
+    cond: IntCC,
+    lhs: Value,
+    rhs: Value,
+) -> Value {
+    let ty: Type = f.dfg.value_type(lhs)
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.IntCompare { opcode: Opcode.Icmp, cond, args: [lhs, rhs] },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `icmp_imm <cond> <arg>, <imm>` to `block` and returns its comparison result `Value`.
+pub fn append_inst_icmp_imm(
+    mut f: Function,
+    block: Block,
+    cond: IntCC,
+    arg: Value,
+    imm: i64,
+) -> Value {
+    let ty: Type = f.dfg.value_type(arg)
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.IntCompareImm {
+            opcode: Opcode.IcmpImm,
+            cond,
+            arg,
+            imm: Imm64.new(imm),
+        },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `fcmp <cond> <lhs>, <rhs>` to `block` and returns its comparison result `Value`.
+pub fn append_inst_fcmp(
+    mut f: Function,
+    block: Block,
+    cond: FloatCC,
+    lhs: Value,
+    rhs: Value,
+) -> Value {
+    let ty: Type = f.dfg.value_type(lhs)
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.FloatCompare { opcode: Opcode.Fcmp, cond, args: [lhs, rhs] },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `select <cond>, <if_true>, <if_false>` to `block` and returns its result `Value`.
+pub fn append_inst_select(
+    mut f: Function,
+    block: Block,
+    cond: Value,
+    if_true: Value,
+    if_false: Value,
+) -> Value {
+    let ty: Type = f.dfg.value_type(if_true)
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.Ternary { opcode: Opcode.Select, args: [cond, if_true, if_false] },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `load.<ty>[ <flags>] <addr>[<offset>]` to `block` and returns its loaded `Value`.
+pub fn append_inst_load(
+    mut f: Function,
+    block: Block,
+    ty: Type,
+    flags: MemFlags,
+    addr: Value,
+    offset: i32,
+) -> Value {
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.Load {
+            opcode: Opcode.Load,
+            flags,
+            arg: addr,
+            offset: Offset32.new(offset),
+        },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `store[ <flags>] <val>, <addr>[<offset>]` to `block` and returns its `Inst`.
+pub fn append_inst_store(
+    mut f: Function,
+    block: Block,
+    flags: MemFlags,
+    val: Value,
+    addr: Value,
+    offset: i32,
+) -> Inst {
+    let ty: Type = f.dfg.value_type(val)
+    append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.Store {
+            opcode: Opcode.Store,
+            flags,
+            args: [val, addr],
+            offset: Offset32.new(offset),
+        },
+        ty,
+    )
+}
+
+/// Appends `stack_load.<ty> <slot>[<offset>]` to `block` and returns its loaded `Value`.
+pub fn append_inst_stack_load(
+    mut f: Function,
+    block: Block,
+    ty: Type,
+    stack_slot: StackSlot,
+    offset: i32,
+) -> Value {
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.StackLoad {
+            opcode: Opcode.StackLoad,
+            stack_slot,
+            offset: Offset32.new(offset),
+        },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `stack_store <val>, <slot>[<offset>]` to `block` and returns its `Inst`.
+pub fn append_inst_stack_store(
+    mut f: Function,
+    block: Block,
+    val: Value,
+    stack_slot: StackSlot,
+    offset: i32,
+) -> Inst {
+    let ty: Type = f.dfg.value_type(val)
+    append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.StackStore {
+            opcode: Opcode.StackStore,
+            arg: val,
+            stack_slot,
+            offset: Offset32.new(offset),
+        },
+        ty,
+    )
+}
+
+/// Appends `stack_addr.<ty> <slot>[<offset>]` to `block` and returns the address `Value`.
+pub fn append_inst_stack_addr(
+    mut f: Function,
+    block: Block,
+    ty: Type,
+    stack_slot: StackSlot,
+    offset: i32,
+) -> Value {
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.StackLoad {
+            opcode: Opcode.StackAddr,
+            stack_slot,
+            offset: Offset32.new(offset),
+        },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `global_value.<ty> <gv>` to `block` and returns its result `Value`.
+pub fn append_inst_global_value(
+    mut f: Function,
+    block: Block,
+    ty: Type,
+    global_value: GlobalValue,
+) -> Value {
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.UnaryGlobalValue { opcode: Opcode.GlobalValue, global_value },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `call <func_ref>(<args...>)` to `block` and returns its `Inst`.
+pub fn append_inst_call(
+    mut f: Function,
+    block: Block,
+    func_ref: FuncRef,
+    args: [Value],
+) -> Inst {
+    let list: branelift_entity.EntityList<Value> =
+        branelift_entity.EntityList.from_slice<Value>(mut f.dfg.value_lists, args)
+    append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.Call { opcode: Opcode.Call, func_ref, args: list },
+        INVALID,
+    )
+}
+
+/// Appends `call_indirect <sig_ref>, <callee>(<args...>)` to `block` and returns its `Inst`.
+pub fn append_inst_call_indirect(
+    mut f: Function,
+    block: Block,
+    sig_ref: SigRef,
+    callee: Value,
+    args: [Value],
+) -> Inst {
+    let all_args: Vec<Value> = Vec.with_capacity<Value>(args.len + 1u64)
+    all_args.push(callee)
+    for i: u64 in 0..args.len {
+        all_args.push(args[i])
+    }
+    let list: branelift_entity.EntityList<Value> =
+        branelift_entity.EntityList.from_slice<Value>(mut f.dfg.value_lists, all_args.view_of())
+    append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.CallIndirect { opcode: Opcode.CallIndirect, sig_ref, args: list },
+        INVALID,
+    )
+}
+
+/// Appends `jump <target>(<args...>)` to `block` and returns its `Inst`.
+pub fn append_inst_jump(mut f: Function, block: Block, target: Block, args: [Value]) -> Inst {
+    let bc: BlockCall = f.dfg.block_call(target, args)
+    append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.Jump { opcode: Opcode.Jump, destination: bc },
+        INVALID,
+    )
+}
+
+/// Appends `brif <cond>, <then_block>(<then_args>), <else_block>(<else_args>)` to `block`.
+pub fn append_inst_brif(
+    mut f: Function,
+    block: Block,
+    cond: Value,
+    then_block: Block,
+    then_args: [Value],
+    else_block: Block,
+    else_args: [Value],
+) -> Inst {
+    let bc_then: BlockCall = f.dfg.block_call(then_block, then_args)
+    let bc_else: BlockCall = f.dfg.block_call(else_block, else_args)
+    append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.Brif { opcode: Opcode.Brif, arg: cond, blocks: [bc_then, bc_else] },
+        INVALID,
+    )
+}
+
+/// Appends `br_table <index>, <table_targets>` to `block` and returns its `Inst`.
+pub fn append_inst_br_table(
+    mut f: Function,
+    block: Block,
+    index: Value,
+    table: JumpTable,
+) -> Inst {
+    append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.BranchTable { opcode: Opcode.BrTable, arg: index, table },
+        INVALID,
+    )
+}
+
+/// Appends `return[ <values...>]` to `block` and returns its `Inst`.
+pub fn append_inst_return(mut f: Function, block: Block, values: [Value]) -> Inst {
+    let list: branelift_entity.EntityList<Value> =
+        branelift_entity.EntityList.from_slice<Value>(mut f.dfg.value_lists, values)
+    append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.MultiAry { opcode: Opcode.Return, args: list },
+        INVALID,
+    )
+}
+
+/// Appends `trap <code>` to `block` and returns its `Inst`.
+pub fn append_inst_trap(mut f: Function, block: Block, code: TrapCode) -> Inst {
+    append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.Trap { opcode: Opcode.Trap, code },
+        INVALID,
+    )
+}
+
+/// Appends `splat.<vec_ty> <scalar>` to `block` and returns its vector result `Value`.
+pub fn append_inst_splat(mut f: Function, block: Block, vec_ty: Type, scalar: Value) -> Value {
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.Unary { opcode: Opcode.Splat, arg: scalar },
+        vec_ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `shuffle <lhs>, <rhs>, <mask_imm>` to `block` and returns its vector result `Value`.
+pub fn append_inst_shuffle(
+    mut f: Function,
+    block: Block,
+    lhs: Value,
+    rhs: Value,
+    mask: Immediate,
+) -> Value {
+    let ty: Type = f.dfg.value_type(lhs)
+    let inst = append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.Shuffle { opcode: Opcode.Shuffle, args: [lhs, rhs], imm: mask },
+        ty,
+    )
+    f.dfg.first_result(inst)
+}
+
+/// Appends `nop` to `block` and returns its `Inst`.
+pub fn append_inst_nop(mut f: Function, block: Block) -> Inst {
+    append_inst_with_results(
+        mut f,
+        block,
+        InstructionData.Nullary { opcode: Opcode.Nop },
+        INVALID,
+    )
+}

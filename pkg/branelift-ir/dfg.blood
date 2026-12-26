@@ -1,0 +1,400 @@
+/// Data flow graph (`DataFlowGraph`), SSA value definitions (`ValueData`), and block metadata (`BlockData`).
+namespace branelift_ir
+
+/// Definition record for a single SSA `Value` in `DataFlowGraph.values`.
+@derive(Copy, Eq, Hash)
+pub enum ValueData {
+    Inst { ty: Type, num: u16, inst: Inst },
+    Param { ty: Type, num: u16, block: Block },
+    Alias { ty: Type, original: Value },
+    Union { ty: Type, x: Value, y: Value },
+}
+
+/// Returns the SSA `Type` carried by `vd`.
+@inline
+pub fn ValueData.ty(vd: ValueData) -> Type {
+    match vd {
+        .Inst { ty, .. } => ty,
+        .Param { ty, .. } => ty,
+        .Alias { ty, .. } => ty,
+        .Union { ty, .. } => ty,
+    }
+}
+
+/// Metadata for a basic block in `DataFlowGraph.blocks`.
+@derive(Copy, Eq, Hash)
+pub struct BlockData {
+    pub params: branelift_entity.EntityList<Value>
+    pub cold: bool
+}
+
+/// Creates an empty, non-cold `BlockData`.
+@inline
+pub fn BlockData.new() -> BlockData {
+    BlockData {
+        params: branelift_entity.EntityList.new<Value>(),
+        cold: false,
+    }
+}
+
+/// The Cranelift Data Flow Graph holding instructions, SSA values, basic blocks, block calls,
+/// pooled value lists, signatures, external functions, constants, and large immediates.
+pub struct DataFlowGraph {
+    pub insts: branelift_entity.PrimaryMap<Inst, InstructionData>
+    pub results: branelift_entity.SecondaryMap<Inst, branelift_entity.EntityList<Value>>
+    pub ctrl_typevars: branelift_entity.SecondaryMap<Inst, Type>
+    pub values: branelift_entity.PrimaryMap<Value, ValueData>
+    pub blocks: branelift_entity.PrimaryMap<Block, BlockData>
+    pub block_calls: branelift_entity.PrimaryMap<BlockCall, BlockCallData>
+    pub value_lists: branelift_entity.ListPool<Value>
+    pub signatures: branelift_entity.PrimaryMap<SigRef, Signature>
+    pub ext_funcs: branelift_entity.PrimaryMap<FuncRef, ExtFuncData>
+    pub constants: ConstantPool
+    pub immediates: branelift_entity.PrimaryMap<Immediate, ConstantData>
+}
+
+/// Creates a new empty `DataFlowGraph`.
+pub fn DataFlowGraph.new() -> DataFlowGraph {
+    DataFlowGraph {
+        insts: branelift_entity.PrimaryMap.new<Inst, InstructionData>(),
+        results: branelift_entity.SecondaryMap.new<Inst, branelift_entity.EntityList<Value>>(
+            branelift_entity.EntityList.new<Value>(),
+        ),
+        ctrl_typevars: branelift_entity.SecondaryMap.new<Inst, Type>(INVALID),
+        values: branelift_entity.PrimaryMap.new<Value, ValueData>(),
+        blocks: branelift_entity.PrimaryMap.new<Block, BlockData>(),
+        block_calls: branelift_entity.PrimaryMap.new<BlockCall, BlockCallData>(),
+        value_lists: branelift_entity.ListPool.new<Value>(),
+        signatures: branelift_entity.PrimaryMap.new<SigRef, Signature>(),
+        ext_funcs: branelift_entity.PrimaryMap.new<FuncRef, ExtFuncData>(),
+        constants: ConstantPool.new(),
+        immediates: branelift_entity.PrimaryMap.new<Immediate, ConstantData>(),
+    }
+}
+
+/// Clears all tables in `dfg`, retaining allocated capacity for reuse.
+pub fn DataFlowGraph.clear(mut dfg: DataFlowGraph) {
+    dfg.insts.clear()
+    dfg.results.clear()
+    dfg.ctrl_typevars.clear()
+    dfg.values.clear()
+    dfg.blocks.clear()
+    dfg.block_calls.clear()
+    dfg.value_lists.clear()
+    dfg.signatures.clear()
+    dfg.ext_funcs.clear()
+    dfg.constants.clear()
+    dfg.immediates.clear()
+}
+
+/// Allocates a new basic block in `dfg` (not yet inserted into `Layout`).
+pub fn DataFlowGraph.create_block(mut dfg: DataFlowGraph) -> Block {
+    dfg.blocks.push(BlockData.new())
+}
+
+/// Marks `block` as cold (`cold = true`) or hot (`cold = false`) in `dfg`.
+pub fn DataFlowGraph.set_block_cold(mut dfg: DataFlowGraph, block: Block, cold: bool) {
+    dfg.blocks.update(block) { mut bd =>
+        bd.cold = cold
+    }
+}
+
+/// Returns `true` if `block` is marked cold in `dfg`.
+@inline
+pub fn DataFlowGraph.is_block_cold(dfg: DataFlowGraph, block: Block) -> bool {
+    dfg.blocks.at(block).cold
+}
+
+/// Appends a new SSA parameter of type `ty` to `block`, returning the new `Value`.
+pub fn DataFlowGraph.append_block_param(mut dfg: DataFlowGraph, block: Block, ty: Type) -> Value {
+    let cur_params: branelift_entity.EntityList<Value> = dfg.blocks.at(block).params
+    let num: u16 = cur_params.len(dfg.value_lists).to_u16()
+    let val: Value = dfg.values.push(ValueData.Param { ty, num, block })
+    cur_params.push(move val, mut dfg.value_lists)
+    dfg.blocks.update(block) { mut bd =>
+        bd.params = cur_params
+    }
+    val
+}
+
+/// Borrows the slice of SSA parameters of `block` with zero allocations.
+@inline
+pub fn DataFlowGraph.block_params(dfg: DataFlowGraph, block: Block) -> [Value] from { dfg } {
+    let list: branelift_entity.EntityList<Value> = dfg.blocks.at(block).params
+    list.as_slice(dfg.value_lists)
+}
+
+/// Allocates a `BlockCall` bundling target `block` and argument slice `args`.
+pub fn DataFlowGraph.block_call(mut dfg: DataFlowGraph, block: Block, args: [Value]) -> BlockCall {
+    let list: branelift_entity.EntityList<Value> =
+        branelift_entity.EntityList.from_slice<Value>(mut dfg.value_lists, args)
+    dfg.block_calls.push(BlockCallData { block, args: list })
+}
+
+/// Returns the destination `Block` of `bc`.
+@inline
+pub fn DataFlowGraph.block_call_target(dfg: DataFlowGraph, bc: BlockCall) -> Block {
+    dfg.block_calls.at(bc).block
+}
+
+/// Borrows the argument values passed by `bc` with zero allocations.
+@inline
+pub fn DataFlowGraph.block_call_args(dfg: DataFlowGraph, bc: BlockCall) -> [Value] from { dfg } {
+    let list: branelift_entity.EntityList<Value> = dfg.block_calls.at(bc).args
+    list.as_slice(dfg.value_lists)
+}
+
+/// Inserts a new instruction into `dfg.insts` without creating result values yet.
+pub fn DataFlowGraph.create_inst(mut dfg: DataFlowGraph, data: InstructionData) -> Inst {
+    let inst: Inst = dfg.insts.push(move data)
+    dfg.results.set(inst, branelift_entity.EntityList.new<Value>())
+    dfg.ctrl_typevars.set(inst, INVALID)
+    inst
+}
+
+/// Attaches explicit result types `tys` to `inst` and records `ctrl_typevar`.
+pub fn DataFlowGraph.create_inst_results_with_types(
+    mut dfg: DataFlowGraph,
+    inst: Inst,
+    ctrl_typevar: Type,
+    tys: [Type],
+) -> u64 {
+    dfg.ctrl_typevars.set(inst, ctrl_typevar)
+    let list: branelift_entity.EntityList<Value> = branelift_entity.EntityList.new<Value>()
+    for i: u64 in 0..tys.len {
+        let v: Value = dfg.values.push(ValueData.Inst {
+            ty: tys[i],
+            num: i.to_u16(),
+            inst,
+        })
+        list.push(move v, mut dfg.value_lists)
+    }
+    dfg.results.set(inst, list)
+    tys.len
+}
+
+/// Computes the result type for a SIMD widening/narrowing op given `ctrl_ty`.
+priv fn compute_single_result_type(op: Opcode, ctrl_ty: Type) -> Type {
+    match op {
+        .F32const => F32,
+        .F64const => F64,
+        .Vconst | .Shuffle | .Swizzle => {
+            if ctrl_ty.is_invalid() { I8X16 } else { ctrl_ty }
+        }
+        .Icmp | .IcmpImm | .Fcmp => ctrl_ty.as_truthy(),
+        .VanyTrue | .VallTrue => I8,
+        .VhighBits => {
+            if ctrl_ty.lane_count() <= 8u32 {
+                I8
+            } else if ctrl_ty.lane_count() <= 16u32 {
+                I16
+            } else {
+                I32
+            }
+        }
+        .Extractlane => ctrl_ty.lane_type(),
+        .Iconcat => ctrl_ty.double_width() ?? ctrl_ty,
+        .Snarrow | .Unarrow => {
+            let half = ctrl_ty.lane_type().half_width() ?? ctrl_ty.lane_type()
+            half.by(ctrl_ty.lane_count() * 2u32) ?? ctrl_ty
+        }
+        .SwidenLow | .SwidenHigh | .UwidenLow | .UwidenHigh => {
+            let dbl = ctrl_ty.lane_type().double_width() ?? ctrl_ty.lane_type()
+            let half_lanes: u32 = ctrl_ty.lane_count() / 2u32
+            if half_lanes <= 1u32 {
+                dbl
+            } else {
+                dbl.by(half_lanes) ?? ctrl_ty
+            }
+        }
+        _ => ctrl_ty,
+    }
+}
+
+/// Creates result values for `inst` using its opcode and `ctrl_typevar`, returning the number of
+/// results created.
+pub fn DataFlowGraph.create_inst_results(
+    mut dfg: DataFlowGraph,
+    inst: Inst,
+    ctrl_typevar: Type,
+) -> u64 {
+    let data = dfg.insts.at(inst).to_owned()
+    let op: Opcode = data.opcode()
+    match data {
+        .Call { func_ref, .. } => {
+            let sig_ref: SigRef = dfg.ext_funcs.at(func_ref).signature
+            let ret_count: u64 = dfg.signatures.at(sig_ref).returns.len()
+            let tys: Vec<Type> = Vec.with_capacity<Type>(ret_count)
+            let rets: [AbiParam] = dfg.signatures.at(sig_ref).returns.view_of()
+            for i: u64 in 0..rets.len {
+                tys.push(rets[i].value_type)
+            }
+            return dfg.create_inst_results_with_types(inst, ctrl_typevar, tys.view_of())
+        }
+        .CallIndirect { sig_ref, .. } => {
+            let ret_count: u64 = dfg.signatures.at(sig_ref).returns.len()
+            let tys: Vec<Type> = Vec.with_capacity<Type>(ret_count)
+            let rets: [AbiParam] = dfg.signatures.at(sig_ref).returns.view_of()
+            for i: u64 in 0..rets.len {
+                tys.push(rets[i].value_type)
+            }
+            return dfg.create_inst_results_with_types(inst, ctrl_typevar, tys.view_of())
+        }
+        _ => {}
+    }
+
+    let n: u32 = op.fixed_result_count()
+    if n == 0u32 {
+        dfg.ctrl_typevars.set(inst, ctrl_typevar)
+        dfg.results.set(inst, branelift_entity.EntityList.new<Value>())
+        return 0u64
+    }
+    if n == 2u32 {
+        if op == Opcode.Isplit {
+            let half: Type = ctrl_typevar.half_width() ?? ctrl_typevar
+            return dfg.create_inst_results_with_types(inst, ctrl_typevar, [half, half])
+        }
+        return dfg.create_inst_results_with_types(inst, ctrl_typevar, [ctrl_typevar, I8])
+    }
+    let rty: Type = compute_single_result_type(op, ctrl_typevar)
+    dfg.create_inst_results_with_types(inst, ctrl_typevar, [rty])
+}
+
+/// Borrows the slice of SSA result values produced by `inst` with zero allocations.
+@inline
+pub fn DataFlowGraph.inst_results(dfg: DataFlowGraph, inst: Inst) -> [Value] from { dfg } {
+    let list = dfg.results.get_view(inst)
+    list.as_slice(dfg.value_lists)
+}
+
+/// Returns the first SSA result value of `inst`; traps if `inst` produces no results.
+@inline
+pub fn DataFlowGraph.first_result(dfg: DataFlowGraph, inst: Inst) -> Value {
+    let list = dfg.results.get_view(inst)
+    let .Some(v) = list.first(dfg.value_lists) else {
+        assert false
+        return Value.from_u32(0u32)
+    }
+    v
+}
+
+/// Returns the `Type` of SSA value `v`.
+@inline
+pub fn DataFlowGraph.value_type(dfg: DataFlowGraph, v: Value) -> Type {
+    dfg.values.at(v).ty()
+}
+
+/// Returns the `ValueData` definition of `v` (resolving aliases first).
+pub fn DataFlowGraph.value_def(dfg: DataFlowGraph, v: Value) -> ValueData {
+    let resolved: Value = dfg.resolve_aliases(v)
+    dfg.values.at(resolved)
+}
+
+/// Follows any `ValueData.Alias` chain starting at `v` and returns the canonical target `Value`.
+pub fn DataFlowGraph.resolve_aliases(dfg: DataFlowGraph, v: Value) -> Value {
+    let cur: Value = v
+    while true {
+        match dfg.values.at(cur) {
+            .Alias { original, .. } => { cur = original }
+            _ => { return cur }
+        }
+    }
+    cur
+}
+
+/// Returns the immediate alias target if `v` is directly an `Alias`, else `.None`.
+@inline
+pub fn DataFlowGraph.value_alias_dest(dfg: DataFlowGraph, v: Value) -> Option<Value> {
+    match dfg.values.at(v) {
+        .Alias { original, .. } => .Some(original),
+        _ => .None,
+    }
+}
+
+/// Rewrites `value` into an alias of `original` (must have matching type and not alias itself).
+pub fn DataFlowGraph.change_to_alias(mut dfg: DataFlowGraph, value: Value, original: Value) {
+    let ty: Type = dfg.value_type(value)
+    assert ty == dfg.value_type(original)
+    assert dfg.resolve_aliases(original) != value
+    dfg.values.set(value, ValueData.Alias { ty, original })
+}
+
+/// Creates an e-graph union value combining `x` and `y` (both must have the same `Type`).
+pub fn DataFlowGraph.create_union(mut dfg: DataFlowGraph, x: Value, y: Value) -> Value {
+    let ty: Type = dfg.value_type(x)
+    assert ty == dfg.value_type(y)
+    dfg.values.push(ValueData.Union { ty, x, y })
+}
+
+/// Replaces the `InstructionData` stored at `inst` in place.
+@inline
+pub fn DataFlowGraph.replace_inst(mut dfg: DataFlowGraph, inst: Inst, data: InstructionData) {
+    dfg.insts.set(inst, move data)
+}
+
+/// Returns the controlling type variable of `inst` (or `INVALID` if non-polymorphic).
+@inline
+pub fn DataFlowGraph.ctrl_typevar(dfg: DataFlowGraph, inst: Inst) -> Type {
+    dfg.ctrl_typevars.get_view(inst)
+}
+
+/// Imports a function `Signature` into `dfg.signatures`, returning its `SigRef`.
+@inline
+pub fn DataFlowGraph.import_signature(mut dfg: DataFlowGraph, move sig: Signature) -> SigRef {
+    dfg.signatures.push(move sig)
+}
+
+/// Imports an external function into `dfg.ext_funcs`, returning its `FuncRef`.
+@inline
+pub fn DataFlowGraph.import_function(mut dfg: DataFlowGraph, move data: ExtFuncData) -> FuncRef {
+    dfg.ext_funcs.push(move data)
+}
+
+/// Inserts a constant payload into `dfg.constants` (deduplicated).
+@inline
+pub fn DataFlowGraph.insert_constant(mut dfg: DataFlowGraph, move data: ConstantData) -> Constant {
+    dfg.constants.insert(move data)
+}
+
+/// Inserts a large immediate payload (e.g. a 16-byte shuffle mask) into `dfg.immediates`.
+@inline
+pub fn DataFlowGraph.insert_immediate(
+    mut dfg: DataFlowGraph,
+    move data: ConstantData,
+) -> Immediate {
+    dfg.immediates.push(move data)
+}
+
+/// Returns a `Vec<Value>` of all direct SSA value operands of `inst`.
+pub fn DataFlowGraph.inst_args(dfg: DataFlowGraph, inst: Inst) -> Vec<Value> {
+    let data = dfg.insts.at(inst)
+    data.arguments(dfg.value_lists)
+}
+
+/// Visits every direct SSA value operand of `inst` without allocating.
+pub fn DataFlowGraph.for_each_inst_arg(
+    dfg: DataFlowGraph,
+    inst: Inst,
+    f: |Value| -> () fails E,
+) fails E {
+    let data = dfg.insts.at(inst)
+    data.for_each_value(dfg.value_lists, f)?
+}
+
+/// Returns the number of instructions allocated in `dfg`.
+@inline
+pub fn DataFlowGraph.num_insts(dfg: DataFlowGraph) -> u64 {
+    dfg.insts.len()
+}
+
+/// Returns the number of basic blocks allocated in `dfg`.
+@inline
+pub fn DataFlowGraph.num_blocks(dfg: DataFlowGraph) -> u64 {
+    dfg.blocks.len()
+}
+
+/// Returns the number of SSA values allocated in `dfg`.
+@inline
+pub fn DataFlowGraph.num_values(dfg: DataFlowGraph) -> u64 {
+    dfg.values.len()
+}

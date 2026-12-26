@@ -1,0 +1,452 @@
+/// Doubly-linked basic block and per-block instruction layout (`Layout`).
+namespace branelift_ir
+
+/// Linked-list node for a single basic block in `Layout`.
+@derive(Copy, Eq, Hash)
+pub struct BlockNode {
+    pub prev: branelift_entity.PackedOption<Block>
+    pub next: branelift_entity.PackedOption<Block>
+    pub first_inst: branelift_entity.PackedOption<Inst>
+    pub last_inst: branelift_entity.PackedOption<Inst>
+    pub cold: bool
+}
+
+/// Creates an empty, unlinked `BlockNode`.
+@inline
+priv fn empty_block_node() -> BlockNode {
+    BlockNode {
+        prev: branelift_entity.PackedOption.none<Block>(),
+        next: branelift_entity.PackedOption.none<Block>(),
+        first_inst: branelift_entity.PackedOption.none<Inst>(),
+        last_inst: branelift_entity.PackedOption.none<Inst>(),
+        cold: false,
+    }
+}
+
+/// Linked-list node for a single instruction in `Layout`.
+@derive(Copy, Eq, Hash)
+pub struct InstNode {
+    pub block: branelift_entity.PackedOption<Block>
+    pub prev: branelift_entity.PackedOption<Inst>
+    pub next: branelift_entity.PackedOption<Inst>
+}
+
+/// Creates an empty, unlinked `InstNode`.
+@inline
+priv fn empty_inst_node() -> InstNode {
+    InstNode {
+        block: branelift_entity.PackedOption.none<Block>(),
+        prev: branelift_entity.PackedOption.none<Inst>(),
+        next: branelift_entity.PackedOption.none<Inst>(),
+    }
+}
+
+/// Determines the exact linear order of basic blocks in a function and the exact order of
+/// instructions inside each basic block using O(1) doubly-linked lists.
+@derive(Eq)
+pub struct Layout {
+    priv blocks: branelift_entity.SecondaryMap<Block, BlockNode>
+    priv insts: branelift_entity.SecondaryMap<Inst, InstNode>
+    priv first_block: branelift_entity.PackedOption<Block>
+    priv last_block: branelift_entity.PackedOption<Block>
+}
+
+/// Creates a new empty `Layout`.
+pub fn Layout.new() -> Layout {
+    Layout {
+        blocks: branelift_entity.SecondaryMap.new<Block, BlockNode>(empty_block_node()),
+        insts: branelift_entity.SecondaryMap.new<Inst, InstNode>(empty_inst_node()),
+        first_block: branelift_entity.PackedOption.none<Block>(),
+        last_block: branelift_entity.PackedOption.none<Block>(),
+    }
+}
+
+/// Clears all blocks and instructions from `layout`, retaining backing capacity.
+pub fn Layout.clear(mut layout: Layout) {
+    layout.blocks.clear()
+    layout.insts.clear()
+    layout.first_block = branelift_entity.PackedOption.none<Block>()
+    layout.last_block = branelift_entity.PackedOption.none<Block>()
+}
+
+/// Returns `true` if `block` is currently linked into `layout`.
+@inline
+pub fn Layout.is_block_inserted(layout: Layout, block: Block) -> bool {
+    if layout.first_block.expand() is .Some(fb) && fb == block {
+        return true
+    }
+    let node = layout.blocks.get_view(block)
+    node.prev.is_some()
+}
+
+/// Returns the first (entry) block in `layout`, or `.None` if empty.
+@inline
+pub fn Layout.entry_block(layout: Layout) -> Option<Block> {
+    layout.first_block.expand()
+}
+
+/// Returns the last block in `layout`, or `.None` if empty.
+@inline
+pub fn Layout.last_block(layout: Layout) -> Option<Block> {
+    layout.last_block.expand()
+}
+
+/// Returns the block immediately following `block`, or `.None`.
+@inline
+pub fn Layout.next_block(layout: Layout, block: Block) -> Option<Block> {
+    let node = layout.blocks.get_view(block)
+    node.next.expand()
+}
+
+/// Returns the block immediately preceding `block`, or `.None`.
+@inline
+pub fn Layout.prev_block(layout: Layout, block: Block) -> Option<Block> {
+    let node = layout.blocks.get_view(block)
+    node.prev.expand()
+}
+
+/// Marks `block` as cold in `layout`.
+pub fn Layout.set_cold(mut layout: Layout, block: Block) {
+    let node: BlockNode = layout.blocks.get_cloned(block)
+    layout.blocks.set(block, BlockNode { cold: true, ..node })
+}
+
+/// Returns `true` if `block` is marked cold in `layout`.
+@inline
+pub fn Layout.is_cold(layout: Layout, block: Block) -> bool {
+    let node = layout.blocks.get_view(block)
+    node.cold
+}
+
+/// Appends `block` to the end of `layout`. Traps if `block` is already inserted.
+pub fn Layout.append_block(mut layout: Layout, block: Block) {
+    assert !layout.is_block_inserted(block)
+    let cur: BlockNode = layout.blocks.get_cloned(block)
+    assert cur.first_inst.is_none() && cur.last_inst.is_none()
+    let prev_last: branelift_entity.PackedOption<Block> = layout.last_block
+    layout.blocks.set(block, BlockNode {
+        prev: prev_last,
+        next: branelift_entity.PackedOption.none<Block>(),
+        ..cur
+    })
+    match prev_last.expand() {
+        .Some(last) => {
+            let ln: BlockNode = layout.blocks.get_cloned(last)
+            layout.blocks.set(last, BlockNode {
+                next: branelift_entity.PackedOption.from<Block>(block),
+                ..ln
+            })
+        }
+        .None => {
+            layout.first_block = branelift_entity.PackedOption.from<Block>(block)
+        }
+    }
+    layout.last_block = branelift_entity.PackedOption.from<Block>(block)
+}
+
+/// Inserts `block` immediately before the already-inserted block `before`.
+pub fn Layout.insert_block(mut layout: Layout, block: Block, before: Block) {
+    assert !layout.is_block_inserted(block)
+    assert layout.is_block_inserted(before)
+    let before_node: BlockNode = layout.blocks.get_cloned(before)
+    let after: branelift_entity.PackedOption<Block> = before_node.prev
+    let cur: BlockNode = layout.blocks.get_cloned(block)
+    layout.blocks.set(block, BlockNode {
+        prev: after,
+        next: branelift_entity.PackedOption.from<Block>(before),
+        ..cur
+    })
+    layout.blocks.set(before, BlockNode {
+        prev: branelift_entity.PackedOption.from<Block>(block),
+        ..before_node
+    })
+    match after.expand() {
+        .None => {
+            layout.first_block = branelift_entity.PackedOption.from<Block>(block)
+        }
+        .Some(a) => {
+            let an: BlockNode = layout.blocks.get_cloned(a)
+            layout.blocks.set(a, BlockNode {
+                next: branelift_entity.PackedOption.from<Block>(block),
+                ..an
+            })
+        }
+    }
+}
+
+/// Inserts `block` immediately after the already-inserted block `after`.
+pub fn Layout.insert_block_after(mut layout: Layout, block: Block, after: Block) {
+    assert !layout.is_block_inserted(block)
+    assert layout.is_block_inserted(after)
+    let after_node: BlockNode = layout.blocks.get_cloned(after)
+    let before: branelift_entity.PackedOption<Block> = after_node.next
+    let cur: BlockNode = layout.blocks.get_cloned(block)
+    layout.blocks.set(block, BlockNode {
+        prev: branelift_entity.PackedOption.from<Block>(after),
+        next: before,
+        ..cur
+    })
+    layout.blocks.set(after, BlockNode {
+        next: branelift_entity.PackedOption.from<Block>(block),
+        ..after_node
+    })
+    match before.expand() {
+        .None => {
+            layout.last_block = branelift_entity.PackedOption.from<Block>(block)
+        }
+        .Some(b) => {
+            let bn: BlockNode = layout.blocks.get_cloned(b)
+            layout.blocks.set(b, BlockNode {
+                prev: branelift_entity.PackedOption.from<Block>(block),
+                ..bn
+            })
+        }
+    }
+}
+
+/// Removes an empty `block` from `layout`. Traps if `block` is not inserted or non-empty.
+pub fn Layout.remove_block(mut layout: Layout, block: Block) {
+    assert layout.is_block_inserted(block)
+    let node: BlockNode = layout.blocks.get_cloned(block)
+    assert node.first_inst.is_none()
+    let prev: branelift_entity.PackedOption<Block> = node.prev
+    let next: branelift_entity.PackedOption<Block> = node.next
+    layout.blocks.set(block, BlockNode {
+        prev: branelift_entity.PackedOption.none<Block>(),
+        next: branelift_entity.PackedOption.none<Block>(),
+        ..node
+    })
+    match prev.expand() {
+        .None => { layout.first_block = next }
+        .Some(p) => {
+            let pn: BlockNode = layout.blocks.get_cloned(p)
+            layout.blocks.set(p, BlockNode { next, ..pn })
+        }
+    }
+    match next.expand() {
+        .None => { layout.last_block = prev }
+        .Some(n) => {
+            let nn: BlockNode = layout.blocks.get_cloned(n)
+            layout.blocks.set(n, BlockNode { prev, ..nn })
+        }
+    }
+}
+
+/// Returns `true` if `inst` is currently inserted into some block in `layout`.
+@inline
+pub fn Layout.is_inst_inserted(layout: Layout, inst: Inst) -> bool {
+    let node = layout.insts.get_view(inst)
+    node.block.is_some()
+}
+
+/// Returns the `Block` containing `inst`, or `.None` if `inst` is not in `layout`.
+@inline
+pub fn Layout.inst_block(layout: Layout, inst: Inst) -> Option<Block> {
+    let node = layout.insts.get_view(inst)
+    node.block.expand()
+}
+
+/// Returns the first instruction in `block`, or `.None` if `block` is empty.
+@inline
+pub fn Layout.first_inst(layout: Layout, block: Block) -> Option<Inst> {
+    let node = layout.blocks.get_view(block)
+    node.first_inst.expand()
+}
+
+/// Returns the last instruction in `block`, or `.None` if `block` is empty.
+@inline
+pub fn Layout.last_inst(layout: Layout, block: Block) -> Option<Inst> {
+    let node = layout.blocks.get_view(block)
+    node.last_inst.expand()
+}
+
+/// Returns the instruction immediately following `inst` in its block, or `.None`.
+@inline
+pub fn Layout.next_inst(layout: Layout, inst: Inst) -> Option<Inst> {
+    let node = layout.insts.get_view(inst)
+    node.next.expand()
+}
+
+/// Returns the instruction immediately preceding `inst` in its block, or `.None`.
+@inline
+pub fn Layout.prev_inst(layout: Layout, inst: Inst) -> Option<Inst> {
+    let node = layout.insts.get_view(inst)
+    node.prev.expand()
+}
+
+/// Appends `inst` to the end of `block`.
+pub fn Layout.append_inst(mut layout: Layout, inst: Inst, block: Block) {
+    assert !layout.is_inst_inserted(inst)
+    assert layout.is_block_inserted(block)
+    let bnode: BlockNode = layout.blocks.get_cloned(block)
+    let prev_last: branelift_entity.PackedOption<Inst> = bnode.last_inst
+    layout.insts.set(inst, InstNode {
+        block: branelift_entity.PackedOption.from<Block>(block),
+        prev: prev_last,
+        next: branelift_entity.PackedOption.none<Inst>(),
+    })
+    match prev_last.expand() {
+        .None => {
+            layout.blocks.set(block, BlockNode {
+                first_inst: branelift_entity.PackedOption.from<Inst>(inst),
+                last_inst: branelift_entity.PackedOption.from<Inst>(inst),
+                ..bnode
+            })
+        }
+        .Some(last) => {
+            let ln: InstNode = layout.insts.get_cloned(last)
+            layout.insts.set(last, InstNode {
+                next: branelift_entity.PackedOption.from<Inst>(inst),
+                ..ln
+            })
+            layout.blocks.set(block, BlockNode {
+                last_inst: branelift_entity.PackedOption.from<Inst>(inst),
+                ..bnode
+            })
+        }
+    }
+}
+
+/// Prepends `inst` to the start of `block`.
+pub fn Layout.prepend_inst(mut layout: Layout, inst: Inst, block: Block) {
+    assert !layout.is_inst_inserted(inst)
+    assert layout.is_block_inserted(block)
+    let bnode: BlockNode = layout.blocks.get_cloned(block)
+    let prev_first: branelift_entity.PackedOption<Inst> = bnode.first_inst
+    layout.insts.set(inst, InstNode {
+        block: branelift_entity.PackedOption.from<Block>(block),
+        prev: branelift_entity.PackedOption.none<Inst>(),
+        next: prev_first,
+    })
+    match prev_first.expand() {
+        .None => {
+            layout.blocks.set(block, BlockNode {
+                first_inst: branelift_entity.PackedOption.from<Inst>(inst),
+                last_inst: branelift_entity.PackedOption.from<Inst>(inst),
+                ..bnode
+            })
+        }
+        .Some(first) => {
+            let fn_node: InstNode = layout.insts.get_cloned(first)
+            layout.insts.set(first, InstNode {
+                prev: branelift_entity.PackedOption.from<Inst>(inst),
+                ..fn_node
+            })
+            layout.blocks.set(block, BlockNode {
+                first_inst: branelift_entity.PackedOption.from<Inst>(inst),
+                ..bnode
+            })
+        }
+    }
+}
+
+/// Inserts `inst` immediately before the already-inserted instruction `before`.
+pub fn Layout.insert_inst(mut layout: Layout, inst: Inst, before: Inst) {
+    assert !layout.is_inst_inserted(inst)
+    let .Some(block) = layout.inst_block(before) else {
+        assert false
+        return
+    }
+    let before_node: InstNode = layout.insts.get_cloned(before)
+    let after: branelift_entity.PackedOption<Inst> = before_node.prev
+    layout.insts.set(inst, InstNode {
+        block: branelift_entity.PackedOption.from<Block>(block),
+        prev: after,
+        next: branelift_entity.PackedOption.from<Inst>(before),
+    })
+    layout.insts.set(before, InstNode {
+        prev: branelift_entity.PackedOption.from<Inst>(inst),
+        ..before_node
+    })
+    match after.expand() {
+        .None => {
+            let bnode: BlockNode = layout.blocks.get_cloned(block)
+            layout.blocks.set(block, BlockNode {
+                first_inst: branelift_entity.PackedOption.from<Inst>(inst),
+                ..bnode
+            })
+        }
+        .Some(a) => {
+            let an: InstNode = layout.insts.get_cloned(a)
+            layout.insts.set(a, InstNode {
+                next: branelift_entity.PackedOption.from<Inst>(inst),
+                ..an
+            })
+        }
+    }
+}
+
+/// Removes `inst` from its containing block in `layout`.
+pub fn Layout.remove_inst(mut layout: Layout, inst: Inst) {
+    let .Some(block) = layout.inst_block(inst) else {
+        assert false
+        return
+    }
+    let node: InstNode = layout.insts.get_cloned(inst)
+    let prev: branelift_entity.PackedOption<Inst> = node.prev
+    let next: branelift_entity.PackedOption<Inst> = node.next
+    layout.insts.set(inst, empty_inst_node())
+    match prev.expand() {
+        .None => {
+            let bnode: BlockNode = layout.blocks.get_cloned(block)
+            layout.blocks.set(block, BlockNode { first_inst: next, ..bnode })
+        }
+        .Some(p) => {
+            let pn: InstNode = layout.insts.get_cloned(p)
+            layout.insts.set(p, InstNode { next, ..pn })
+        }
+    }
+    match next.expand() {
+        .None => {
+            let bnode: BlockNode = layout.blocks.get_cloned(block)
+            layout.blocks.set(block, BlockNode { last_inst: prev, ..bnode })
+        }
+        .Some(n) => {
+            let nn: InstNode = layout.insts.get_cloned(n)
+            layout.insts.set(n, InstNode { prev, ..nn })
+        }
+    }
+}
+
+/// Visits every block in `layout` in layout order.
+pub fn Layout.for_each_block(
+    layout: Layout,
+    f: |Block| -> () fails E,
+) fails E {
+    let cur: Option<Block> = layout.first_block.expand()
+    while cur is .Some(b) {
+        f(b)?
+        cur = layout.next_block(b)
+    }
+}
+
+/// Visits every instruction in `block` in layout order.
+pub fn Layout.for_each_inst(
+    layout: Layout,
+    block: Block,
+    f: |Inst| -> () fails E,
+) fails E {
+    let cur: Option<Inst> = layout.first_inst(block)
+    while cur is .Some(i) {
+        f(i)?
+        cur = layout.next_inst(i)
+    }
+}
+
+/// Collects all blocks in `layout` in layout order into a `Vec<Block>`.
+pub fn Layout.blocks_vec(layout: Layout) -> Vec<Block> {
+    let out: Vec<Block> = Vec.new<Block>()
+    layout.for_each_block { b =>
+        out.push(b)
+    }
+    out
+}
+
+/// Collects all instructions in `block` in layout order into a `Vec<Inst>`.
+pub fn Layout.block_insts_vec(layout: Layout, block: Block) -> Vec<Inst> {
+    let out: Vec<Inst> = Vec.new<Inst>()
+    layout.for_each_inst(block) { i =>
+        out.push(i)
+    }
+    out
+}

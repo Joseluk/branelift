@@ -1,0 +1,180 @@
+/// Compiler optimization flags (`Flags`, `OptLevel`) and target triple descriptors (`TargetTriple`).
+namespace branelift_ir
+
+/// Code generation optimization level.
+@derive(Copy, Eq, Ord, Hash)
+pub enum OptLevel {
+    None,
+    Speed,
+    SpeedAndSize,
+}
+
+/// Returns the Cranelift setting string for `lvl`.
+pub fn OptLevel.name(lvl: OptLevel) -> str {
+    match lvl {
+        .None => "none",
+        .Speed => "speed",
+        .SpeedAndSize => "speed_and_size",
+    }
+}
+
+impl Show for OptLevel {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+/// Target CPU architecture.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Arch {
+    X86_64,
+    Aarch64,
+    Riscv64,
+    Wasm32,
+    Wasm64,
+    S390x,
+}
+
+/// Returns the canonical triple architecture name.
+pub fn Arch.name(a: Arch) -> str {
+    match a {
+        .X86_64 => "x86_64",
+        .Aarch64 => "aarch64",
+        .Riscv64 => "riscv64",
+        .Wasm32 => "wasm32",
+        .Wasm64 => "wasm64",
+        .S390x => "s390x",
+    }
+}
+
+impl Show for Arch {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+/// Target operating system.
+@derive(Copy, Eq, Ord, Hash)
+pub enum OperatingSystem {
+    Linux,
+    MacOS,
+    Windows,
+    Wasi,
+    Unknown,
+}
+
+/// Returns the canonical triple OS name.
+pub fn OperatingSystem.name(os: OperatingSystem) -> str {
+    match os {
+        .Linux => "linux",
+        .MacOS => "macos",
+        .Windows => "windows",
+        .Wasi => "wasi",
+        .Unknown => "unknown",
+    }
+}
+
+impl Show for OperatingSystem {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+/// Target platform triple pairing architecture and operating system.
+@derive(Copy, Eq, Ord, Hash)
+pub struct TargetTriple {
+    pub arch: Arch
+    pub os: OperatingSystem
+}
+
+/// Creates a `TargetTriple` for `(arch, os)`.
+@inline
+pub fn TargetTriple.new(arch: Arch, os: OperatingSystem) -> TargetTriple {
+    TargetTriple { arch, os }
+}
+
+/// Returns the pointer integer `Type` (`I32` or `I64`) for `triple`.
+@inline
+pub fn TargetTriple.pointer_type(triple: TargetTriple) -> Type {
+    match triple.arch {
+        .Wasm32 => I32,
+        .X86_64 | .Aarch64 | .Riscv64 | .Wasm64 | .S390x => I64,
+    }
+}
+
+/// Returns the default platform calling convention for `triple`.
+@inline
+pub fn TargetTriple.default_call_conv(triple: TargetTriple) -> CallConv {
+    match triple.os {
+        .Windows => CallConv.WindowsFastcall,
+        .MacOS => {
+            if triple.arch == Arch.Aarch64 {
+                CallConv.AppleAarch64
+            } else {
+                CallConv.SystemV
+            }
+        }
+        .Linux | .Wasi | .Unknown => CallConv.SystemV,
+    }
+}
+
+/// Shared Cranelift compilation settings flags.
+@derive(Copy, Eq, Hash)
+pub struct Flags {
+    pub opt_level: OptLevel
+    pub enable_verifier: bool
+    pub enable_simd: bool
+    pub enable_probestack: bool
+    pub preserve_frame_pointers: bool
+    pub is_pic: bool
+    pub enable_alias_analysis: bool
+    pub enable_heap_access_spectre_mitigation: bool
+    pub enable_table_access_spectre_mitigation: bool
+    pub unwind_info: bool
+}
+
+/// Returns Cranelift's default compilation `Flags`.
+pub fn Flags.default() -> Flags {
+    Flags {
+        opt_level: OptLevel.None,
+        enable_verifier: true,
+        enable_simd: true,
+        enable_probestack: true,
+        preserve_frame_pointers: false,
+        is_pic: false,
+        enable_alias_analysis: true,
+        enable_heap_access_spectre_mitigation: true,
+        enable_table_access_spectre_mitigation: true,
+        unwind_info: true,
+    }
+}
+
+/// Returns a copy of `flags` with `opt_level` set to `lvl`.
+@inline
+pub fn Flags.with_opt_level(flags: Flags, lvl: OptLevel) -> Flags {
+    Flags { opt_level: lvl, ..flags }
+}
+
+/// Returns a copy of `flags` with `enable_verifier` set to `enabled`.
+@inline
+pub fn Flags.with_verifier(flags: Flags, enabled: bool) -> Flags {
+    Flags { enable_verifier: enabled, ..flags }
+}
+
+/// Returns a copy of `flags` with `is_pic` set to `enabled`.
+@inline
+pub fn Flags.with_pic(flags: Flags, enabled: bool) -> Flags {
+    Flags { is_pic: enabled, ..flags }
+}
+
+/// Returns a copy of `flags` with `preserve_frame_pointers` set to `enabled`.
+@inline
+pub fn Flags.with_preserve_frame_pointers(flags: Flags, enabled: bool) -> Flags {
+    Flags { preserve_frame_pointers: enabled, ..flags }
+}
+
+/// Returns a copy of `flags` with `enable_simd` set to `enabled`.
+@inline
+pub fn Flags.with_simd(flags: Flags, enabled: bool) -> Flags {
+    Flags { enable_simd: enabled, ..flags }
+}
