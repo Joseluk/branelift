@@ -1,0 +1,294 @@
+/// Filetest report structure, directive value conversion, and run-directive evaluation helpers.
+namespace branelift_filetests
+
+/// Summary of checks and failures produced by running a `.clif` filetest.
+@derive(Eq)
+pub struct FiletestReport {
+    pub passed: u64
+    pub failed: u64
+    pub functions_checked: u64
+    pub run_checks: u64
+    pub failures: Vec<str>
+}
+
+/// Creates a zero-initialized `FiletestReport`.
+pub fn FiletestReport.new() -> FiletestReport {
+    FiletestReport {
+        passed: 0u64,
+        failed: 0u64,
+        functions_checked: 0u64,
+        run_checks: 0u64,
+        failures: Vec.new<str>(),
+    }
+}
+
+/// Returns `true` if no failures were recorded in `report`.
+@inline
+pub fn FiletestReport.is_ok(report: FiletestReport) -> bool {
+    report.failed == 0u64 && report.failures.is_empty()
+}
+
+/// Records one passing check in `report`.
+@inline
+pub fn FiletestReport.record_pass(mut report: FiletestReport) {
+    report.passed = report.passed + 1u64
+}
+
+/// Records one failing check along with its diagnostic message in `report`.
+pub fn FiletestReport.record_failure(mut report: FiletestReport, move message: str) {
+    report.failed = report.failed + 1u64
+    report.failures.push(move message)
+}
+
+/// Merges counters and failure messages from `other` into `report`.
+pub fn FiletestReport.merge(mut report: FiletestReport, move other: FiletestReport) {
+    report.passed = report.passed + other.passed
+    report.failed = report.failed + other.failed
+    report.functions_checked = report.functions_checked + other.functions_checked
+    report.run_checks = report.run_checks + other.run_checks
+    for msg in move other.failures {
+        report.failures.push(move msg)
+    }
+}
+
+impl Show for FiletestReport {
+    fn show(x: Self, mut s: str) {
+        s.push("passed=")
+        std.Show.show(x.passed, mut s)
+        s.push(" failed=")
+        std.Show.show(x.failed, mut s)
+        s.push(" functions=")
+        std.Show.show(x.functions_checked, mut s)
+        s.push(" run_checks=")
+        std.Show.show(x.run_checks, mut s)
+        let fails: [str] = x.failures.view_of()
+        for i: u64 in 0..fails.len {
+            s.push("\n  FAIL: ")
+            s.push(fails[i])
+        }
+    }
+}
+
+/// Formats a `FiletestReport` failure message prefixed with fixture `name` and `phase`.
+priv fn format_failure(name: str, phase: str, detail: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_byte('[')
+    out.push_str(name)
+    out.push_str("][")
+    out.push_str(phase)
+    out.push_str("] ")
+    out.push_str(detail)
+    out.into_str_lossy()
+}
+
+/// Extracts the trimmed payload after `directive` (e.g. `"error:"` or `"expect-verify-error:"`)
+/// inside a CLIF `; ...` comment line, or returns `.None` if absent.
+pub fn match_comment_directive(comment: str, directive: str) -> Option<str> {
+    let bytes: [u8] = comment
+    let i: u64 = 0u64
+    while i < bytes.len && (bytes[i] == ';' || bytes[i] == ' ' || bytes[i] == '\t') {
+        i = i + 1u64
+    }
+    let dlen: u64 = directive.len()
+    if i + dlen > bytes.len {
+        return .None
+    }
+    let head: view str = comment[i..i + dlen]
+    if head != directive {
+        return .None
+    }
+    let tail_start: u64 = i + dlen
+    let tail_end: u64 = bytes.len
+    while tail_start < tail_end && (bytes[tail_start] == ' ' || bytes[tail_start] == '\t') {
+        tail_start = tail_start + 1u64
+    }
+    while tail_end > tail_start
+        && (bytes[tail_end - 1u64] == ' '
+            || bytes[tail_end - 1u64] == '\t'
+            || bytes[tail_end - 1u64] == '\r'
+            || bytes[tail_end - 1u64] == '\n') {
+        tail_end = tail_end - 1u64
+    }
+    let tail: view str = comment[tail_start..tail_end]
+    .Some(tail.to_owned())
+}
+
+/// Converts a parsed `branelift_reader.RunValue` into an interpreter `branelift_interpreter.DataValue`.
+pub fn run_value_to_data_value(rv: branelift_reader.RunValue) -> branelift_interpreter.DataValue {
+    match rv {
+        .I8(v) => branelift_interpreter.DataValue.i8(v),
+        .I16(v) => branelift_interpreter.DataValue.i16(v),
+        .I32(v) => branelift_interpreter.DataValue.i32(v),
+        .I64(v) => branelift_interpreter.DataValue.i64(v),
+        .F32(v) => branelift_interpreter.DataValue.f32_from_bits(v.bits()),
+        .F64(v) => branelift_interpreter.DataValue.f64_from_bits(v.bits()),
+        .V128(cdata) => {
+            let raw: [u8] = cdata.as_slice()
+            let padded = std.bytes.Bytes.with_capacity(16u64)
+            let copy_len: u64 = if raw.len < 16u64 { raw.len } else { 16u64 }
+            for i: u64 in 0..copy_len {
+                padded.push_byte(raw[i])
+            }
+            for _ in copy_len..16u64 {
+                padded.push_byte(0u8)
+            }
+            let view_bytes: [u8] = padded.view_of()
+            let lo: u64 = std.bytes.load_u64_le(view_bytes, 0u64)
+            let hi: u64 = std.bytes.load_u64_le(view_bytes, 8u64)
+            branelift_interpreter.DataValue.v128(lo, hi)
+        }
+    }
+}
+
+/// Formats a `Vec<DataValue>` for diagnostic messages.
+priv fn format_data_values(vals: [branelift_interpreter.DataValue]) -> str {
+    let s: str = "["
+    for i: u64 in 0..vals.len {
+        if i > 0u64 {
+            s.push(", ")
+        }
+        std.Show.show(vals[i], mut s)
+    }
+    s.push("]")
+    s
+}
+
+/// Executes a single `RunDirective` against `interp` and records the pass/failure in `report`.
+priv fn execute_run_directive(
+    name: str,
+    phase: str,
+    mut interp: branelift_interpreter.Interpreter,
+    default_func_name: str,
+    directive: branelift_reader.RunDirective,
+    mut report: FiletestReport,
+) {
+    report.run_checks = report.run_checks + 1u64
+    let target_name: str = if directive.func_name == "default" {
+        default_func_name.clone()
+    } else {
+        directive.func_name.clone()
+    }
+
+    let args: Vec<branelift_interpreter.DataValue> =
+        Vec.with_capacity<branelift_interpreter.DataValue>(directive.args.len())
+    let raw_args: [branelift_reader.RunValue] = directive.args.view_of()
+    for i: u64 in 0..raw_args.len {
+        args.push(run_value_to_data_value(raw_args[i]))
+    }
+
+    let cf: branelift_interpreter.ControlFlow = try {
+        interp.call_by_name(target_name, args.view_of())?
+    } catch {
+        e => {
+            let msg: str = "line "
+            std.Show.show(directive.location.line, mut msg)
+            msg.push(": %")
+            msg.push(target_name)
+            msg.push(" interpreter error: ")
+            std.Show.show(e, mut msg)
+            report.record_failure(format_failure(name, phase, msg))
+            return
+        }
+    }
+
+    match directive.expected {
+        .Print => {
+            match cf {
+                .Return(_) => report.record_pass(),
+                .Trap(code) => {
+                    let msg: str = "line "
+                    std.Show.show(directive.location.line, mut msg)
+                    msg.push(": %")
+                    msg.push(target_name)
+                    msg.push(" unexpected trap during print directive: ")
+                    std.Show.show(code, mut msg)
+                    report.record_failure(format_failure(name, phase, msg))
+                }
+            }
+        }
+        .Trap(expected_code) => {
+            match cf {
+                .Trap(actual_code) => {
+                    let matches_code: bool = match expected_code {
+                        .None => true,
+                        .Some(ec) => actual_code == ec,
+                    }
+                    let ok: bool = match directive.comparison {
+                        .Equals => matches_code,
+                        .NotEquals => !matches_code,
+                    }
+                    if ok {
+                        report.record_pass()
+                    } else {
+                        let msg: str = "line "
+                        std.Show.show(directive.location.line, mut msg)
+                        msg.push(": %")
+                        msg.push(target_name)
+                        msg.push(" trapped with ")
+                        std.Show.show(actual_code, mut msg)
+                        msg.push(" which did not match expected trap")
+                        report.record_failure(format_failure(name, phase, msg))
+                    }
+                }
+                .Return(actual_vals) => {
+                    if directive.comparison == branelift_reader.RunComparison.NotEquals {
+                        report.record_pass()
+                    } else {
+                        let msg: str = "line "
+                        std.Show.show(directive.location.line, mut msg)
+                        msg.push(": %")
+                        msg.push(target_name)
+                        msg.push(" expected trap, but returned ")
+                        msg.push(format_data_values(actual_vals.view_of()))
+                        report.record_failure(format_failure(name, phase, msg))
+                    }
+                }
+            }
+        }
+        .Values(exp_run_vals) => {
+            let expected: Vec<branelift_interpreter.DataValue> =
+                Vec.with_capacity<branelift_interpreter.DataValue>(exp_run_vals.len())
+            let exp_slice: [branelift_reader.RunValue] = exp_run_vals.view_of()
+            for i: u64 in 0..exp_slice.len {
+                expected.push(run_value_to_data_value(exp_slice[i]))
+            }
+            match cf {
+                .Return(actual_vals) => {
+                    let equal: bool = actual_vals == expected
+                    let ok: bool = match directive.comparison {
+                        .Equals => equal,
+                        .NotEquals => !equal,
+                    }
+                    if ok {
+                        report.record_pass()
+                    } else {
+                        let msg: str = "line "
+                        std.Show.show(directive.location.line, mut msg)
+                        msg.push(": %")
+                        msg.push(target_name)
+                        msg.push(" got ")
+                        msg.push(format_data_values(actual_vals.view_of()))
+                        if directive.comparison == branelift_reader.RunComparison.Equals {
+                            msg.push(" != expected ")
+                        } else {
+                            msg.push(" == forbidden ")
+                        }
+                        msg.push(format_data_values(expected.view_of()))
+                        report.record_failure(format_failure(name, phase, msg))
+                    }
+                }
+                .Trap(code) => {
+                    let msg: str = "line "
+                    std.Show.show(directive.location.line, mut msg)
+                    msg.push(": %")
+                    msg.push(target_name)
+                    msg.push(" unexpected trap ")
+                    std.Show.show(code, mut msg)
+                    msg.push("; expected ")
+                    msg.push(format_data_values(expected.view_of()))
+                    report.record_failure(format_failure(name, phase, msg))
+                }
+            }
+        }
+    }
+}

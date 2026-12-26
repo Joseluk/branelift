@@ -1,0 +1,16 @@
+/// `branelift-filetests`: Cranelift `.clif` filetest runner (parse, verify, optimize, interpret, print-cfg, cat).
+/// Pure Blood library (`caps: []`); file-reading tests use `test_caps: [.Fs]`.
+Package {
+    name: "branelift_filetests"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "branelift_entity" }
+        Dep { name: "branelift_ir" }
+        Dep { name: "branelift_reader" }
+        Dep { name: "branelift_opt" }
+        Dep { name: "branelift_interpreter" }
+    ]
+    caps: []
+    test_caps: [.Fs]
+}

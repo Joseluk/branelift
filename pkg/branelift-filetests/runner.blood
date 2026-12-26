@@ -1,0 +1,537 @@
+/// Cranelift `.clif` filetest runner supporting `verifier`, `interpret`, `optimize`, `cat`, `print-cfg`,
+/// and full pre/post-optimization semantic equivalence checks.
+namespace branelift_filetests
+
+/// Scans raw CLIF source text for a `; expect-verify-error:` header directive.
+priv fn text_expects_verify_error(text: str) -> bool {
+    let bytes: [u8] = text
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len {
+        if i == bytes.len || bytes[i] == '\n' {
+            let line: view str = text[line_start..i]
+            if match_comment_directive(line, "expect-verify-error:").is_some() {
+                return true
+            }
+            line_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Collects all `; error:` expected substrings from a list of CLIF comment lines.
+priv fn collect_expected_errors(comments: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i: u64 in 0..comments.len {
+        if match_comment_directive(comments[i], "error:") is .Some(sub) {
+            out.push(move sub)
+        }
+    }
+    out
+}
+
+/// Checks whether a parsed `TestFile` contains any negative verifier annotations (`; expect-verify-error:` or `; error:`).
+priv fn has_negative_verifier_annotations(tf: branelift_reader.TestFile) -> bool {
+    let pre: [str] = tf.preamble_comments.view_of()
+    for i: u64 in 0..pre.len {
+        if match_comment_directive(pre[i], "expect-verify-error:").is_some()
+            || match_comment_directive(pre[i], "error:").is_some() {
+            return true
+        }
+    }
+    let fns: [branelift_reader.TestFunction] = tf.functions.view_of()
+    for i: u64 in 0..fns.len {
+        let cs: [str] = fns[i].comments.view_of()
+        for j: u64 in 0..cs.len {
+            if match_comment_directive(cs[j], "expect-verify-error:").is_some()
+                || match_comment_directive(cs[j], "error:").is_some() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if any function in `tf` carries at least one `; run:` / `; trap:` / `; print:` directive.
+priv fn has_any_run_directives(tf: branelift_reader.TestFile) -> bool {
+    let fns: [branelift_reader.TestFunction] = tf.functions.view_of()
+    for i: u64 in 0..fns.len {
+        if !fns[i].run_directives.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs the `verifier` subtest on an already-parsed `TestFile`.
+priv fn run_verifier_on_file(
+    name: str,
+    tf: branelift_reader.TestFile,
+    expect_any_error: bool,
+    mut report: FiletestReport,
+) {
+    let preamble_errors: Vec<str> = collect_expected_errors(tf.preamble_comments.view_of())
+    let fns: [branelift_reader.TestFunction] = tf.functions.view_of()
+    let any_verify_failed: bool = false
+
+    for i: u64 in 0..fns.len {
+        report.functions_checked = report.functions_checked + 1u64
+        let fn_expected: Vec<str> = collect_expected_errors(fns[i].comments.view_of())
+        let fn_name: str = std.text.show(fns[i].function.name)
+
+        let res: Result<(), branelift_opt.VerifierErrors> = try {
+            branelift_opt.verify_function(fns[i].function, tf.flags)?
+        }
+
+        match res {
+            .Ok(_) => {
+                if !fn_expected.is_empty() {
+                    let msg: str = "function "
+                    msg.push(fn_name)
+                    msg.push(" passed verifier, but expected error(s)")
+                    report.record_failure(format_failure(name, "verifier", msg))
+                } else if !expect_any_error && preamble_errors.is_empty() {
+                    report.record_pass()
+                }
+            }
+            .Err(verrs) => {
+                any_verify_failed = true
+                if fn_expected.is_empty() && preamble_errors.is_empty() && !expect_any_error {
+                    let msg: str = "function "
+                    msg.push(fn_name)
+                    msg.push(" failed verifier: ")
+                    std.Show.show(verrs, mut msg)
+                    report.record_failure(format_failure(name, "verifier", msg))
+                } else if !fn_expected.is_empty() {
+                    let rendered: str = std.text.show(verrs)
+                    let all_matched: bool = true
+                    let exp_slice: [str] = fn_expected.view_of()
+                    for k: u64 in 0..exp_slice.len {
+                        if !rendered.contains(exp_slice[k]) {
+                            all_matched = false
+                            let msg: str = "function "
+                            msg.push(fn_name)
+                            msg.push(" missing expected verifier error '")
+                            msg.push(exp_slice[k])
+                            msg.push("' in: ")
+                            msg.push(rendered)
+                            report.record_failure(format_failure(name, "verifier", msg))
+                        }
+                    }
+                    if all_matched {
+                        report.record_pass()
+                    }
+                } else if !preamble_errors.is_empty() {
+                    let rendered: str = std.text.show(verrs)
+                    let all_matched: bool = true
+                    let exp_slice: [str] = preamble_errors.view_of()
+                    for k: u64 in 0..exp_slice.len {
+                        if !rendered.contains(exp_slice[k]) {
+                            all_matched = false
+                            let msg: str = "function "
+                            msg.push(fn_name)
+                            msg.push(" missing expected verifier error '")
+                            msg.push(exp_slice[k])
+                            msg.push("' in: ")
+                            msg.push(rendered)
+                            report.record_failure(format_failure(name, "verifier", msg))
+                        }
+                    }
+                    if all_matched {
+                        report.record_pass()
+                    }
+                } else {
+                    report.record_pass()
+                }
+            }
+        }
+    }
+
+    if (expect_any_error || !preamble_errors.is_empty()) && !any_verify_failed {
+        report.record_failure(format_failure(
+            name,
+            "verifier",
+            "expected verification failure, but all functions verified cleanly",
+        ))
+    }
+}
+
+/// Runs the `verifier` subtest on raw `.clif` source text (supporting positive and negative expectations).
+pub fn run_verifier_text(name: str, text: str) -> FiletestReport {
+    let report: FiletestReport = FiletestReport.new()
+    let expect_error: bool = text_expects_verify_error(text)
+    let tf: branelift_reader.TestFile = try {
+        branelift_reader.parse_test(text)?
+    } catch {
+        e => {
+            if expect_error {
+                report.functions_checked = report.functions_checked + 1u64
+                report.record_pass()
+            } else {
+                let msg: str = "parse failed: "
+                std.Show.show(e, mut msg)
+                report.record_failure(format_failure(name, "verifier", msg))
+            }
+            return report
+        }
+    }
+    let negative: bool = expect_error || has_negative_verifier_annotations(tf)
+    run_verifier_on_file(name, tf, negative, mut report)
+    report
+}
+
+/// Runs verification and executes every `; run:` / `; trap:` / `; print:` directive in `branelift_interpreter`.
+pub fn run_interpret_text(name: str, text: str) -> FiletestReport {
+    let report: FiletestReport = FiletestReport.new()
+    let tf: branelift_reader.TestFile = try {
+        branelift_reader.parse_test(text)?
+    } catch {
+        e => {
+            let msg: str = "parse failed: "
+            std.Show.show(e, mut msg)
+            report.record_failure(format_failure(name, "interpret", msg))
+            return report
+        }
+    }
+
+    let flags: branelift_ir.Flags = tf.flags
+    let directives_by_fn: Vec<(str, Vec<branelift_reader.RunDirective>)> =
+        Vec.with_capacity<(str, Vec<branelift_reader.RunDirective>)>(tf.functions.len())
+    let store: branelift_interpreter.FunctionStore = branelift_interpreter.FunctionStore.new()
+
+    for entry in move tf.functions {
+        report.functions_checked = report.functions_checked + 1u64
+        let fn_name: str = std.text.show(entry.function.name)
+        let vres: Result<(), branelift_opt.VerifierErrors> = try {
+            branelift_opt.verify_function(entry.function, flags)?
+        }
+        match vres {
+            .Ok(_) => report.record_pass(),
+            .Err(verrs) => {
+                let msg: str = "function "
+                msg.push(fn_name)
+                msg.push(" failed verification: ")
+                std.Show.show(verrs, mut msg)
+                report.record_failure(format_failure(name, "interpret", msg))
+            }
+        }
+        store.add(move entry.function)
+        directives_by_fn.push((move fn_name, move entry.run_directives))
+    }
+
+    let interp: branelift_interpreter.Interpreter = branelift_interpreter.Interpreter.new(move store)
+    let groups: [(str, Vec<branelift_reader.RunDirective>)] = directives_by_fn.view_of()
+    for i: u64 in 0..groups.len {
+        let default_name: str = groups[i].0.clone()
+        let rds: [branelift_reader.RunDirective] = groups[i].1.view_of()
+        for j: u64 in 0..rds.len {
+            execute_run_directive(name, "interpret", mut interp, default_name, rds[j], mut report)
+        }
+    }
+    report
+}
+
+/// Returns `true` if `flag_settings` explicitly configured `opt_level`.
+priv fn has_explicit_opt_level(settings: [branelift_reader.FlagSetting]) -> bool {
+    for i: u64 in 0..settings.len {
+        if settings[i].name == "opt_level" {
+            return true
+        }
+    }
+    false
+}
+
+/// Roundtrips a single function through `write_function -> parse_functions -> verify_function -> write_function`.
+priv fn verify_function_cat_roundtrip(
+    name: str,
+    phase: str,
+    func: branelift_ir.Function,
+    flags: branelift_ir.Flags,
+    mut report: FiletestReport,
+) {
+    let fn_name: str = std.text.show(func.name)
+    let printed1: str = branelift_ir.write_function(func)
+    let reparsed: Vec<branelift_ir.Function> = try {
+        branelift_reader.parse_functions(printed1)?
+    } catch {
+        e => {
+            let msg: str = "re-parse failed for "
+            msg.push(fn_name)
+            msg.push(": ")
+            std.Show.show(e, mut msg)
+            report.record_failure(format_failure(name, phase, msg))
+            return
+        }
+    }
+    if reparsed.len() != 1u64 {
+        let msg: str = "expected 1 function after re-parse of "
+        msg.push(fn_name)
+        report.record_failure(format_failure(name, phase, msg))
+        return
+    }
+    let vres: Result<(), branelift_opt.VerifierErrors> = try {
+        branelift_opt.verify_function(reparsed[0], flags)?
+    }
+    match vres {
+        .Err(verrs) => {
+            let msg: str = "re-parsed function "
+            msg.push(fn_name)
+            msg.push(" failed verification: ")
+            std.Show.show(verrs, mut msg)
+            report.record_failure(format_failure(name, phase, msg))
+        }
+        .Ok(_) => {
+            let printed2: str = branelift_ir.write_function(reparsed[0])
+            let reparsed2: Vec<branelift_ir.Function> = try {
+                branelift_reader.parse_functions(printed2)?
+            } catch {
+                e => {
+                    let msg: str = "second re-parse failed for "
+                    msg.push(fn_name)
+                    msg.push(": ")
+                    std.Show.show(e, mut msg)
+                    report.record_failure(format_failure(name, phase, msg))
+                    return
+                }
+            }
+            if reparsed2.len() != 1u64 {
+                let msg: str = "expected 1 function after second re-parse of "
+                msg.push(fn_name)
+                report.record_failure(format_failure(name, phase, msg))
+                return
+            }
+            let printed3: str = branelift_ir.write_function(reparsed2[0])
+            if printed2 != printed3 {
+                let msg: str = "non-canonical CLIF roundtrip for "
+                msg.push(fn_name)
+                report.record_failure(format_failure(name, phase, msg))
+            } else {
+                report.record_pass()
+            }
+        }
+    }
+}
+
+/// Optimizes every function with `branelift_opt.optimize_function`, re-verifies each function,
+/// roundtrips the optimized CLIF text, and executes every `; run:` / `; trap:` / `; print:` directive
+/// on the optimized IR.
+pub fn run_optimize_interpret_text(name: str, text: str) -> FiletestReport {
+    let report: FiletestReport = FiletestReport.new()
+    let tf: branelift_reader.TestFile = try {
+        branelift_reader.parse_test(text)?
+    } catch {
+        e => {
+            let msg: str = "parse failed: "
+            std.Show.show(e, mut msg)
+            report.record_failure(format_failure(name, "optimize", msg))
+            return report
+        }
+    }
+
+    let flags: branelift_ir.Flags = if has_explicit_opt_level(tf.flag_settings.view_of()) {
+        tf.flags
+    } else {
+        tf.flags.with_opt_level(branelift_ir.OptLevel.Speed)
+    }
+    let directives_by_fn: Vec<(str, Vec<branelift_reader.RunDirective>)> =
+        Vec.with_capacity<(str, Vec<branelift_reader.RunDirective>)>(tf.functions.len())
+    let store: branelift_interpreter.FunctionStore = branelift_interpreter.FunctionStore.new()
+
+    for entry in move tf.functions {
+        report.functions_checked = report.functions_checked + 1u64
+        let func: branelift_ir.Function = move entry.function
+        let fn_name: str = std.text.show(func.name)
+
+        let opt_res: Result<branelift_opt.OptStats, branelift_opt.VerifierErrors> = try {
+            branelift_opt.optimize_function(mut func, flags)?
+        }
+        match opt_res {
+            .Ok(_) => {
+                let vres: Result<(), branelift_opt.VerifierErrors> = try {
+                    branelift_opt.verify_function(func, flags)?
+                }
+                match vres {
+                    .Ok(_) => {
+                        report.record_pass()
+                        verify_function_cat_roundtrip(name, "optimize-cat", func, flags, mut report)
+                    }
+                    .Err(verrs) => {
+                        let msg: str = "optimized function "
+                        msg.push(fn_name)
+                        msg.push(" failed post-opt verification: ")
+                        std.Show.show(verrs, mut msg)
+                        report.record_failure(format_failure(name, "optimize", msg))
+                    }
+                }
+            }
+            .Err(verrs) => {
+                let msg: str = "function "
+                msg.push(fn_name)
+                msg.push(" failed during optimize_function: ")
+                std.Show.show(verrs, mut msg)
+                report.record_failure(format_failure(name, "optimize", msg))
+            }
+        }
+
+        store.add(move func)
+        directives_by_fn.push((move fn_name, move entry.run_directives))
+    }
+
+    let interp: branelift_interpreter.Interpreter = branelift_interpreter.Interpreter.new(move store)
+    let groups: [(str, Vec<branelift_reader.RunDirective>)] = directives_by_fn.view_of()
+    for i: u64 in 0..groups.len {
+        let default_name: str = groups[i].0.clone()
+        let rds: [branelift_reader.RunDirective] = groups[i].1.view_of()
+        for j: u64 in 0..rds.len {
+            execute_run_directive(name, "optimize", mut interp, default_name, rds[j], mut report)
+        }
+    }
+    report
+}
+
+/// Runs the `cat` subtest: `parse -> write_function -> re-parse -> verify -> canonical print`.
+pub fn run_cat_text(name: str, text: str) -> FiletestReport {
+    let report: FiletestReport = FiletestReport.new()
+    let tf: branelift_reader.TestFile = try {
+        branelift_reader.parse_test(text)?
+    } catch {
+        e => {
+            let msg: str = "parse failed: "
+            std.Show.show(e, mut msg)
+            report.record_failure(format_failure(name, "cat", msg))
+            return report
+        }
+    }
+
+    let fns: [branelift_reader.TestFunction] = tf.functions.view_of()
+    for i: u64 in 0..fns.len {
+        report.functions_checked = report.functions_checked + 1u64
+        verify_function_cat_roundtrip(name, "cat", fns[i].function, tf.flags, mut report)
+    }
+    report
+}
+
+/// Generates Graphviz DOT strings for every function parsed from `text`.
+pub fn render_cfg_dot(text: str) -> Vec<str> fails { branelift_reader.ParseError } {
+    let tf: branelift_reader.TestFile = branelift_reader.parse_test(text)?
+    let out: Vec<str> = Vec.with_capacity<str>(tf.functions.len())
+    let fns: [branelift_reader.TestFunction] = tf.functions.view_of()
+    for i: u64 in 0..fns.len {
+        out.push(branelift_opt.print_cfg_dot(fns[i].function))
+    }
+    out
+}
+
+/// Runs the `print-cfg` subtest: parses `text` and verifies Graphviz DOT output for every function.
+pub fn run_print_cfg_text(name: str, text: str) -> FiletestReport {
+    let report: FiletestReport = FiletestReport.new()
+    let dots: Vec<str> = try {
+        render_cfg_dot(text)?
+    } catch {
+        e => {
+            let msg: str = "parse failed: "
+            std.Show.show(e, mut msg)
+            report.record_failure(format_failure(name, "print-cfg", msg))
+            return report
+        }
+    }
+
+    let slice: [str] = dots.view_of()
+    for i: u64 in 0..slice.len {
+        report.functions_checked = report.functions_checked + 1u64
+        let dot: view str = slice[i]
+        if dot.starts_with("digraph \"") && dot.contains("shape=record") && dot.contains("}\n") {
+            report.record_pass()
+        } else {
+            report.record_failure(format_failure(
+                name,
+                "print-cfg",
+                "generated Graphviz DOT output is missing expected structure",
+            ))
+        }
+    }
+    report
+}
+
+/// Dispatches all `test <command>` directives in `text` (`verifier`, `interpret`, `optimize`, `cat`, `print-cfg`).
+///
+/// When `text` declares no explicit `test` header, defaults to `verifier` for negative fixtures or
+/// directive-free files, and `interpret` when `; run:` / `; trap:` / `; print:` directives are present.
+pub fn run_clif_text(name: str, text: str) -> FiletestReport {
+    if text_expects_verify_error(text) {
+        return run_verifier_text(name, text)
+    }
+
+    let tf: branelift_reader.TestFile = try {
+        branelift_reader.parse_test(text)?
+    } catch {
+        e => {
+            let report: FiletestReport = FiletestReport.new()
+            let msg: str = "parse failed: "
+            std.Show.show(e, mut msg)
+            report.record_failure(format_failure(name, "parse", msg))
+            return report
+        }
+    }
+
+    if tf.commands.is_empty() {
+        if has_negative_verifier_annotations(tf) {
+            return run_verifier_text(name, text)
+        }
+        if has_any_run_directives(tf) {
+            return run_interpret_text(name, text)
+        }
+        return run_verifier_text(name, text)
+    }
+
+    let total: FiletestReport = FiletestReport.new()
+    let cmds: [branelift_reader.TestCommand] = tf.commands.view_of()
+    for i: u64 in 0..cmds.len {
+        let cmd: view str = cmds[i].command
+        if cmd == "verifier" {
+            total.merge(run_verifier_text(name, text))
+        } else if cmd == "interpret" {
+            total.merge(run_interpret_text(name, text))
+        } else if cmd == "optimize" {
+            total.merge(run_optimize_interpret_text(name, text))
+        } else if cmd == "cat" {
+            total.merge(run_cat_text(name, text))
+        } else if cmd == "print-cfg" {
+            total.merge(run_print_cfg_text(name, text))
+        } else {
+            let msg: str = "unsupported test command: "
+            msg.push(cmd)
+            total.record_failure(format_failure(name, "dispatch", msg))
+        }
+    }
+    total
+}
+
+/// Runs the full equivalence pipeline on `text`:
+/// 1. Parse and verify all functions (`branelift_opt.verify_function`).
+/// 2. Interpret all `; run:` / `; trap:` / `; print:` directives pre-optimization.
+/// 3. Optimize every function (`branelift_opt.optimize_function`) and re-verify.
+/// 4. Re-interpret all `; run:` / `; trap:` / `; print:` directives post-optimization (must match 100%).
+/// 5. Roundtrip every function through CLIF print -> re-parse -> re-verify (`cat`).
+pub fn run_interpret_and_opt_equivalence(name: str, text: str) -> FiletestReport {
+    let pre: FiletestReport = run_interpret_text(name, text)
+    let post: FiletestReport = run_optimize_interpret_text(name, text)
+    let cat: FiletestReport = run_cat_text(name, text)
+
+    let report: FiletestReport = FiletestReport.new()
+    report.passed = pre.passed + post.passed + cat.passed
+    report.failed = pre.failed + post.failed + cat.failed
+    report.functions_checked = pre.functions_checked
+    report.run_checks = pre.run_checks + post.run_checks
+    for m in move pre.failures {
+        report.failures.push(move m)
+    }
+    for m in move post.failures {
+        report.failures.push(move m)
+    }
+    for m in move cat.failures {
+        report.failures.push(move m)
+    }
+    report
+}
