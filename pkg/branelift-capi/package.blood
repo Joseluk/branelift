@@ -1,0 +1,27 @@
+/// `branelift-capi`: C11 ABI library (`@export` + `--emit-header branelift.h`) for Desktop, iOS, Android, and WebAssembly.
+/// Pure Blood compiler core behind a zero-dependency C ABI (`caps: []`).
+Package {
+    name: "branelift_capi"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "branelift_entity" }
+        Dep { name: "branelift_ir" }
+        Dep { name: "branelift_reader" }
+        Dep { name: "branelift_opt" }
+        Dep { name: "branelift_interpreter" }
+        Dep { name: "branelift_filetests" }
+        Dep { name: "branelift_isle" }
+        Dep { name: "branelift_native" }
+        Dep { name: "branelift_module" }
+        Dep { name: "branelift_objfmt" }
+        Dep { name: "branelift_codegen_x64", allow_ffi: true }
+        Dep { name: "branelift_codegen_aarch64" }
+        Dep { name: "branelift_codegen", allow_ffi: true }
+        Dep { name: "branelift_object", allow_ffi: true }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: ["branelift_*"]
+    }
+}

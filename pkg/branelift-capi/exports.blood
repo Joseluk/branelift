@@ -1,0 +1,495 @@
+/// C11 ABI entry points (`@export("branelift_*")`) exposing Branelift's verifier, formatter,
+/// optimizer, interpreter, native code generators (x86-64 & AArch64), relocatable object
+/// emitter (ELF64, PE/COFF, Mach-O 64), ISLE compiler, and CFG printer with zero OS imports.
+///
+/// ## Return Code Convention
+/// Every exported function uses a uniform trap-free `i32` status contract:
+/// - `>= 0`: success; exact byte count written into `out` (`0` for `branelift_verify_clif` on valid IR).
+/// - `-1` (`ERR_INVALID_UTF8`): input byte slice is not valid UTF-8.
+/// - `-2` (`ERR_PARSE`): CLIF or ISLE syntax/parse error (or empty module where a function is required).
+/// - `-3` (`ERR_VERIFY`): CLIF IR verification error.
+/// - `-4` (`ERR_CODEGEN`): invalid optimization level, optimizer error, ISLE semantic error, or codegen/object emission error.
+/// - `-5` (`ERR_UNSUPPORTED_TARGET`): unsupported target architecture or target triple.
+/// - `-6` (`ERR_BUFFER_TOO_SMALL`): output buffer is smaller than the produced output (prefix up to `out.len` was copied).
+/// - `-7` (`ERR_INTERPRET`): CLIF interpreter execution or assertion check failed.
+namespace branelift_capi
+
+/// Library semantic version written by `branelift_version`.
+pub const BRANELIFT_VERSION: str = "0.1.0"
+
+/// Error code: input slice is not valid UTF-8.
+pub const ERR_INVALID_UTF8: i32 = -1i32
+
+/// Error code: CLIF or ISLE parse error.
+pub const ERR_PARSE: i32 = -2i32
+
+/// Error code: CLIF IR verification failed.
+pub const ERR_VERIFY: i32 = -3i32
+
+/// Error code: optimization, ISLE semantic analysis, code generation, or object emission failed.
+pub const ERR_CODEGEN: i32 = -4i32
+
+/// Error code: unsupported target architecture or target triple.
+pub const ERR_UNSUPPORTED_TARGET: i32 = -5i32
+
+/// Error code: caller output buffer is too small for the result (prefix copied up to `out.len`).
+pub const ERR_BUFFER_TOO_SMALL: i32 = -6i32
+
+/// Error code: CLIF interpreter execution or check directive failed.
+pub const ERR_INTERPRET: i32 = -7i32
+
+/// Target architecture selector for `branelift_compile_clif`: x86-64.
+pub const ARCH_X86_64: u32 = 0u32
+
+/// Target architecture selector for `branelift_compile_clif`: AArch64.
+pub const ARCH_AARCH64: u32 = 1u32
+
+/// Optimization level selector: no mid-end optimizations.
+pub const OPT_NONE: u32 = 0u32
+
+/// Optimization level selector: optimize for execution speed.
+pub const OPT_SPEED: u32 = 1u32
+
+/// Optimization level selector: optimize for speed and code size.
+pub const OPT_SPEED_AND_SIZE: u32 = 2u32
+
+/// Maximum byte length representable as a non-negative `i32` return value.
+priv const MAX_CAPI_LEN: u64 = 2_147_483_647u64
+
+/// Decodes a UTF-8 byte slice into an owned `str`, failing with `std.Malformed` on invalid UTF-8.
+priv fn decode_utf8(input: [u8]) -> str fails { std.Malformed } {
+    let buf = std.bytes.Bytes.with_capacity(input.len)
+    buf.push_bytes(input)
+    buf.into_str()?
+}
+
+/// Copies up to `out.len` bytes from `src` into `out`, returning the exact length or `ERR_BUFFER_TOO_SMALL`.
+priv fn copy_bytes_to_out(src: [u8], mut out: [u8]) -> i32 {
+    let n: u64 = src.len
+    let copy_len: u64 = if n < out.len { n } else { out.len }
+    for i in 0u64..copy_len {
+        out[i] = src[i]
+    }
+    if out.len < n || n > MAX_CAPI_LEN {
+        return ERR_BUFFER_TOO_SMALL
+    }
+    n.to_i32()
+}
+
+/// Copies UTF-8 text from `text` into `out`, returning byte length or `ERR_BUFFER_TOO_SMALL`.
+priv fn copy_str_to_out(text: str, mut out: [u8]) -> i32 {
+    let bytes: [u8] = text
+    copy_bytes_to_out(bytes, mut out)
+}
+
+/// Best-effort writes diagnostic `msg` into `out` (truncated to `out.len`) and returns `code`.
+priv fn write_diag_and_err(msg: str, mut out: [u8], code: i32) -> i32 {
+    let bytes: [u8] = msg
+    let copy_len: u64 = if bytes.len < out.len { bytes.len } else { out.len }
+    for i in 0u64..copy_len {
+        out[i] = bytes[i]
+    }
+    code
+}
+
+/// Maps a numeric C ABI optimization level (`0`, `1`, `2`) to `branelift_ir.OptLevel`.
+priv fn decode_opt_level(opt_level: u32) -> Option<branelift_ir.OptLevel> {
+    if opt_level == OPT_NONE {
+        .Some(branelift_ir.OptLevel.None)
+    } else if opt_level == OPT_SPEED {
+        .Some(branelift_ir.OptLevel.Speed)
+    } else if opt_level == OPT_SPEED_AND_SIZE {
+        .Some(branelift_ir.OptLevel.SpeedAndSize)
+    } else {
+        .None
+    }
+}
+
+/// Strips a single leading `%` from a printed CLIF function name when present.
+priv fn strip_leading_percent(name: str) -> str {
+    if name.starts_with("%") && name.len() > 1u64 {
+        let tail: view str = name[1u64..name.len()]
+        tail.to_owned()
+    } else {
+        name.clone()
+    }
+}
+
+/// Normalizes mobile target triples (`ios`, `android`) to the corresponding object-backend triple
+/// so callers targeting iOS and Android can emit Mach-O 64 and ELF64 objects seamlessly.
+priv fn normalize_target_triple(raw: str) -> str {
+    if raw.contains("-ios") || raw.ends_with("-ios") {
+        if raw.starts_with("x86_64-") || raw.starts_with("x64-") || raw.starts_with("amd64-") {
+            return "x86_64-apple-darwin"
+        }
+        if raw.starts_with("aarch64-") || raw.starts_with("arm64-") {
+            return "aarch64-apple-darwin"
+        }
+    }
+    if raw.contains("-android") || raw.ends_with("-android") {
+        if raw.starts_with("x86_64-") || raw.starts_with("x64-") || raw.starts_with("amd64-") {
+            return "x86_64-unknown-linux-gnu"
+        }
+        if raw.starts_with("aarch64-") || raw.starts_with("arm64-") {
+            return "aarch64-unknown-linux-gnu"
+        }
+    }
+    raw.clone()
+}
+
+/// Writes the Branelift version string (`"0.1.0"`) into `out`.
+@export("branelift_version")
+pub fn capi_version(mut out: [u8]) -> i32 {
+    copy_str_to_out(BRANELIFT_VERSION, mut out)
+}
+
+/// Parses and verifies all CLIF functions in `clif`.
+/// Returns `0` when valid, or a negative error code (`-1`/`-2`/`-3`) after writing diagnostics to `err_out`.
+@export("branelift_verify_clif")
+pub fn capi_verify_clif(clif: [u8], mut err_out: [u8]) -> i32 {
+    let src = try {
+        decode_utf8(clif)?
+    } catch {
+        err => return write_diag_and_err("invalid UTF-8 input: ${std.text.show(err)}", mut err_out, ERR_INVALID_UTF8)
+    }
+
+    let tf = try {
+        branelift_reader.parse_test(src)?
+    } catch {
+        e => return write_diag_and_err("parse error: ${std.text.show(e)}", mut err_out, ERR_PARSE)
+    }
+
+    let errors: Vec<str> = Vec.new<str>()
+    for i in 0u64..tf.functions.len() {
+        let func = tf.functions[i].function
+        let fname = std.text.show(func.name)
+        try {
+            branelift_opt.verify_function(func, tf.flags)?
+        } catch {
+            verrs => errors.push("$fname: ${std.text.show(verrs)}")
+        }
+    }
+
+    if !errors.is_empty() {
+        let joined = std.text.join(errors, "\n")
+        return write_diag_and_err(joined, mut err_out, ERR_VERIFY)
+    }
+    0i32
+}
+
+/// Parses `clif` and writes canonical printed CLIF IR for all functions into `out`.
+@export("branelift_format_clif")
+pub fn capi_format_clif(clif: [u8], mut out: [u8]) -> i32 {
+    let src = try {
+        decode_utf8(clif)?
+    } catch {
+        err => return write_diag_and_err("invalid UTF-8 input: ${std.text.show(err)}", mut out, ERR_INVALID_UTF8)
+    }
+
+    let funcs = try {
+        branelift_reader.parse_functions(src)?
+    } catch {
+        e => return write_diag_and_err("parse error: ${std.text.show(e)}", mut out, ERR_PARSE)
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(src.len() + 64u64)
+    for i in 0u64..funcs.len() {
+        if i > 0u64 {
+            buf.push_byte('\n')
+        }
+        branelift_ir.write_function_into(funcs[i], mut buf)
+    }
+    copy_bytes_to_out(buf.view_of(), mut out)
+}
+
+/// Parses, verifies, optimizes (`0=None, 1=Speed, 2=SpeedAndSize`), re-verifies,
+/// and writes the resulting CLIF IR into `out`.
+@export("branelift_optimize_clif")
+pub fn capi_optimize_clif(clif: [u8], opt_level: u32, mut out: [u8]) -> i32 {
+    let src = try {
+        decode_utf8(clif)?
+    } catch {
+        err => return write_diag_and_err("invalid UTF-8 input: ${std.text.show(err)}", mut out, ERR_INVALID_UTF8)
+    }
+
+    let .Some(opt) = decode_opt_level(opt_level) else {
+        return write_diag_and_err("invalid optimization level", mut out, ERR_CODEGEN)
+    }
+
+    let tf = try {
+        branelift_reader.parse_test(src)?
+    } catch {
+        e => return write_diag_and_err("parse error: ${std.text.show(e)}", mut out, ERR_PARSE)
+    }
+
+    let flags = tf.flags.with_opt_level(opt)
+    let buf = std.bytes.Bytes.with_capacity(src.len() + 64u64)
+    let idx: u64 = 0u64
+
+    for entry in move tf.functions {
+        let func = move entry.function
+        let fname = std.text.show(func.name)
+        try {
+            branelift_opt.verify_function(func, flags)?
+        } catch {
+            verrs => return write_diag_and_err(
+                "pre-opt verify error in $fname: ${std.text.show(verrs)}",
+                mut out,
+                ERR_VERIFY,
+            )
+        }
+        if opt != branelift_ir.OptLevel.None {
+            try {
+                let _ = branelift_opt.optimize_function(mut func, flags)?
+            } catch {
+                verrs => return write_diag_and_err(
+                    "optimize error in $fname: ${std.text.show(verrs)}",
+                    mut out,
+                    ERR_CODEGEN,
+                )
+            }
+            try {
+                branelift_opt.verify_function(func, flags)?
+            } catch {
+                verrs => return write_diag_and_err(
+                    "post-opt verify error in $fname: ${std.text.show(verrs)}",
+                    mut out,
+                    ERR_VERIFY,
+                )
+            }
+        }
+        if idx > 0u64 {
+            buf.push_byte('\n')
+        }
+        branelift_ir.write_function_into(func, mut buf)
+        idx += 1u64
+    }
+
+    copy_bytes_to_out(buf.view_of(), mut out)
+}
+
+/// Runs `branelift_filetests.run_interpret_text` on `clif` and writes a summary string
+/// (`passed=N failed=M funcs=F checks=C`) into `out`, returning byte length on pass or `-7` on failure.
+@export("branelift_interpret_clif")
+pub fn capi_interpret_clif(clif: [u8], mut out: [u8]) -> i32 {
+    let src = try {
+        decode_utf8(clif)?
+    } catch {
+        err => return write_diag_and_err("invalid UTF-8 input: ${std.text.show(err)}", mut out, ERR_INVALID_UTF8)
+    }
+
+    let report = branelift_filetests.run_interpret_text("capi", src)
+    let buf = std.bytes.Bytes.with_capacity(96u64)
+    buf.push_str("passed=")
+    buf.push_u64(report.passed)
+    buf.push_str(" failed=")
+    buf.push_u64(report.failed)
+    buf.push_str(" funcs=")
+    buf.push_u64(report.functions_checked)
+    buf.push_str(" checks=")
+    buf.push_u64(report.run_checks)
+
+    if !report.is_ok() {
+        let fails: [str] = report.failures.view_of()
+        for i in 0u64..fails.len {
+            buf.push_str("\nFAIL: ")
+            buf.push_str(fails[i])
+        }
+        return write_diag_and_err(buf.into_str_lossy(), mut out, ERR_INTERPRET)
+    }
+
+    copy_bytes_to_out(buf.view_of(), mut out)
+}
+
+/// Compiles the first function in `clif` to raw native machine code bytes (`arch`: `0=x86_64`, `1=aarch64`;
+/// `opt_level`: `0=None`, `1=Speed`, `2=SpeedAndSize`) and writes them into `out`.
+@export("branelift_compile_clif")
+pub fn capi_compile_clif(clif: [u8], arch: u32, opt_level: u32, mut out: [u8]) -> i32 {
+    let src = try {
+        decode_utf8(clif)?
+    } catch {
+        err => return write_diag_and_err("invalid UTF-8 input: ${std.text.show(err)}", mut out, ERR_INVALID_UTF8)
+    }
+
+    let target_arch: branelift_ir.Arch = if arch == ARCH_X86_64 {
+        branelift_ir.Arch.X86_64
+    } else if arch == ARCH_AARCH64 {
+        branelift_ir.Arch.Aarch64
+    } else {
+        return write_diag_and_err("unsupported architecture selector", mut out, ERR_UNSUPPORTED_TARGET)
+    }
+
+    let .Some(opt) = decode_opt_level(opt_level) else {
+        return write_diag_and_err("invalid optimization level", mut out, ERR_CODEGEN)
+    }
+
+    let tf = try {
+        branelift_reader.parse_test(src)?
+    } catch {
+        e => return write_diag_and_err("parse error: ${std.text.show(e)}", mut out, ERR_PARSE)
+    }
+
+    let first_fn: Option<branelift_ir.Function> = .None
+    for entry in move tf.functions {
+        if first_fn.is_none() {
+            first_fn = .Some(move entry.function)
+        }
+    }
+    let .Some(func) = first_fn else {
+        return write_diag_and_err("parse error: no functions found in CLIF input", mut out, ERR_PARSE)
+    }
+
+    let flags = tf.flags.with_opt_level(opt)
+    let triple = branelift_ir.TargetTriple.new(target_arch, branelift_ir.OperatingSystem.Linux)
+    let isa = try {
+        branelift_codegen.TargetIsa.from_triple(triple, flags)?
+    } catch {
+        e => return write_diag_and_err(std.text.show(e), mut out, ERR_UNSUPPORTED_TARGET)
+    }
+
+    let compiled = try {
+        branelift_codegen.compile_function(move func, isa)?
+    } catch {
+        e => {
+            let code: i32 = match e {
+                .Verifier(_) => ERR_VERIFY,
+                .Codegen(_) => ERR_CODEGEN,
+                .UnsupportedTarget(_) => ERR_UNSUPPORTED_TARGET,
+            }
+            return write_diag_and_err(std.text.show(e), mut out, code)
+        }
+    }
+
+    copy_bytes_to_out(compiled.bytes.view_of(), mut out)
+}
+
+/// Compiles all functions in `clif` via `branelift_object.ObjectModule` for the given target `triple`
+/// (`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`,
+/// `aarch64-unknown-linux-gnu`, `arm64-apple-ios17.0`, `aarch64-unknown-linux-android28`, etc.)
+/// into a complete relocatable ELF64 / PE-COFF / Mach-O 64 object file written into `out`.
+@export("branelift_emit_object")
+pub fn capi_emit_object(clif: [u8], triple: [u8], opt_level: u32, mut out: [u8]) -> i32 {
+    let src = try {
+        decode_utf8(clif)?
+    } catch {
+        err => return write_diag_and_err("invalid UTF-8 CLIF input: ${std.text.show(err)}", mut out, ERR_INVALID_UTF8)
+    }
+
+    let triple_raw = try {
+        decode_utf8(triple)?
+    } catch {
+        err => return write_diag_and_err("invalid UTF-8 target triple: ${std.text.show(err)}", mut out, ERR_INVALID_UTF8)
+    }
+
+    let .Some(opt) = decode_opt_level(opt_level) else {
+        return write_diag_and_err("invalid optimization level", mut out, ERR_CODEGEN)
+    }
+
+    let tf = try {
+        branelift_reader.parse_test(src)?
+    } catch {
+        e => return write_diag_and_err("parse error: ${std.text.show(e)}", mut out, ERR_PARSE)
+    }
+
+    let flags = tf.flags.with_opt_level(opt)
+    let normalized_triple = normalize_target_triple(triple_raw)
+    let builder = try {
+        branelift_object.ObjectBuilder.from_triple_str(normalized_triple, flags)?
+    } catch {
+        e => return write_diag_and_err(std.text.show(e), mut out, ERR_UNSUPPORTED_TARGET)
+    }
+
+    let obj_mod = builder.finish()
+    let target_cc = obj_mod.call_conv()
+    let declared: Vec<(branelift_module.FuncId, branelift_ir.Function)> =
+        Vec.with_capacity<(branelift_module.FuncId, branelift_ir.Function)>(tf.functions.len())
+
+    for entry in move tf.functions {
+        let func = move entry.function
+        let sym_name = strip_leading_percent(std.text.show(func.name))
+        func.signature.call_conv = target_cc
+
+        try {
+            branelift_opt.verify_function(func, flags)?
+        } catch {
+            verrs => return write_diag_and_err(
+                "verify error in $sym_name: ${std.text.show(verrs)}",
+                mut out,
+                ERR_VERIFY,
+            )
+        }
+
+        let fid = try {
+            obj_mod.declare_function(sym_name, branelift_module.Linkage.Export, func.signature.clone())?
+        } catch {
+            e => return write_diag_and_err(std.text.show(e), mut out, ERR_CODEGEN)
+        }
+        declared.push((fid, move func))
+    }
+
+    for pair in move declared {
+        try {
+            obj_mod.define_function(pair.0, move pair.1)?
+        } catch {
+            e => return write_diag_and_err(std.text.show(e), mut out, ERR_CODEGEN)
+        }
+    }
+
+    let product = try {
+        obj_mod.finish()?
+    } catch {
+        e => return write_diag_and_err(std.text.show(e), mut out, ERR_CODEGEN)
+    }
+
+    copy_bytes_to_out(product.bytes_view(), mut out)
+}
+
+/// Compiles ISLE rule source in `isle` into generated Blood source code written into `out`.
+@export("branelift_compile_isle")
+pub fn capi_compile_isle(isle: [u8], mut out: [u8]) -> i32 {
+    let src = try {
+        decode_utf8(isle)?
+    } catch {
+        err => return write_diag_and_err("invalid UTF-8 input: ${std.text.show(err)}", mut out, ERR_INVALID_UTF8)
+    }
+
+    let inputs: Vec<(str, str)> = [("input.isle", move src)]
+    let generated = try {
+        branelift_isle.compile_sources(inputs, branelift_isle.CodegenOptions.default())?
+    } catch {
+        e => {
+            let code: i32 = match e {
+                .ParseError { .. } => ERR_PARSE,
+                .TypeError { .. } | .OverlapError { .. } | .UnreachableError { .. } | .RecursionError { .. } => ERR_CODEGEN,
+            }
+            return write_diag_and_err(std.text.show(e), mut out, code)
+        }
+    }
+
+    copy_str_to_out(generated, mut out)
+}
+
+/// Parses `clif` and writes Graphviz DOT control-flow graphs for all functions into `out`.
+@export("branelift_print_cfg")
+pub fn capi_print_cfg_dot(clif: [u8], mut out: [u8]) -> i32 {
+    let src = try {
+        decode_utf8(clif)?
+    } catch {
+        err => return write_diag_and_err("invalid UTF-8 input: ${std.text.show(err)}", mut out, ERR_INVALID_UTF8)
+    }
+
+    let dots = try {
+        branelift_filetests.render_cfg_dot(src)?
+    } catch {
+        e => return write_diag_and_err("parse error: ${std.text.show(e)}", mut out, ERR_PARSE)
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    for i in 0u64..dots.len() {
+        if i > 0u64 {
+            buf.push_byte('\n')
+        }
+        buf.push_str(dots[i])
+    }
+    copy_bytes_to_out(buf.view_of(), mut out)
+}

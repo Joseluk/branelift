@@ -1,0 +1,282 @@
+/// Pure Blood unit tests exercising every exported C11 ABI function in `branelift_capi`,
+/// including success paths, native x86-64/AArch64 codegen, ELF64/PE-COFF/Mach-O 64 object emission,
+/// ISLE compilation, CFG printing, buffer-too-small handling, and invalid UTF-8 diagnostics.
+namespace branelift_capi
+
+/// Converts a `str` to an owned byte vector for passing as `[u8]` into `capi_*` functions.
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out = Vec.with_capacity<u8>(raw.len)
+    for i in 0u64..raw.len {
+        out.push(raw[i])
+    }
+    out
+}
+
+/// Decodes the first `len` bytes of `buf` as UTF-8 for assertions.
+priv fn decode_prefix(buf: [u8], len: i32) -> str {
+    let n: u64 = len.to_u64()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        b.push_byte(buf[i])
+    }
+    b.into_str_lossy()
+}
+
+/// Reads the first non-zero prefix of `buf` for error diagnostic checks.
+priv fn decode_nonzero_prefix(buf: [u8]) -> str {
+    let end: u64 = 0u64
+    while end < buf.len && buf[end] != 0u8 {
+        end += 1u64
+    }
+    let b = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        b.push_byte(buf[i])
+    }
+    b.into_str_lossy()
+}
+
+/// Sample valid two-argument CLIF addition function.
+priv const SAMPLE_ADD_CLIF: str = "function %add(i64, i64) -> i64 {\nblock0(v0: i64, v1: i64):\n    v2 = iadd v0, v1\n    return v2\n}\n"
+
+/// Sample CLIF with constant-foldable arithmetic for optimization tests.
+priv const SAMPLE_FOLD_CLIF: str = "function %fold() -> i64 {\nblock0:\n    v0 = iconst.i64 19\n    v1 = iconst.i64 23\n    v2 = iadd v0, v1\n    return v2\n}\n"
+
+/// Sample CLIF with branching control flow for CFG printing tests.
+priv const SAMPLE_BRANCH_CLIF: str = "function %branch(i32) -> i64 {\nblock0(v0: i32):\n    brif v0, block1, block2\nblock1:\n    v1 = iconst.i64 10\n    return v1\nblock2:\n    v2 = iconst.i64 20\n    return v2\n}\n"
+
+/// Sample CLIF with interpreter run directives.
+priv const SAMPLE_INTERP_PASS_CLIF: str = "test interpret\nfunction %add(i64, i64) -> i64 {\nblock0(v0: i64, v1: i64):\n    v2 = iadd v0, v1\n    return v2\n}\n; run: %add(20, 22) == 42\n; run: %add(-5, 5) == 0\n"
+
+/// Sample CLIF with a deliberately failing interpreter assertion.
+priv const SAMPLE_INTERP_FAIL_CLIF: str = "test interpret\nfunction %add(i64, i64) -> i64 {\nblock0(v0: i64, v1: i64):\n    v2 = iadd v0, v1\n    return v2\n}\n; run: %add(2, 2) == 5\n"
+
+/// Sample multi-function CLIF exercising intra-module function calls in object emission.
+priv const SAMPLE_MULTI_FN_CLIF: str = "function %helper(i64) -> i64 {\nblock0(v0: i64):\n    v1 = iconst.i64 1\n    v2 = iadd v0, v1\n    return v2\n}\n\nfunction %caller(i64) -> i64 {\n    fn0 = %helper(i64) -> i64\nblock0(v0: i64):\n    v1 = call fn0(v0)\n    return v1\n}\n"
+
+/// Sample invalid CLIF triggering a verifier type mismatch error.
+priv const SAMPLE_VERIFY_ERR_CLIF: str = "function %bad(i64) -> i32 {\nblock0(v0: i64):\n    return v0\n}\n"
+
+/// Sample valid ISLE source for `capi_compile_isle`.
+priv const SAMPLE_ISLE: str = "(type Value (primitive u64))\n(decl lower (Value) Value)\n(rule (lower x) x)\n"
+
+test "capi version writes semver and detects small buffer" {
+    let buf = Vec.filled<u8>(16u64, 0u8)
+    let n = capi_version(mut buf.view_of_mut())
+    assert(n == 5i32)
+    assert(decode_prefix(buf.view_of(), n) == "0.1.0")
+
+    let tiny = Vec.filled<u8>(2u64, 0u8)
+    let small_res = capi_version(mut tiny.view_of_mut())
+    assert(small_res == ERR_BUFFER_TOO_SMALL)
+    assert(tiny[0] == '0' && tiny[1] == '.')
+}
+
+test "capi verify clif accepts valid ir and diagnoses parse verifier and utf8 errors" {
+    let err_buf = Vec.filled<u8>(512u64, 0u8)
+    let valid_in = str_bytes(SAMPLE_ADD_CLIF)
+    assert(capi_verify_clif(valid_in.view_of(), mut err_buf.view_of_mut()) == 0i32)
+
+    let bad_utf8: [u8] = [0xFFu8, 0xFEu8, 0x80u8]
+    let utf8_err = Vec.filled<u8>(128u64, 0u8)
+    assert(capi_verify_clif(bad_utf8, mut utf8_err.view_of_mut()) == ERR_INVALID_UTF8)
+    assert(decode_nonzero_prefix(utf8_err.view_of()).contains("UTF-8"))
+
+    let bad_syntax = str_bytes("function %broken( {\n")
+    let parse_err = Vec.filled<u8>(256u64, 0u8)
+    assert(capi_verify_clif(bad_syntax.view_of(), mut parse_err.view_of_mut()) == ERR_PARSE)
+    assert(decode_nonzero_prefix(parse_err.view_of()).contains("parse error"))
+
+    let bad_ir = str_bytes(SAMPLE_VERIFY_ERR_CLIF)
+    let verify_err = Vec.filled<u8>(512u64, 0u8)
+    assert(capi_verify_clif(bad_ir.view_of(), mut verify_err.view_of_mut()) == ERR_VERIFY)
+    assert(!decode_nonzero_prefix(verify_err.view_of()).is_empty())
+
+    let empty_err: Vec<u8> = Vec.new<u8>()
+    assert(capi_verify_clif(bad_ir.view_of(), mut empty_err.view_of_mut()) == ERR_VERIFY)
+}
+
+test "capi format clif prints canonical ir and handles small buffer and errors" {
+    let src = str_bytes(SAMPLE_ADD_CLIF)
+    let out = Vec.filled<u8>(1024u64, 0u8)
+    let n = capi_format_clif(src.view_of(), mut out.view_of_mut())
+    assert(n > 0i32)
+    let formatted = decode_prefix(out.view_of(), n)
+    assert(formatted.contains("function %add"))
+    assert(formatted.contains("iadd v0, v1"))
+
+    let tiny = Vec.filled<u8>(8u64, 0u8)
+    assert(capi_format_clif(src.view_of(), mut tiny.view_of_mut()) == ERR_BUFFER_TOO_SMALL)
+
+    let bad_utf8: [u8] = [0xC3u8, 0x28u8]
+    assert(capi_format_clif(bad_utf8, mut out.view_of_mut()) == ERR_INVALID_UTF8)
+
+    let bad_syntax = str_bytes("not valid clif")
+    assert(capi_format_clif(bad_syntax.view_of(), mut out.view_of_mut()) == ERR_PARSE)
+}
+
+test "capi optimize clif folds constants at speed and rejects invalid levels" {
+    let src = str_bytes(SAMPLE_FOLD_CLIF)
+    let out = Vec.filled<u8>(2048u64, 0u8)
+
+    let n_none = capi_optimize_clif(src.view_of(), OPT_NONE, mut out.view_of_mut())
+    assert(n_none > 0i32)
+    let clif_none = decode_prefix(out.view_of(), n_none)
+    assert(clif_none.contains("iadd"))
+
+    let n_speed = capi_optimize_clif(src.view_of(), OPT_SPEED, mut out.view_of_mut())
+    assert(n_speed > 0i32)
+    let clif_speed = decode_prefix(out.view_of(), n_speed)
+    assert(clif_speed.contains("iconst.i64 42"))
+
+    let n_size = capi_optimize_clif(src.view_of(), OPT_SPEED_AND_SIZE, mut out.view_of_mut())
+    assert(n_size > 0i32)
+    assert(decode_prefix(out.view_of(), n_size).contains("42"))
+
+    assert(capi_optimize_clif(src.view_of(), 99u32, mut out.view_of_mut()) == ERR_CODEGEN)
+
+    let bad_ir = str_bytes(SAMPLE_VERIFY_ERR_CLIF)
+    assert(capi_optimize_clif(bad_ir.view_of(), OPT_SPEED, mut out.view_of_mut()) == ERR_VERIFY)
+
+    let tiny = Vec.filled<u8>(4u64, 0u8)
+    assert(capi_optimize_clif(src.view_of(), OPT_SPEED, mut tiny.view_of_mut()) == ERR_BUFFER_TOO_SMALL)
+}
+
+test "capi interpret clif summarizes passing runs and reports failures" {
+    let pass_src = str_bytes(SAMPLE_INTERP_PASS_CLIF)
+    let out = Vec.filled<u8>(512u64, 0u8)
+    let n = capi_interpret_clif(pass_src.view_of(), mut out.view_of_mut())
+    assert(n > 0i32)
+    let summary = decode_prefix(out.view_of(), n)
+    assert(summary.contains("passed=3"))
+    assert(summary.contains("failed=0"))
+    assert(summary.contains("funcs=1"))
+    assert(summary.contains("checks=2"))
+
+    let fail_src = str_bytes(SAMPLE_INTERP_FAIL_CLIF)
+    let fail_out = Vec.filled<u8>(512u64, 0u8)
+    assert(capi_interpret_clif(fail_src.view_of(), mut fail_out.view_of_mut()) == ERR_INTERPRET)
+    assert(decode_nonzero_prefix(fail_out.view_of()).contains("failed=1"))
+
+    let tiny = Vec.filled<u8>(4u64, 0u8)
+    assert(capi_interpret_clif(pass_src.view_of(), mut tiny.view_of_mut()) == ERR_BUFFER_TOO_SMALL)
+
+    let bad_utf8: [u8] = [0x80u8]
+    assert(capi_interpret_clif(bad_utf8, mut out.view_of_mut()) == ERR_INVALID_UTF8)
+}
+
+test "capi compile clif emits x86_64 and aarch64 native machine code" {
+    let src = str_bytes(SAMPLE_ADD_CLIF)
+    let x64_buf = Vec.filled<u8>(4096u64, 0u8)
+    let x64_len = capi_compile_clif(src.view_of(), ARCH_X86_64, OPT_SPEED, mut x64_buf.view_of_mut())
+    assert(x64_len > 0i32)
+
+    let arm_buf = Vec.filled<u8>(4096u64, 0u8)
+    let arm_len = capi_compile_clif(src.view_of(), ARCH_AARCH64, OPT_SPEED, mut arm_buf.view_of_mut())
+    assert(arm_len > 0i32)
+    assert(arm_len % 4i32 == 0i32)
+
+    assert(capi_compile_clif(src.view_of(), 7u32, OPT_NONE, mut x64_buf.view_of_mut()) == ERR_UNSUPPORTED_TARGET)
+    assert(capi_compile_clif(src.view_of(), ARCH_X86_64, 9u32, mut x64_buf.view_of_mut()) == ERR_CODEGEN)
+
+    let empty_clif = str_bytes("; just a comment\n")
+    assert(capi_compile_clif(empty_clif.view_of(), ARCH_X86_64, OPT_NONE, mut x64_buf.view_of_mut()) == ERR_PARSE)
+
+    let tiny = Vec.filled<u8>(1u64, 0u8)
+    assert(capi_compile_clif(src.view_of(), ARCH_X86_64, OPT_NONE, mut tiny.view_of_mut()) == ERR_BUFFER_TOO_SMALL)
+}
+
+test "capi emit object produces elf64 coff macho64 and mobile target objects" {
+    let src = str_bytes(SAMPLE_MULTI_FN_CLIF)
+    let out = Vec.filled<u8>(16384u64, 0u8)
+
+    // ELF64 x86-64 (\x7fELF, e_machine = 62)
+    let elf_x64_triple = str_bytes("x86_64-unknown-linux-gnu")
+    let elf_x64_len = capi_emit_object(src.view_of(), elf_x64_triple.view_of(), OPT_SPEED, mut out.view_of_mut())
+    assert(elf_x64_len > 64i32)
+    assert(out[0] == 0x7Fu8 && out[1] == 'E' && out[2] == 'L' && out[3] == 'F')
+    assert(out[18] == 62u8 && out[19] == 0u8)
+
+    // ELF64 AArch64 (\x7fELF, e_machine = 183)
+    let elf_arm_triple = str_bytes("aarch64-unknown-linux-gnu")
+    let elf_arm_len = capi_emit_object(src.view_of(), elf_arm_triple.view_of(), OPT_SPEED, mut out.view_of_mut())
+    assert(elf_arm_len > 64i32)
+    assert(out[0] == 0x7Fu8 && out[1] == 'E' && out[2] == 'L' && out[3] == 'F')
+    assert(out[18] == 183u8 && out[19] == 0u8)
+
+    // Windows PE/COFF x86-64 (Machine = 0x8664 little-endian)
+    let coff_triple = str_bytes("x86_64-pc-windows-msvc")
+    let coff_len = capi_emit_object(src.view_of(), coff_triple.view_of(), OPT_NONE, mut out.view_of_mut())
+    assert(coff_len > 20i32)
+    assert(out[0] == 0x64u8 && out[1] == 0x86u8)
+
+    // macOS Mach-O 64 AArch64 (MH_MAGIC_64 = 0xFEEDFACF little-endian)
+    let macho_triple = str_bytes("aarch64-apple-darwin")
+    let macho_len = capi_emit_object(src.view_of(), macho_triple.view_of(), OPT_SPEED, mut out.view_of_mut())
+    assert(macho_len > 32i32)
+    assert(out[0] == 0xCFu8 && out[1] == 0xFAu8 && out[2] == 0xEDu8 && out[3] == 0xFEu8)
+
+    // Mobile targets: iOS arm64 -> Mach-O 64, Android arm64 -> ELF64
+    let ios_triple = str_bytes("arm64-apple-ios17.0")
+    let ios_len = capi_emit_object(src.view_of(), ios_triple.view_of(), OPT_SPEED, mut out.view_of_mut())
+    assert(ios_len > 32i32)
+    assert(out[0] == 0xCFu8 && out[1] == 0xFAu8 && out[2] == 0xEDu8 && out[3] == 0xFEu8)
+
+    let android_triple = str_bytes("aarch64-unknown-linux-android28")
+    let android_len = capi_emit_object(src.view_of(), android_triple.view_of(), OPT_SPEED, mut out.view_of_mut())
+    assert(android_len > 64i32)
+    assert(out[0] == 0x7Fu8 && out[1] == 'E' && out[2] == 'L' && out[3] == 'F')
+
+    // Error paths: unsupported target, invalid UTF-8 triple, small buffer
+    let bad_triple = str_bytes("riscv64-unknown-linux-gnu")
+    assert(capi_emit_object(src.view_of(), bad_triple.view_of(), OPT_NONE, mut out.view_of_mut()) == ERR_UNSUPPORTED_TARGET)
+
+    let bad_utf8: [u8] = [0xFFu8]
+    assert(capi_emit_object(src.view_of(), bad_utf8, OPT_NONE, mut out.view_of_mut()) == ERR_INVALID_UTF8)
+
+    let tiny = Vec.filled<u8>(16u64, 0u8)
+    assert(capi_emit_object(src.view_of(), elf_x64_triple.view_of(), OPT_NONE, mut tiny.view_of_mut()) == ERR_BUFFER_TOO_SMALL)
+}
+
+test "capi compile isle generates blood code and handles errors" {
+    let src = str_bytes(SAMPLE_ISLE)
+    let out = Vec.filled<u8>(8192u64, 0u8)
+    let n = capi_compile_isle(src.view_of(), mut out.view_of_mut())
+    assert(n > 0i32)
+    let generated = decode_prefix(out.view_of(), n)
+    assert(generated.contains("namespace isle_generated"))
+    assert(generated.contains("constructor_lower"))
+
+    let bad_parse = str_bytes("(rule (unclosed")
+    assert(capi_compile_isle(bad_parse.view_of(), mut out.view_of_mut()) == ERR_PARSE)
+
+    let bad_type = str_bytes("(rule (unknown_term x) x)\n")
+    assert(capi_compile_isle(bad_type.view_of(), mut out.view_of_mut()) == ERR_CODEGEN)
+
+    let bad_utf8: [u8] = [0xFEu8, 0xFFu8]
+    assert(capi_compile_isle(bad_utf8, mut out.view_of_mut()) == ERR_INVALID_UTF8)
+
+    let tiny = Vec.filled<u8>(8u64, 0u8)
+    assert(capi_compile_isle(src.view_of(), mut tiny.view_of_mut()) == ERR_BUFFER_TOO_SMALL)
+}
+
+test "capi print cfg emits graphviz dot and handles errors" {
+    let src = str_bytes(SAMPLE_BRANCH_CLIF)
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let n = capi_print_cfg_dot(src.view_of(), mut out.view_of_mut())
+    assert(n > 0i32)
+    let dot = decode_prefix(out.view_of(), n)
+    assert(dot.starts_with("digraph \""))
+    assert(dot.contains("shape=record"))
+    assert(dot.contains("block1"))
+    assert(dot.contains("block2"))
+
+    let bad_syntax = str_bytes("function %oops")
+    assert(capi_print_cfg_dot(bad_syntax.view_of(), mut out.view_of_mut()) == ERR_PARSE)
+
+    let bad_utf8: [u8] = [0x80u8, 0x81u8]
+    assert(capi_print_cfg_dot(bad_utf8, mut out.view_of_mut()) == ERR_INVALID_UTF8)
+
+    let tiny = Vec.filled<u8>(10u64, 0u8)
+    assert(capi_print_cfg_dot(src.view_of(), mut tiny.view_of_mut()) == ERR_BUFFER_TOO_SMALL)
+}
