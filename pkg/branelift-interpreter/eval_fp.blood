@@ -1,0 +1,463 @@
+/// IEEE-754 floating-point arithmetic, comparisons (`FloatCC`), rounding, conversions, and `bitcast`.
+namespace branelift_interpreter
+
+/// Exact IEEE-754 `f64` representation of `2^63` (`0x43E0_0000_0000_0000`).
+priv const F64_TWO_POW_63_BITS: u64 = 0x43E0_0000_0000_0000u64
+
+/// Exact IEEE-754 `f64` representation of `-2^63` (`0xC3E0_0000_0000_0000`).
+priv const F64_NEG_TWO_POW_63_BITS: u64 = 0xC3E0_0000_0000_0000u64
+
+/// Exact IEEE-754 `f64` representation of `2^64` (`0x43F0_0000_0000_0000`).
+priv const F64_TWO_POW_64_BITS: u64 = 0x43F0_0000_0000_0000u64
+
+/// Sign bit mask for IEEE-754 binary32.
+priv const F32_SIGN_MASK: u32 = 0x8000_0000u32
+
+/// Sign bit mask for IEEE-754 binary64.
+priv const F64_SIGN_MASK: u64 = 0x8000_0000_0000_0000u64
+
+/// Returns `true` if `bits` encodes an IEEE-754 binary32 NaN.
+@inline
+priv fn f32_bits_is_nan(bits: u32) -> bool {
+    (bits & 0x7F80_0000u32) == 0x7F80_0000u32 && (bits & 0x007F_FFFFu32) != 0u32
+}
+
+/// Returns `true` if `bits` encodes an IEEE-754 binary64 NaN.
+@inline
+priv fn f64_bits_is_nan(bits: u64) -> bool {
+    (bits & 0x7FF0_0000_0000_0000u64) == 0x7FF0_0000_0000_0000u64
+        && (bits & 0x000F_FFFF_FFFF_FFFFu64) != 0u64
+}
+
+/// Evaluates `fadd`.
+pub fn eval_fadd(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.F32(a), .F32(b)) => DataValue.f32(std.f32.from_bits(a) + std.f32.from_bits(b)),
+        (.F64(a), .F64(b)) => DataValue.f64(std.f64.from_bits(a) + std.f64.from_bits(b)),
+        _ => fail .TypeMismatch("fadd requires matching float operands"),
+    }
+}
+
+/// Evaluates `fsub`.
+pub fn eval_fsub(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.F32(a), .F32(b)) => DataValue.f32(std.f32.from_bits(a) - std.f32.from_bits(b)),
+        (.F64(a), .F64(b)) => DataValue.f64(std.f64.from_bits(a) - std.f64.from_bits(b)),
+        _ => fail .TypeMismatch("fsub requires matching float operands"),
+    }
+}
+
+/// Evaluates `fmul`.
+pub fn eval_fmul(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.F32(a), .F32(b)) => DataValue.f32(std.f32.from_bits(a) * std.f32.from_bits(b)),
+        (.F64(a), .F64(b)) => DataValue.f64(std.f64.from_bits(a) * std.f64.from_bits(b)),
+        _ => fail .TypeMismatch("fmul requires matching float operands"),
+    }
+}
+
+/// Evaluates `fdiv`.
+pub fn eval_fdiv(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.F32(a), .F32(b)) => DataValue.f32(std.f32.from_bits(a) / std.f32.from_bits(b)),
+        (.F64(a), .F64(b)) => DataValue.f64(std.f64.from_bits(a) / std.f64.from_bits(b)),
+        _ => fail .TypeMismatch("fdiv requires matching float operands"),
+    }
+}
+
+/// Evaluates `sqrt`.
+pub fn eval_sqrt(arg: DataValue) -> DataValue fails { InterpError } {
+    match arg {
+        .F32(a) => DataValue.f32(std.f32.sqrt(std.f32.from_bits(a))),
+        .F64(a) => DataValue.f64(std.f64.sqrt(std.f64.from_bits(a))),
+        _ => fail .TypeMismatch("sqrt requires a float operand"),
+    }
+}
+
+/// Evaluates fused multiply-add `fma(a, b, c) = a * b + c`.
+pub fn eval_fma(a: DataValue, b: DataValue, c: DataValue) -> DataValue fails { InterpError } {
+    match (a, b, c) {
+        (.F32(x), .F32(y), .F32(z)) => DataValue.f32(
+            std.f32.fma(std.f32.from_bits(x), std.f32.from_bits(y), std.f32.from_bits(z)),
+        ),
+        (.F64(x), .F64(y), .F64(z)) => DataValue.f64(
+            std.f64.fma(std.f64.from_bits(x), std.f64.from_bits(y), std.f64.from_bits(z)),
+        ),
+        _ => fail .TypeMismatch("fma requires matching float operands"),
+    }
+}
+
+/// Evaluates `fmin` with Cranelift NaN-propagating and signed-zero (`-0.0 < +0.0`) semantics.
+pub fn eval_fmin(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.F32(a), .F32(b)) => {
+            if f32_bits_is_nan(a) { return lhs }
+            if f32_bits_is_nan(b) { return rhs }
+            let fa: f32 = std.f32.from_bits(a)
+            let fb: f32 = std.f32.from_bits(b)
+            if fa == 0.0f32 && fb == 0.0f32 {
+                if (a & F32_SIGN_MASK) != 0u32 { lhs } else { rhs }
+            } else if fa < fb {
+                lhs
+            } else {
+                rhs
+            }
+        }
+        (.F64(a), .F64(b)) => {
+            if f64_bits_is_nan(a) { return lhs }
+            if f64_bits_is_nan(b) { return rhs }
+            let fa: f64 = std.f64.from_bits(a)
+            let fb: f64 = std.f64.from_bits(b)
+            if fa == 0.0f64 && fb == 0.0f64 {
+                if (a & F64_SIGN_MASK) != 0u64 { lhs } else { rhs }
+            } else if fa < fb {
+                lhs
+            } else {
+                rhs
+            }
+        }
+        _ => fail .TypeMismatch("fmin requires matching float operands"),
+    }
+}
+
+/// Evaluates `fmax` with Cranelift NaN-propagating and signed-zero (`+0.0 > -0.0`) semantics.
+pub fn eval_fmax(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.F32(a), .F32(b)) => {
+            if f32_bits_is_nan(a) { return lhs }
+            if f32_bits_is_nan(b) { return rhs }
+            let fa: f32 = std.f32.from_bits(a)
+            let fb: f32 = std.f32.from_bits(b)
+            if fa == 0.0f32 && fb == 0.0f32 {
+                if (a & F32_SIGN_MASK) != 0u32 { rhs } else { lhs }
+            } else if fa > fb {
+                lhs
+            } else {
+                rhs
+            }
+        }
+        (.F64(a), .F64(b)) => {
+            if f64_bits_is_nan(a) { return lhs }
+            if f64_bits_is_nan(b) { return rhs }
+            let fa: f64 = std.f64.from_bits(a)
+            let fb: f64 = std.f64.from_bits(b)
+            if fa == 0.0f64 && fb == 0.0f64 {
+                if (a & F64_SIGN_MASK) != 0u64 { rhs } else { lhs }
+            } else if fa > fb {
+                lhs
+            } else {
+                rhs
+            }
+        }
+        _ => fail .TypeMismatch("fmax requires matching float operands"),
+    }
+}
+
+/// Evaluates IEEE-754 `fneg` by flipping the sign bit directly (preserves NaN payloads and `-0.0`).
+pub fn eval_fneg(arg: DataValue) -> DataValue fails { InterpError } {
+    match arg {
+        .F32(a) => .F32(a ^ F32_SIGN_MASK),
+        .F64(a) => .F64(a ^ F64_SIGN_MASK),
+        _ => fail .TypeMismatch("fneg requires a float operand"),
+    }
+}
+
+/// Evaluates IEEE-754 `fabs` by clearing the sign bit directly.
+pub fn eval_fabs(arg: DataValue) -> DataValue fails { InterpError } {
+    match arg {
+        .F32(a) => .F32(a & (F32_SIGN_MASK ^ std.u32.MAX)),
+        .F64(a) => .F64(a & (F64_SIGN_MASK ^ std.u64.MAX)),
+        _ => fail .TypeMismatch("fabs requires a float operand"),
+    }
+}
+
+/// Evaluates IEEE-754 `fcopysign` by copying the sign bit of `sign` onto `mag`.
+pub fn eval_fcopysign(mag: DataValue, sign: DataValue) -> DataValue fails { InterpError } {
+    match (mag, sign) {
+        (.F32(a), .F32(b)) => .F32((a & (F32_SIGN_MASK ^ std.u32.MAX)) | (b & F32_SIGN_MASK)),
+        (.F64(a), .F64(b)) => .F64((a & (F64_SIGN_MASK ^ std.u64.MAX)) | (b & F64_SIGN_MASK)),
+        _ => fail .TypeMismatch("fcopysign requires matching float operands"),
+    }
+}
+
+/// Evaluates `fcmp` across all 14 `FloatCC` variants with exact IEEE-754 ordered/unordered NaN
+/// and `-0.0 == +0.0` semantics, returning `DataValue.I8(0 | 1)`.
+pub fn eval_fcmp(
+    cc: branelift_ir.FloatCC,
+    lhs: DataValue,
+    rhs: DataValue,
+) -> DataValue fails { InterpError } {
+    let (uno, eq, lt, gt): (bool, bool, bool, bool) = match (lhs, rhs) {
+        (.F32(a), .F32(b)) => {
+            let is_uno: bool = f32_bits_is_nan(a) || f32_bits_is_nan(b)
+            if is_uno {
+                (true, false, false, false)
+            } else {
+                let fa: f32 = std.f32.from_bits(a)
+                let fb: f32 = std.f32.from_bits(b)
+                (false, fa == fb, fa < fb, fa > fb)
+            }
+        }
+        (.F64(a), .F64(b)) => {
+            let is_uno: bool = f64_bits_is_nan(a) || f64_bits_is_nan(b)
+            if is_uno {
+                (true, false, false, false)
+            } else {
+                let fa: f64 = std.f64.from_bits(a)
+                let fb: f64 = std.f64.from_bits(b)
+                (false, fa == fb, fa < fb, fa > fb)
+            }
+        }
+        _ => fail .TypeMismatch("fcmp requires matching float operands"),
+    }
+    let res: bool = match cc {
+        .Ordered => !uno,
+        .Unordered => uno,
+        .Equal => eq,
+        .NotEqual => uno || lt || gt,
+        .OrderedNotEqual => lt || gt,
+        .UnorderedOrEqual => uno || eq,
+        .LessThan => lt,
+        .LessThanOrEqual => lt || eq,
+        .GreaterThan => gt,
+        .GreaterThanOrEqual => gt || eq,
+        .UnorderedOrLessThan => uno || lt,
+        .UnorderedOrLessThanOrEqual => uno || lt || eq,
+        .UnorderedOrGreaterThan => uno || gt,
+        .UnorderedOrGreaterThanOrEqual => uno || gt || eq,
+    }
+    flag_dv(res)
+}
+
+/// Evaluates `ceil`, `floor`, `trunc`, and `nearest` (round-to-nearest ties-to-even).
+pub fn eval_float_round(
+    op: branelift_ir.Opcode,
+    arg: DataValue,
+) -> DataValue fails { InterpError } {
+    match arg {
+        .F32(bits) => {
+            if f32_bits_is_nan(bits) {
+                return arg
+            }
+            let x: f32 = std.f32.from_bits(bits)
+            let r: f32 = match op {
+                .Ceil => std.f32.ceil(x),
+                .Floor => std.f32.floor(x),
+                .Trunc => std.f32.trunc(x),
+                .Nearest => std.f32.round_ties_even(x),
+                _ => fail .UnimplementedOpcode(op),
+            }
+            DataValue.f32(r)
+        }
+        .F64(bits) => {
+            if f64_bits_is_nan(bits) {
+                return arg
+            }
+            let x: f64 = std.f64.from_bits(bits)
+            let r: f64 = match op {
+                .Ceil => std.f64.ceil(x),
+                .Floor => std.f64.floor(x),
+                .Trunc => std.f64.trunc(x),
+                .Nearest => std.f64.round_ties_even(x),
+                _ => fail .UnimplementedOpcode(op),
+            }
+            DataValue.f64(r)
+        }
+        _ => fail .TypeMismatch("float rounding op requires a float operand"),
+    }
+}
+
+/// Evaluates `fpromote` (`f32 -> f64`).
+pub fn eval_fpromote(arg: DataValue, dst_ty: branelift_ir.Type) -> DataValue fails { InterpError } {
+    if dst_ty != branelift_ir.F64 {
+        fail .TypeMismatch("fpromote target must be f64")
+    }
+    match arg {
+        .F32(bits) => DataValue.f64(std.f32.from_bits(bits).to_f64()),
+        _ => fail .TypeMismatch("fpromote operand must be f32"),
+    }
+}
+
+/// Evaluates `fdemote` (`f64 -> f32`).
+pub fn eval_fdemote(arg: DataValue, dst_ty: branelift_ir.Type) -> DataValue fails { InterpError } {
+    if dst_ty != branelift_ir.F32 {
+        fail .TypeMismatch("fdemote target must be f32")
+    }
+    match arg {
+        .F64(bits) => DataValue.f32(std.f64.from_bits(bits).to_f32()),
+        _ => fail .TypeMismatch("fdemote operand must be f64"),
+    }
+}
+
+/// Evaluates `fcvt_from_uint` and `fcvt_from_sint`.
+pub fn eval_fcvt_from_int(
+    arg: DataValue,
+    dst_ty: branelift_ir.Type,
+    is_signed: bool,
+) -> DataValue fails { InterpError } {
+    if dst_ty == branelift_ir.F32 {
+        let f: f32 = if is_signed {
+            match arg {
+                .I8(x) => x.to_f32(),
+                .I16(x) => x.to_f32(),
+                .I32(x) => x.to_f32(),
+                .I64(x) => x.to_f32(),
+                _ => fail .TypeMismatch("fcvt_from_sint requires I8..I64 operand"),
+            }
+        } else {
+            match arg {
+                .I8(x) => x.to_u8().to_f32(),
+                .I16(x) => x.to_u16().to_f32(),
+                .I32(x) => x.cast_unsigned().to_f32(),
+                .I64(x) => x.cast_unsigned().to_f32(),
+                _ => fail .TypeMismatch("fcvt_from_uint requires I8..I64 operand"),
+            }
+        }
+        DataValue.f32(f)
+    } else if dst_ty == branelift_ir.F64 {
+        let f: f64 = if is_signed {
+            match arg {
+                .I8(x) => x.to_f64(),
+                .I16(x) => x.to_f64(),
+                .I32(x) => x.to_f64(),
+                .I64(x) => x.to_f64(),
+                _ => fail .TypeMismatch("fcvt_from_sint requires I8..I64 operand"),
+            }
+        } else {
+            match arg {
+                .I8(x) => x.to_u8().to_f64(),
+                .I16(x) => x.to_u16().to_f64(),
+                .I32(x) => x.cast_unsigned().to_f64(),
+                .I64(x) => x.cast_unsigned().to_f64(),
+                _ => fail .TypeMismatch("fcvt_from_uint requires I8..I64 operand"),
+            }
+        }
+        DataValue.f64(f)
+    } else {
+        fail .TypeMismatch("fcvt_from_int target must be f32 or f64")
+    }
+}
+
+/// Returns `(lo, hi)` half-open valid range `[lo, hi)` in `f64` for converting a truncated float
+/// into integer type `dst_ty` (`is_signed` selects signed vs unsigned).
+priv fn fcvt_int_bounds(dst_ty: branelift_ir.Type, is_signed: bool) -> (f64, f64) fails { InterpError } {
+    if is_signed {
+        if dst_ty == branelift_ir.I8 {
+            (-128.0f64, 128.0f64)
+        } else if dst_ty == branelift_ir.I16 {
+            (-32768.0f64, 32768.0f64)
+        } else if dst_ty == branelift_ir.I32 {
+            (-2147483648.0f64, 2147483648.0f64)
+        } else if dst_ty == branelift_ir.I64 {
+            (std.f64.from_bits(F64_NEG_TWO_POW_63_BITS), std.f64.from_bits(F64_TWO_POW_63_BITS))
+        } else {
+            fail .TypeMismatch("unsupported target integer type for fcvt_to_sint")
+        }
+    } else {
+        if dst_ty == branelift_ir.I8 {
+            (0.0f64, 256.0f64)
+        } else if dst_ty == branelift_ir.I16 {
+            (0.0f64, 65536.0f64)
+        } else if dst_ty == branelift_ir.I32 {
+            (0.0f64, 4294967296.0f64)
+        } else if dst_ty == branelift_ir.I64 {
+            (0.0f64, std.f64.from_bits(F64_TWO_POW_64_BITS))
+        } else {
+            fail .TypeMismatch("unsupported target integer type for fcvt_to_uint")
+        }
+    }
+}
+
+/// Extracts `(is_nan, f64_value)` from an `F32` or `F64` `DataValue`.
+priv fn float_to_f64_checked(arg: DataValue) -> (bool, f64) fails { InterpError } {
+    match arg {
+        .F32(bits) => (f32_bits_is_nan(bits), std.f32.from_bits(bits).to_f64()),
+        .F64(bits) => (f64_bits_is_nan(bits), std.f64.from_bits(bits)),
+        _ => fail .TypeMismatch("fcvt_to_int requires an f32 or f64 operand"),
+    }
+}
+
+/// Converts an in-range truncated `f64` to an integer `DataValue` of type `dst_ty`.
+priv fn f64_in_range_to_int(
+    t: f64,
+    dst_ty: branelift_ir.Type,
+    is_signed: bool,
+) -> DataValue fails { InterpError } {
+    if is_signed {
+        let v: i64 = t.to_i64()
+        DataValue.from_i64_sext(dst_ty, v)?
+    } else {
+        let v: u64 = t.to_u64()
+        DataValue.from_u64_truncated(dst_ty, v)?
+    }
+}
+
+/// Returns the minimum or maximum `DataValue` of integer type `dst_ty` (`is_signed` / `is_max`).
+priv fn int_bound_dv(
+    dst_ty: branelift_ir.Type,
+    is_signed: bool,
+    is_max: bool,
+) -> DataValue fails { InterpError } {
+    let bounds = dst_ty.bounds(is_signed)
+    let bits: u64 = if is_max { bounds.1 } else { bounds.0 }
+    DataValue.from_u64_truncated(dst_ty, bits)?
+}
+
+/// Evaluates trapping `fcvt_to_uint` and `fcvt_to_sint`.
+///
+/// Traps `bad_toint` on NaN and `int_ovf` when the truncated value falls outside `[lo, hi)`.
+priv fn eval_fcvt_to_int_trap(
+    arg: DataValue,
+    dst_ty: branelift_ir.Type,
+    is_signed: bool,
+) -> EvalOutcome fails { InterpError } {
+    let info = float_to_f64_checked(arg)?
+    if info.0 {
+        return .Trap(branelift_ir.TrapCode.BadConversionToInteger)
+    }
+    let t: f64 = std.f64.trunc(info.1)
+    let bounds = fcvt_int_bounds(dst_ty, is_signed)?
+    if !(bounds.0 <= t && t < bounds.1) {
+        return .Trap(branelift_ir.TrapCode.IntegerOverflow)
+    }
+    .Single(f64_in_range_to_int(t, dst_ty, is_signed)?)
+}
+
+/// Evaluates saturating `fcvt_to_uint_sat` and `fcvt_to_sint_sat`.
+///
+/// Maps NaN to `0` and clamps out-of-range values to the target type's minimum/maximum.
+pub fn eval_fcvt_to_int_sat(
+    arg: DataValue,
+    dst_ty: branelift_ir.Type,
+    is_signed: bool,
+) -> DataValue fails { InterpError } {
+    let info = float_to_f64_checked(arg)?
+    if info.0 {
+        return DataValue.zero(dst_ty)?
+    }
+    let t: f64 = std.f64.trunc(info.1)
+    let bounds = fcvt_int_bounds(dst_ty, is_signed)?
+    if t < bounds.0 {
+        int_bound_dv(dst_ty, is_signed, false)?
+    } else if t >= bounds.1 {
+        int_bound_dv(dst_ty, is_signed, true)?
+    } else {
+        f64_in_range_to_int(t, dst_ty, is_signed)?
+    }
+}
+
+/// Evaluates `bitcast` reinterpreting raw bits of `arg` as `dst_ty` (honoring `flags` endianness).
+pub fn eval_bitcast(
+    arg: DataValue,
+    dst_ty: branelift_ir.Type,
+    flags: branelift_ir.MemFlags,
+) -> DataValue fails { InterpError } {
+    if arg.ty().bytes() != dst_ty.bytes() {
+        fail .TypeMismatch("bitcast requires equal-width source and destination types")
+    }
+    let bytes: Vec<u8> = arg.to_le_bytes()
+    match flags.endianness() {
+        .Some(.Big) => DataValue.from_be_bytes(dst_ty, bytes.view_of())?,
+        _ => DataValue.from_le_bytes(dst_ty, bytes.view_of())?,
+    }
+}

@@ -1,0 +1,515 @@
+/// Unit tests for integer ALU, overflow ops, shifts/rotates, bit ops, `IntCC`, `FloatCC`, and FP semantics.
+namespace branelift_interpreter
+
+/// Builds and runs a single-instruction unary function `op.<ctrl_ty>(arg)`.
+priv fn run_unary_inst(
+    op: branelift_ir.Opcode,
+    in_ty: branelift_ir.Type,
+    ctrl_ty: branelift_ir.Type,
+    arg: DataValue,
+) -> ControlFlow {
+    let f = branelift_ir.Function.new()
+    let b0 = f.dfg.create_block()
+    f.layout.append_block(b0)
+    let p0 = f.dfg.append_block_param(b0, in_ty)
+    let inst = branelift_ir.append_inst_with_results(
+        mut f,
+        b0,
+        branelift_ir.InstructionData.Unary { opcode: op, arg: p0 },
+        ctrl_ty,
+    )
+    let res: [branelift_ir.Value] = f.dfg.inst_results(inst)
+    let ret_vals: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(res.len)
+    for i: u64 in 0..res.len {
+        ret_vals.push(res[i])
+    }
+    branelift_ir.append_inst_return(mut f, b0, ret_vals.view_of())
+    let interp = Interpreter.new(FunctionStore.new())
+    try { interp.call_function(f, [arg])? } catch { _ => { assert false; return .Return([]) } }
+}
+
+/// Builds and runs a single-instruction binary function `op.<ctrl_ty>(lhs, rhs)`.
+priv fn run_binary_inst(
+    op: branelift_ir.Opcode,
+    lhs_ty: branelift_ir.Type,
+    rhs_ty: branelift_ir.Type,
+    ctrl_ty: branelift_ir.Type,
+    lhs: DataValue,
+    rhs: DataValue,
+) -> ControlFlow {
+    let f = branelift_ir.Function.new()
+    let b0 = f.dfg.create_block()
+    f.layout.append_block(b0)
+    let p0 = f.dfg.append_block_param(b0, lhs_ty)
+    let p1 = f.dfg.append_block_param(b0, rhs_ty)
+    let inst = branelift_ir.append_inst_with_results(
+        mut f,
+        b0,
+        branelift_ir.InstructionData.Binary { opcode: op, args: [p0, p1] },
+        ctrl_ty,
+    )
+    let res: [branelift_ir.Value] = f.dfg.inst_results(inst)
+    let ret_vals: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(res.len)
+    for i: u64 in 0..res.len {
+        ret_vals.push(res[i])
+    }
+    branelift_ir.append_inst_return(mut f, b0, ret_vals.view_of())
+    let interp = Interpreter.new(FunctionStore.new())
+    try { interp.call_function(f, [lhs, rhs])? } catch { _ => { assert false; return .Return([]) } }
+}
+
+/// Builds and runs a single-instruction `BinaryImm64` function `op.<ty>(arg, imm)`.
+priv fn run_binary_imm_inst(
+    op: branelift_ir.Opcode,
+    ty: branelift_ir.Type,
+    arg: DataValue,
+    imm: i64,
+) -> ControlFlow {
+    let f = branelift_ir.Function.new()
+    let b0 = f.dfg.create_block()
+    f.layout.append_block(b0)
+    let p0 = f.dfg.append_block_param(b0, ty)
+    let inst = branelift_ir.append_inst_with_results(
+        mut f,
+        b0,
+        branelift_ir.InstructionData.BinaryImm64 {
+            opcode: op,
+            arg: p0,
+            imm: branelift_ir.Imm64.new(imm),
+        },
+        ty,
+    )
+    let r = f.dfg.first_result(inst)
+    branelift_ir.append_inst_return(mut f, b0, [r])
+    let interp = Interpreter.new(FunctionStore.new())
+    try { interp.call_function(f, [arg])? } catch { _ => { assert false; return .Return([]) } }
+}
+
+test "wrapping integer arithmetic, negation, iabs, umulhi, smulhi, and imms" {
+    assert run_binary_inst(
+        .Iadd, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(std.i32.MAX), DataValue.i32(1i32),
+    ) == .Return([DataValue.i32(std.i32.MIN)])
+
+    assert run_binary_inst(
+        .Isub, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(std.i32.MIN), DataValue.i32(1i32),
+    ) == .Return([DataValue.i32(std.i32.MAX)])
+
+    assert run_binary_inst(
+        .Imul, branelift_ir.I8, branelift_ir.I8, branelift_ir.I8,
+        DataValue.i8(std.i8.MIN), DataValue.i8(-1i8),
+    ) == .Return([DataValue.i8(std.i8.MIN)])
+
+    assert run_unary_inst(
+        .Ineg, branelift_ir.I32, branelift_ir.I32, DataValue.i32(std.i32.MIN),
+    ) == .Return([DataValue.i32(std.i32.MIN)])
+
+    assert run_unary_inst(
+        .Iabs, branelift_ir.I32, branelift_ir.I32, DataValue.i32(std.i32.MIN),
+    ) == .Return([DataValue.i32(std.i32.MIN)])
+
+    assert run_unary_inst(
+        .Iabs, branelift_ir.I32, branelift_ir.I32, DataValue.i32(-42i32),
+    ) == .Return([DataValue.i32(42i32)])
+
+    // umulhi & smulhi across I8, I32, and I64
+    assert run_binary_inst(
+        .Umulhi, branelift_ir.I8, branelift_ir.I8, branelift_ir.I8,
+        DataValue.i8(-1i8), DataValue.i8(-1i8),
+    ) == .Return([DataValue.i8(-2i8)])
+
+    assert run_binary_inst(
+        .Smulhi, branelift_ir.I8, branelift_ir.I8, branelift_ir.I8,
+        DataValue.i8(-1i8), DataValue.i8(-1i8),
+    ) == .Return([DataValue.i8(0i8)])
+
+    assert run_binary_inst(
+        .Umulhi, branelift_ir.I64, branelift_ir.I64, branelift_ir.I64,
+        DataValue.i64(-1i64), DataValue.i64(-1i64),
+    ) == .Return([DataValue.i64(-2i64)])
+
+    assert run_binary_inst(
+        .Smulhi, branelift_ir.I64, branelift_ir.I64, branelift_ir.I64,
+        DataValue.i64(-2i64), DataValue.i64(3i64),
+    ) == .Return([DataValue.i64(-1i64)])
+
+    assert run_binary_inst(
+        .Smulhi, branelift_ir.I64, branelift_ir.I64, branelift_ir.I64,
+        DataValue.i64(std.i64.MIN), DataValue.i64(std.i64.MIN),
+    ) == .Return([DataValue.i64(0x4000_0000_0000_0000i64)])
+
+    // Immediate ALU ops including irsub_imm
+    assert run_binary_imm_inst(.IaddImm, branelift_ir.I32, DataValue.i32(10i32), 32i64)
+        == .Return([DataValue.i32(42i32)])
+    assert run_binary_imm_inst(.ImulImm, branelift_ir.I32, DataValue.i32(7i32), 6i64)
+        == .Return([DataValue.i32(42i32)])
+    assert run_binary_imm_inst(.IrsubImm, branelift_ir.I32, DataValue.i32(10i32), 100i64)
+        == .Return([DataValue.i32(90i32)])
+
+    // smin / smax / umin / umax
+    assert run_binary_inst(
+        .Smin, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(-5i32), DataValue.i32(3i32),
+    ) == .Return([DataValue.i32(-5i32)])
+    assert run_binary_inst(
+        .Umin, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(-5i32), DataValue.i32(3i32),
+    ) == .Return([DataValue.i32(3i32)])
+    assert run_binary_inst(
+        .Smax, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(-5i32), DataValue.i32(3i32),
+    ) == .Return([DataValue.i32(3i32)])
+    assert run_binary_inst(
+        .Umax, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(-5i32), DataValue.i32(3i32),
+    ) == .Return([DataValue.i32(-5i32)])
+}
+
+test "sdiv, srem, udiv, urem exact Cranelift traps and overflow-flag ops" {
+    // Division/remainder by zero -> int_divz
+    assert run_binary_inst(
+        .Sdiv, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(10i32), DataValue.i32(0i32),
+    ) == .Trap(.IntegerDivisionByZero)
+
+    assert run_binary_inst(
+        .Srem, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(10i32), DataValue.i32(0i32),
+    ) == .Trap(.IntegerDivisionByZero)
+
+    assert run_binary_inst(
+        .Udiv, branelift_ir.I64, branelift_ir.I64, branelift_ir.I64,
+        DataValue.i64(10i64), DataValue.i64(0i64),
+    ) == .Trap(.IntegerDivisionByZero)
+
+    assert run_binary_inst(
+        .Urem, branelift_ir.I64, branelift_ir.I64, branelift_ir.I64,
+        DataValue.i64(10i64), DataValue.i64(0i64),
+    ) == .Trap(.IntegerDivisionByZero)
+
+    // Signed MIN / -1 and MIN % -1 -> int_ovf
+    assert run_binary_inst(
+        .Sdiv, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(std.i32.MIN), DataValue.i32(-1i32),
+    ) == .Trap(.IntegerOverflow)
+
+    assert run_binary_inst(
+        .Srem, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(std.i32.MIN), DataValue.i32(-1i32),
+    ) == .Trap(.IntegerOverflow)
+
+    assert run_binary_imm_inst(.SdivImm, branelift_ir.I64, DataValue.i64(std.i64.MIN), -1i64)
+        == .Trap(.IntegerOverflow)
+    assert run_binary_imm_inst(.SremImm, branelift_ir.I64, DataValue.i64(std.i64.MIN), -1i64)
+        == .Trap(.IntegerOverflow)
+
+    // Normal div/rem results
+    assert run_binary_inst(
+        .Sdiv, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(-7i32), DataValue.i32(2i32),
+    ) == .Return([DataValue.i32(-3i32)])
+    assert run_binary_inst(
+        .Srem, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(-7i32), DataValue.i32(2i32),
+    ) == .Return([DataValue.i32(-1i32)])
+    assert run_binary_inst(
+        .Udiv, branelift_ir.I8, branelift_ir.I8, branelift_ir.I8,
+        DataValue.i8(-6i8), DataValue.i8(10i8),
+    ) == .Return([DataValue.i8(25i8)])
+
+    // Overflow-flag instructions returning (val, flag)
+    assert run_binary_inst(
+        .UaddOverflow, branelift_ir.I8, branelift_ir.I8, branelift_ir.I8,
+        DataValue.i8(-1i8), DataValue.i8(1i8),
+    ) == .Return([DataValue.i8(0i8), DataValue.i8(1i8)])
+
+    assert run_binary_inst(
+        .SaddOverflow, branelift_ir.I8, branelift_ir.I8, branelift_ir.I8,
+        DataValue.i8(127i8), DataValue.i8(1i8),
+    ) == .Return([DataValue.i8(-128i8), DataValue.i8(1i8)])
+
+    assert run_binary_inst(
+        .UsubOverflow, branelift_ir.I8, branelift_ir.I8, branelift_ir.I8,
+        DataValue.i8(0i8), DataValue.i8(1i8),
+    ) == .Return([DataValue.i8(-1i8), DataValue.i8(1i8)])
+
+    assert run_binary_inst(
+        .SsubOverflow, branelift_ir.I8, branelift_ir.I8, branelift_ir.I8,
+        DataValue.i8(-128i8), DataValue.i8(1i8),
+    ) == .Return([DataValue.i8(127i8), DataValue.i8(1i8)])
+
+    assert run_binary_inst(
+        .UmulOverflow, branelift_ir.I64, branelift_ir.I64, branelift_ir.I64,
+        DataValue.i64(0x1_0000_0000i64), DataValue.i64(0x1_0000_0000i64),
+    ) == .Return([DataValue.i64(0i64), DataValue.i8(1i8)])
+
+    assert run_binary_inst(
+        .SmulOverflow, branelift_ir.I64, branelift_ir.I64, branelift_ir.I64,
+        DataValue.i64(std.i64.MIN), DataValue.i64(-1i64),
+    ) == .Return([DataValue.i64(std.i64.MIN), DataValue.i8(1i8)])
+}
+
+test "shift masking, rotates, bitwise ops, bit counts, conversions, and iconcat/isplit" {
+    // Shift count masking: ishl.i32 1, 33 == 2
+    assert run_binary_inst(
+        .Ishl, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(1i32), DataValue.i32(33i32),
+    ) == .Return([DataValue.i32(2i32)])
+
+    assert run_binary_imm_inst(.IshlImm, branelift_ir.I32, DataValue.i32(1i32), 33i64)
+        == .Return([DataValue.i32(2i32)])
+
+    assert run_binary_inst(
+        .Ushr, branelift_ir.I32, branelift_ir.I8, branelift_ir.I32,
+        DataValue.i32(-1i32), DataValue.i8(31i8),
+    ) == .Return([DataValue.i32(1i32)])
+
+    assert run_binary_inst(
+        .Sshr, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(-16i32), DataValue.i32(34i32),
+    ) == .Return([DataValue.i32(-4i32)])
+
+    // Rotates with masking
+    assert run_binary_inst(
+        .Rotl, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(0x1234_5678i32), DataValue.i32(36i32),
+    ) == .Return([DataValue.i32(0x2345_6781i32)])
+
+    assert run_binary_inst(
+        .Rotr, branelift_ir.I32, branelift_ir.I32, branelift_ir.I32,
+        DataValue.i32(0x1234_5678i32), DataValue.i32(36i32),
+    ) == .Return([DataValue.i32(0x8123_4567u32.cast_signed())])
+
+    // Bit counts & bit/byte swaps
+    assert run_unary_inst(.Clz, branelift_ir.I32, branelift_ir.I32, DataValue.i32(0x0010_0000i32))
+        == .Return([DataValue.i32(11i32)])
+    assert run_unary_inst(.Cls, branelift_ir.I8, branelift_ir.I8, DataValue.i8(-1i8))
+        == .Return([DataValue.i8(7i8)])
+    assert run_unary_inst(.Cls, branelift_ir.I8, branelift_ir.I8, DataValue.i8(0i8))
+        == .Return([DataValue.i8(7i8)])
+    assert run_unary_inst(.Cls, branelift_ir.I8, branelift_ir.I8, DataValue.i8(-64i8))
+        == .Return([DataValue.i8(1i8)])
+    assert run_unary_inst(.Ctz, branelift_ir.I32, branelift_ir.I32, DataValue.i32(0x0010_0000i32))
+        == .Return([DataValue.i32(20i32)])
+    assert run_unary_inst(.Popcnt, branelift_ir.I32, branelift_ir.I32, DataValue.i32(0x00FF_0F01i32))
+        == .Return([DataValue.i32(13i32)])
+    assert run_unary_inst(.Bitrev, branelift_ir.I8, branelift_ir.I8, DataValue.i8(0x0Du8.to_i8()))
+        == .Return([DataValue.i8(0xB0u8.to_i8())])
+    assert run_unary_inst(.Bswap, branelift_ir.I32, branelift_ir.I32, DataValue.i32(0x1234_5678i32))
+        == .Return([DataValue.i32(0x7856_3412i32)])
+
+    // Bitwise not/and_not/or_not/xor_not
+    assert run_binary_inst(
+        .BandNot, branelift_ir.I8, branelift_ir.I8, branelift_ir.I8,
+        DataValue.i8(0x0Fi8), DataValue.i8(0x03i8),
+    ) == .Return([DataValue.i8(0x0Ci8)])
+    assert run_unary_inst(.Bnot, branelift_ir.I8, branelift_ir.I8, DataValue.i8(0x0Fi8))
+        == .Return([DataValue.i8(0xF0u8.to_i8())])
+
+    // Extensions, reductions, bmask, iconcat, isplit
+    assert run_unary_inst(.Uextend, branelift_ir.I8, branelift_ir.I32, DataValue.i8(-1i8))
+        == .Return([DataValue.i32(255i32)])
+    assert run_unary_inst(.Sextend, branelift_ir.I8, branelift_ir.I32, DataValue.i8(-1i8))
+        == .Return([DataValue.i32(-1i32)])
+    assert run_unary_inst(.Ireduce, branelift_ir.I32, branelift_ir.I8, DataValue.i32(0x1234_56ABi32))
+        == .Return([DataValue.i8(0xABu8.to_i8())])
+    assert run_unary_inst(.Bmask, branelift_ir.I8, branelift_ir.I32, DataValue.i8(1i8))
+        == .Return([DataValue.i32(-1i32)])
+    assert run_unary_inst(.Bmask, branelift_ir.I8, branelift_ir.I32, DataValue.i8(0i8))
+        == .Return([DataValue.i32(0i32)])
+
+    let joined: ControlFlow = run_binary_inst(
+        .Iconcat, branelift_ir.I64, branelift_ir.I64, branelift_ir.I64,
+        DataValue.i64(0x1122_3344_5566_7788i64),
+        DataValue.i64(0x0102_0304_0506_0708i64),
+    )
+    assert joined == .Return([DataValue.i128(0x1122_3344_5566_7788u64, 0x0102_0304_0506_0708u64)])
+    assert run_unary_inst(
+        .Isplit, branelift_ir.I128, branelift_ir.I128,
+        DataValue.i128(0x1122_3344_5566_7788u64, 0x0102_0304_0506_0708u64),
+    ) == .Return([
+        DataValue.i64(0x1122_3344_5566_7788i64),
+        DataValue.i64(0x0102_0304_0506_0708i64),
+    ])
+}
+
+test "all 10 IntCC condition codes across signed and unsigned boundaries" {
+    let neg1 = DataValue.i32(-1i32)
+    let pos1 = DataValue.i32(1i32)
+    let ccs = branelift_ir.IntCC.all()
+    let expected_neg1_pos1: [i8; 10] = [
+        0i8, // Equal
+        1i8, // NotEqual
+        1i8, // SignedLessThan (-1 < 1)
+        0i8, // SignedGreaterThanOrEqual
+        0i8, // SignedGreaterThan
+        1i8, // SignedLessThanOrEqual
+        0i8, // UnsignedLessThan (0xFFFF_FFFF > 1)
+        1i8, // UnsignedGreaterThanOrEqual
+        1i8, // UnsignedGreaterThan
+        0i8, // UnsignedLessThanOrEqual
+    ]
+    for i: u64 in 0..ccs.len {
+        let f = branelift_ir.Function.new()
+        let b0 = f.dfg.create_block()
+        f.layout.append_block(b0)
+        let p0 = f.dfg.append_block_param(b0, branelift_ir.I32)
+        let p1 = f.dfg.append_block_param(b0, branelift_ir.I32)
+        let c = branelift_ir.append_inst_icmp(mut f, b0, ccs[i], p0, p1)
+        branelift_ir.append_inst_return(mut f, b0, [c])
+        let interp = Interpreter.new(FunctionStore.new())
+        let out: ControlFlow = try { interp.call_function(f, [neg1, pos1])? } catch { _ => { assert false; return } }
+        assert out == .Return([DataValue.i8(expected_neg1_pos1[i])])
+    }
+    // Verify icmp_imm equality
+    let f2 = branelift_ir.Function.new()
+    let b0 = f2.dfg.create_block()
+    f2.layout.append_block(b0)
+    let p0 = f2.dfg.append_block_param(b0, branelift_ir.I32)
+    let eq = branelift_ir.append_inst_icmp_imm(mut f2, b0, .Equal, p0, -1i64)
+    branelift_ir.append_inst_return(mut f2, b0, [eq])
+    let interp2 = Interpreter.new(FunctionStore.new())
+    let out2: ControlFlow = try { interp2.call_function(f2, [neg1])? } catch { _ => { assert false; return } }
+    assert out2 == .Return([DataValue.i8(1i8)])
+}
+
+test "all 14 FloatCC condition codes including NaN unordered and signed zeros" {
+    let fccs = branelift_ir.FloatCC.all()
+    let neg_zero = DataValue.f64_from_bits(0x8000_0000_0000_0000u64)
+    let pos_zero = DataValue.f64_from_bits(0x0000_0000_0000_0000u64)
+    let qnan = DataValue.f64_from_bits(0x7FF8_0000_0000_1234u64)
+    let one = DataValue.f64(1.0f64)
+
+    // -0.0 vs +0.0: ordered and equal
+    let exp_zero: [i8; 14] = [
+        1i8, // Ordered
+        0i8, // Unordered
+        1i8, // Equal (-0.0 == +0.0)
+        0i8, // NotEqual
+        0i8, // OrderedNotEqual
+        1i8, // UnorderedOrEqual
+        0i8, // LessThan
+        1i8, // LessThanOrEqual
+        0i8, // GreaterThan
+        1i8, // GreaterThanOrEqual
+        0i8, // UnorderedOrLessThan
+        1i8, // UnorderedOrLessThanOrEqual
+        0i8, // UnorderedOrGreaterThan
+        1i8, // UnorderedOrGreaterThanOrEqual
+    ]
+    // qNaN vs 1.0: unordered
+    let exp_nan: [i8; 14] = [
+        0i8, // Ordered
+        1i8, // Unordered
+        0i8, // Equal
+        1i8, // NotEqual (true for NaN!)
+        0i8, // OrderedNotEqual (false for NaN!)
+        1i8, // UnorderedOrEqual
+        0i8, // LessThan
+        0i8, // LessThanOrEqual
+        0i8, // GreaterThan
+        0i8, // GreaterThanOrEqual
+        1i8, // UnorderedOrLessThan
+        1i8, // UnorderedOrLessThanOrEqual
+        1i8, // UnorderedOrGreaterThan
+        1i8, // UnorderedOrGreaterThanOrEqual
+    ]
+    for i: u64 in 0..fccs.len {
+        let f = branelift_ir.Function.new()
+        let b0 = f.dfg.create_block()
+        f.layout.append_block(b0)
+        let p0 = f.dfg.append_block_param(b0, branelift_ir.F64)
+        let p1 = f.dfg.append_block_param(b0, branelift_ir.F64)
+        let c = branelift_ir.append_inst_fcmp(mut f, b0, fccs[i], p0, p1)
+        branelift_ir.append_inst_return(mut f, b0, [c])
+        let interp = Interpreter.new(FunctionStore.new())
+        let r0: ControlFlow = try { interp.call_function(f, [neg_zero, pos_zero])? } catch { _ => { assert false; return } }
+        let r1: ControlFlow = try { interp.call_function(f, [qnan, one])? } catch { _ => { assert false; return } }
+        assert r0 == .Return([DataValue.i8(exp_zero[i])])
+        assert r1 == .Return([DataValue.i8(exp_nan[i])])
+    }
+}
+
+test "floating-point arithmetic, rounding, fcvt traps, saturation, and bitcast" {
+    // Basic FP arithmetic & fma & sqrt & fmin/fmax signed zeros
+    assert run_binary_inst(
+        .Fadd, branelift_ir.F64, branelift_ir.F64, branelift_ir.F64,
+        DataValue.f64(1.5f64), DataValue.f64(2.25f64),
+    ) == .Return([DataValue.f64(3.75f64)])
+
+    assert run_unary_inst(.Sqrt, branelift_ir.F64, branelift_ir.F64, DataValue.f64(9.0f64))
+        == .Return([DataValue.f64(3.0f64)])
+
+    let nz = DataValue.f32_from_bits(0x8000_0000u32)
+    let pz = DataValue.f32_from_bits(0x0000_0000u32)
+    assert run_binary_inst(.Fmin, branelift_ir.F32, branelift_ir.F32, branelift_ir.F32, pz, nz)
+        == .Return([nz])
+    assert run_binary_inst(.Fmax, branelift_ir.F32, branelift_ir.F32, branelift_ir.F32, nz, pz)
+        == .Return([pz])
+    assert run_unary_inst(.Fneg, branelift_ir.F32, branelift_ir.F32, pz) == .Return([nz])
+    assert run_unary_inst(.Fabs, branelift_ir.F32, branelift_ir.F32, nz) == .Return([pz])
+    assert run_binary_inst(
+        .Fcopysign, branelift_ir.F32, branelift_ir.F32, branelift_ir.F32,
+        DataValue.f32(5.0f32), nz,
+    ) == .Return([DataValue.f32(-5.0f32)])
+
+    // Rounding: ceil, floor, trunc, nearest (ties to even!)
+    assert run_unary_inst(.Ceil, branelift_ir.F64, branelift_ir.F64, DataValue.f64(1.2f64))
+        == .Return([DataValue.f64(2.0f64)])
+    assert run_unary_inst(.Floor, branelift_ir.F64, branelift_ir.F64, DataValue.f64(-1.2f64))
+        == .Return([DataValue.f64(-2.0f64)])
+    assert run_unary_inst(.Trunc, branelift_ir.F64, branelift_ir.F64, DataValue.f64(-1.9f64))
+        == .Return([DataValue.f64(-1.0f64)])
+    assert run_unary_inst(.Nearest, branelift_ir.F64, branelift_ir.F64, DataValue.f64(2.5f64))
+        == .Return([DataValue.f64(2.0f64)])
+    assert run_unary_inst(.Nearest, branelift_ir.F64, branelift_ir.F64, DataValue.f64(3.5f64))
+        == .Return([DataValue.f64(4.0f64)])
+
+    // fpromote / fdemote / fcvt_from_*
+    assert run_unary_inst(.Fpromote, branelift_ir.F32, branelift_ir.F64, DataValue.f32(1.5f32))
+        == .Return([DataValue.f64(1.5f64)])
+    assert run_unary_inst(.Fdemote, branelift_ir.F64, branelift_ir.F32, DataValue.f64(1.5f64))
+        == .Return([DataValue.f32(1.5f32)])
+    assert run_unary_inst(.FcvtFromSint, branelift_ir.I32, branelift_ir.F64, DataValue.i32(-42i32))
+        == .Return([DataValue.f64(-42.0f64)])
+    assert run_unary_inst(.FcvtFromUint, branelift_ir.I8, branelift_ir.F32, DataValue.i8(-1i8))
+        == .Return([DataValue.f32(255.0f32)])
+
+    // Trapping fcvt_to_sint / fcvt_to_uint
+    let qnan = DataValue.f64_from_bits(0x7FF8_0000_0000_0001u64)
+    assert run_unary_inst(.FcvtToSint, branelift_ir.F64, branelift_ir.I32, qnan)
+        == .Trap(.BadConversionToInteger)
+    assert run_unary_inst(.FcvtToUint, branelift_ir.F64, branelift_ir.I32, qnan)
+        == .Trap(.BadConversionToInteger)
+    assert run_unary_inst(.FcvtToSint, branelift_ir.F64, branelift_ir.I32, DataValue.f64(2147483648.0f64))
+        == .Trap(.IntegerOverflow)
+    assert run_unary_inst(.FcvtToSint, branelift_ir.F64, branelift_ir.I32, DataValue.f64(-2147483649.0f64))
+        == .Trap(.IntegerOverflow)
+    assert run_unary_inst(.FcvtToUint, branelift_ir.F64, branelift_ir.I32, DataValue.f64(-1.0f64))
+        == .Trap(.IntegerOverflow)
+    assert run_unary_inst(.FcvtToUint, branelift_ir.F64, branelift_ir.I32, DataValue.f64(-0.5f64))
+        == .Return([DataValue.i32(0i32)])
+    assert run_unary_inst(.FcvtToSint, branelift_ir.F64, branelift_ir.I32, DataValue.f64(-2147483648.0f64))
+        == .Return([DataValue.i32(std.i32.MIN)])
+
+    // Saturating fcvt_to_sint_sat / fcvt_to_uint_sat
+    assert run_unary_inst(.FcvtToSintSat, branelift_ir.F64, branelift_ir.I32, qnan)
+        == .Return([DataValue.i32(0i32)])
+    assert run_unary_inst(.FcvtToSintSat, branelift_ir.F64, branelift_ir.I32, DataValue.f64(1e30f64))
+        == .Return([DataValue.i32(std.i32.MAX)])
+    assert run_unary_inst(.FcvtToSintSat, branelift_ir.F64, branelift_ir.I32, DataValue.f64(-1e30f64))
+        == .Return([DataValue.i32(std.i32.MIN)])
+    assert run_unary_inst(.FcvtToUintSat, branelift_ir.F64, branelift_ir.I8, DataValue.f64(-5.0f64))
+        == .Return([DataValue.i8(0i8)])
+    assert run_unary_inst(.FcvtToUintSat, branelift_ir.F64, branelift_ir.I8, DataValue.f64(999.0f64))
+        == .Return([DataValue.i8(-1i8)])
+
+    // Bitcast i32 <-> f32 and i64 <-> f64
+    assert run_unary_inst(.Bitcast, branelift_ir.F32, branelift_ir.I32, DataValue.f32(-0.0f32))
+        == .Return([DataValue.i32(0x8000_0000u32.cast_signed())])
+    assert run_unary_inst(
+        .Bitcast, branelift_ir.I64, branelift_ir.F64,
+        DataValue.i64(0x3FF0_0000_0000_0000i64),
+    ) == .Return([DataValue.f64(1.0f64)])
+}

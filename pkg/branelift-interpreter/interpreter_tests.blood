@@ -1,0 +1,543 @@
+/// End-to-end interpreter tests: loops with parallel block-param swaps, `br_table`, stack slots, memory, atomics, and multi-function calls.
+namespace branelift_interpreter
+
+/// Builds iterative `fib(n: i64) -> i64` exercising parallel block-parameter swap `jump loop(b, a + b, i - 1)`.
+priv fn build_fib_function() -> branelift_ir.Function {
+    let sig = branelift_ir.Signature.new(.Fast)
+    sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    let f = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("fib"),
+        move sig,
+    )
+    let b_entry = f.dfg.create_block()
+    let b_loop = f.dfg.create_block()
+    let b_body = f.dfg.create_block()
+    let b_exit = f.dfg.create_block()
+    f.layout.append_block(b_entry)
+    f.layout.append_block(b_loop)
+    f.layout.append_block(b_body)
+    f.layout.append_block(b_exit)
+
+    let n = f.dfg.append_block_param(b_entry, branelift_ir.I64)
+    let c0 = branelift_ir.append_inst_iconst(mut f, b_entry, branelift_ir.I64, 0i64)
+    let c1 = branelift_ir.append_inst_iconst(mut f, b_entry, branelift_ir.I64, 1i64)
+    branelift_ir.append_inst_jump(mut f, b_entry, b_loop, [c0, c1, n])
+
+    let a = f.dfg.append_block_param(b_loop, branelift_ir.I64)
+    let b = f.dfg.append_block_param(b_loop, branelift_ir.I64)
+    let rem = f.dfg.append_block_param(b_loop, branelift_ir.I64)
+    let done = branelift_ir.append_inst_icmp_imm(mut f, b_loop, .Equal, rem, 0i64)
+    branelift_ir.append_inst_brif(mut f, b_loop, done, b_exit, [a], b_body, [])
+
+    let next = branelift_ir.append_inst_iadd(mut f, b_body, a, b)
+    let rem_next = branelift_ir.append_inst_iadd_imm(mut f, b_body, rem, -1i64)
+    branelift_ir.append_inst_jump(mut f, b_body, b_loop, [b, next, rem_next])
+
+    let res = f.dfg.append_block_param(b_exit, branelift_ir.I64)
+    branelift_ir.append_inst_return(mut f, b_exit, [res])
+    f
+}
+
+/// Builds iterative Euclidean `gcd(a: i64, b: i64) -> i64` with parallel block-param swap `jump loop(b, a % b)`.
+priv fn build_gcd_function() -> branelift_ir.Function {
+    let sig = branelift_ir.Signature.new(.Fast)
+    sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    let f = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("gcd"),
+        move sig,
+    )
+    let b_entry = f.dfg.create_block()
+    let b_loop = f.dfg.create_block()
+    let b_step = f.dfg.create_block()
+    let b_done = f.dfg.create_block()
+    f.layout.append_block(b_entry)
+    f.layout.append_block(b_loop)
+    f.layout.append_block(b_step)
+    f.layout.append_block(b_done)
+
+    let p0 = f.dfg.append_block_param(b_entry, branelift_ir.I64)
+    let p1 = f.dfg.append_block_param(b_entry, branelift_ir.I64)
+    branelift_ir.append_inst_jump(mut f, b_entry, b_loop, [p0, p1])
+
+    let a = f.dfg.append_block_param(b_loop, branelift_ir.I64)
+    let b = f.dfg.append_block_param(b_loop, branelift_ir.I64)
+    let is_zero = branelift_ir.append_inst_icmp_imm(mut f, b_loop, .Equal, b, 0i64)
+    branelift_ir.append_inst_brif(mut f, b_loop, is_zero, b_done, [a], b_step, [])
+
+    let rem = branelift_ir.append_inst_binary(mut f, b_step, .Srem, a, b)
+    branelift_ir.append_inst_jump(mut f, b_step, b_loop, [b, rem])
+
+    let ans = f.dfg.append_block_param(b_done, branelift_ir.I64)
+    branelift_ir.append_inst_return(mut f, b_done, [ans])
+    f
+}
+
+/// Builds iterative `fact(n: i64) -> i64`.
+priv fn build_fact_iter_function() -> branelift_ir.Function {
+    let f = branelift_ir.Function.new()
+    let b_entry = f.dfg.create_block()
+    let b_loop = f.dfg.create_block()
+    let b_body = f.dfg.create_block()
+    let b_exit = f.dfg.create_block()
+    f.layout.append_block(b_entry)
+    f.layout.append_block(b_loop)
+    f.layout.append_block(b_body)
+    f.layout.append_block(b_exit)
+
+    let n = f.dfg.append_block_param(b_entry, branelift_ir.I64)
+    let one = branelift_ir.append_inst_iconst(mut f, b_entry, branelift_ir.I64, 1i64)
+    branelift_ir.append_inst_jump(mut f, b_entry, b_loop, [n, one])
+
+    let i = f.dfg.append_block_param(b_loop, branelift_ir.I64)
+    let acc = f.dfg.append_block_param(b_loop, branelift_ir.I64)
+    let done = branelift_ir.append_inst_icmp_imm(mut f, b_loop, .SignedLessThanOrEqual, i, 1i64)
+    branelift_ir.append_inst_brif(mut f, b_loop, done, b_exit, [acc], b_body, [])
+
+    let acc2 = branelift_ir.append_inst_imul(mut f, b_body, acc, i)
+    let i2 = branelift_ir.append_inst_iadd_imm(mut f, b_body, i, -1i64)
+    branelift_ir.append_inst_jump(mut f, b_body, b_loop, [i2, acc2])
+
+    let out = f.dfg.append_block_param(b_exit, branelift_ir.I64)
+    branelift_ir.append_inst_return(mut f, b_exit, [out])
+    f
+}
+
+test "loops with parallel block-parameter swaps compute fib, gcd, and factorial" {
+    let store = FunctionStore.new()
+    store.add(build_fib_function())
+    store.add(build_gcd_function())
+    let interp = Interpreter.new(move store)
+
+    let r_fib: ControlFlow = try {
+        interp.call_by_name("fib", [DataValue.i64(10i64)])?
+    } catch { _ => { assert false; return } }
+    assert r_fib == .Return([DataValue.i64(55i64)])
+
+    let r_gcd: ControlFlow = try {
+        interp.call_by_name("gcd", [DataValue.i64(48i64), DataValue.i64(18i64)])?
+    } catch { _ => { assert false; return } }
+    assert r_gcd == .Return([DataValue.i64(6i64)])
+
+    let r_fact: ControlFlow = try {
+        interp.call_function(build_fact_iter_function(), [DataValue.i64(10i64)])?
+    } catch { _ => { assert false; return } }
+    assert r_fact == .Return([DataValue.i64(3628800i64)])
+}
+
+test "br_table switches to indexed targets and default block" {
+    let f = branelift_ir.Function.new()
+    let b0 = f.dfg.create_block()
+    let b_def = f.dfg.create_block()
+    let b_c0 = f.dfg.create_block()
+    let b_c1 = f.dfg.create_block()
+    let b_c2 = f.dfg.create_block()
+    f.layout.append_block(b0)
+    f.layout.append_block(b_def)
+    f.layout.append_block(b_c0)
+    f.layout.append_block(b_c1)
+    f.layout.append_block(b_c2)
+
+    let idx = f.dfg.append_block_param(b0, branelift_ir.I32)
+    let bc_def = f.dfg.block_call(b_def, [])
+    let bc_0 = f.dfg.block_call(b_c0, [])
+    let bc_1 = f.dfg.block_call(b_c1, [])
+    let bc_2 = f.dfg.block_call(b_c2, [])
+    let jt = f.create_jump_table(branelift_ir.JumpTableData.new(bc_def, [bc_0, bc_1, bc_2]))
+    branelift_ir.append_inst_br_table(mut f, b0, idx, jt)
+
+    let v_def = branelift_ir.append_inst_iconst(mut f, b_def, branelift_ir.I32, -1i64)
+    branelift_ir.append_inst_return(mut f, b_def, [v_def])
+    let v0 = branelift_ir.append_inst_iconst(mut f, b_c0, branelift_ir.I32, 100i64)
+    branelift_ir.append_inst_return(mut f, b_c0, [v0])
+    let v1 = branelift_ir.append_inst_iconst(mut f, b_c1, branelift_ir.I32, 200i64)
+    branelift_ir.append_inst_return(mut f, b_c1, [v1])
+    let v2 = branelift_ir.append_inst_iconst(mut f, b_c2, branelift_ir.I32, 300i64)
+    branelift_ir.append_inst_return(mut f, b_c2, [v2])
+
+    let interp = Interpreter.new(FunctionStore.new())
+    let cases: [(i32, i32); 5] = [(0i32, 100i32), (1i32, 200i32), (2i32, 300i32), (3i32, -1i32), (-1i32, -1i32)]
+    for i: u64 in 0..cases.len {
+        let out: ControlFlow = try {
+            interp.call_function(f, [DataValue.i32(cases[i].0)])?
+        } catch { _ => { assert false; return } }
+        assert out == .Return([DataValue.i32(cases[i].1)])
+    }
+}
+
+test "stack slots, stack_addr, narrowing istore8, sload8/uload8, and OOB trap" {
+    let f = branelift_ir.Function.new()
+    let ss0 = f.create_stack_slot(branelift_ir.StackSlotData.new(.ExplicitSlot, 16u32, 3u8))
+    let b0 = f.dfg.create_block()
+    f.layout.append_block(b0)
+
+    let v_in = f.dfg.append_block_param(b0, branelift_ir.I32)
+    let addr = branelift_ir.append_inst_stack_addr(mut f, b0, branelift_ir.I64, ss0, 0i32)
+
+    // Store low byte of v_in at offset +2 using istore8, then read via sload8 and uload8
+    branelift_ir.append_inst_with_results(
+        mut f,
+        b0,
+        branelift_ir.InstructionData.Store {
+            opcode: .Istore8,
+            flags: branelift_ir.MemFlags.new(),
+            args: [v_in, addr],
+            offset: branelift_ir.Offset32.new(2i32),
+        },
+        branelift_ir.I32,
+    )
+    let s_inst = branelift_ir.append_inst_with_results(
+        mut f,
+        b0,
+        branelift_ir.InstructionData.Load {
+            opcode: .Sload8,
+            flags: branelift_ir.MemFlags.new(),
+            arg: addr,
+            offset: branelift_ir.Offset32.new(2i32),
+        },
+        branelift_ir.I32,
+    )
+    let u_inst = branelift_ir.append_inst_with_results(
+        mut f,
+        b0,
+        branelift_ir.InstructionData.Load {
+            opcode: .Uload8,
+            flags: branelift_ir.MemFlags.new(),
+            arg: addr,
+            offset: branelift_ir.Offset32.new(2i32),
+        },
+        branelift_ir.I32,
+    )
+    // Also exercise stack_store + stack_load at offset +8
+    let c_big = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I64, 0x0102_0304_0506_0708i64)
+    branelift_ir.append_inst_stack_store(mut f, b0, c_big, ss0, 8i32)
+    let loaded64 = branelift_ir.append_inst_stack_load(mut f, b0, branelift_ir.I64, ss0, 8i32)
+
+    branelift_ir.append_inst_return(
+        mut f,
+        b0,
+        [f.dfg.first_result(s_inst), f.dfg.first_result(u_inst), loaded64],
+    )
+
+    let interp = Interpreter.new(FunctionStore.new())
+    let out: ControlFlow = try {
+        interp.call_function(f, [DataValue.i32(0x1234_56F0i32)])?
+    } catch { _ => { assert false; return } }
+    assert out == .Return([
+        DataValue.i32(-16i32),
+        DataValue.i32(0xF0i32),
+        DataValue.i64(0x0102_0304_0506_0708i64),
+    ])
+
+    // Out-of-bounds load off end of stack slot traps with HeapOutOfBounds
+    let f_oob = branelift_ir.Function.new()
+    let ss_small = f_oob.create_stack_slot(branelift_ir.StackSlotData.new(.ExplicitSlot, 4u32, 2u8))
+    let b_oob = f_oob.dfg.create_block()
+    f_oob.layout.append_block(b_oob)
+    let p_oob = branelift_ir.append_inst_stack_addr(mut f_oob, b_oob, branelift_ir.I64, ss_small, 0i32)
+    let bad = branelift_ir.append_inst_load(mut f_oob, b_oob, branelift_ir.I64, branelift_ir.MemFlags.new(), p_oob, 0i32)
+    branelift_ir.append_inst_return(mut f_oob, b_oob, [bad])
+    let out_oob: ControlFlow = try {
+        interp.call_function(f_oob, [])?
+    } catch { _ => { assert false; return } }
+    assert out_oob == .Trap(.HeapOutOfBounds)
+}
+
+test "multi-function recursive call and return_call tail call" {
+    // Recursive factorial: rec_fact(n) = if n <= 1 { 1 } else { n * rec_fact(n - 1) }
+    let sig = branelift_ir.Signature.new(.Fast)
+    sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    let f_rec = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("rec_fact"),
+        sig.clone(),
+    )
+    let sig_ref = f_rec.dfg.import_signature(sig.clone())
+    let self_ref = f_rec.dfg.import_function(branelift_ir.ExtFuncData {
+        name: branelift_ir.ExternalName.testcase("rec_fact"),
+        signature: sig_ref,
+        colocated: true,
+    })
+    let b0 = f_rec.dfg.create_block()
+    let b_base = f_rec.dfg.create_block()
+    let b_step = f_rec.dfg.create_block()
+    f_rec.layout.append_block(b0)
+    f_rec.layout.append_block(b_base)
+    f_rec.layout.append_block(b_step)
+
+    let n = f_rec.dfg.append_block_param(b0, branelift_ir.I64)
+    let cond = branelift_ir.append_inst_icmp_imm(mut f_rec, b0, .SignedLessThanOrEqual, n, 1i64)
+    branelift_ir.append_inst_brif(mut f_rec, b0, cond, b_base, [], b_step, [])
+
+    let one = branelift_ir.append_inst_iconst(mut f_rec, b_base, branelift_ir.I64, 1i64)
+    branelift_ir.append_inst_return(mut f_rec, b_base, [one])
+
+    let n_minus_1 = branelift_ir.append_inst_iadd_imm(mut f_rec, b_step, n, -1i64)
+    let call_inst = branelift_ir.append_inst_call(mut f_rec, b_step, self_ref, [n_minus_1])
+    let sub_res = f_rec.dfg.first_result(call_inst)
+    let prod = branelift_ir.append_inst_imul(mut f_rec, b_step, n, sub_res)
+    branelift_ir.append_inst_return(mut f_rec, b_step, [prod])
+
+    // Wrapper using return_call to tail-call rec_fact
+    let f_wrap = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("wrap_fact"),
+        sig.clone(),
+    )
+    let w_sig_ref = f_wrap.dfg.import_signature(move sig)
+    let w_callee = f_wrap.dfg.import_function(branelift_ir.ExtFuncData {
+        name: branelift_ir.ExternalName.testcase("rec_fact"),
+        signature: w_sig_ref,
+        colocated: true,
+    })
+    let wb0 = f_wrap.dfg.create_block()
+    f_wrap.layout.append_block(wb0)
+    let wn = f_wrap.dfg.append_block_param(wb0, branelift_ir.I64)
+    let wlist = branelift_entity.EntityList.from_slice<branelift_ir.Value>(
+        mut f_wrap.dfg.value_lists,
+        [wn],
+    )
+    branelift_ir.append_inst_with_results(
+        mut f_wrap,
+        wb0,
+        branelift_ir.InstructionData.Call { opcode: .ReturnCall, func_ref: w_callee, args: wlist },
+        branelift_ir.INVALID,
+    )
+
+    let store = FunctionStore.new()
+    store.add(move f_rec)
+    store.add(move f_wrap)
+    let interp = Interpreter.new(move store)
+
+    let out1: ControlFlow = try {
+        interp.call_by_name("rec_fact", [DataValue.i64(10i64)])?
+    } catch { _ => { assert false; return } }
+    assert out1 == .Return([DataValue.i64(3628800i64)])
+
+    let out2: ControlFlow = try {
+        interp.call_by_name("wrap_fact", [DataValue.i64(7i64)])?
+    } catch { _ => { assert false; return } }
+    assert out2 == .Return([DataValue.i64(5040i64)])
+}
+
+test "atomic_rmw, atomic_cas, aliases, conditional traps, and step limit" {
+    // Heap allocation + atomic_store + atomic_rmw(Add) + atomic_cas + atomic_load + alias
+    let f = branelift_ir.Function.new()
+    let b0 = f.dfg.create_block()
+    f.layout.append_block(b0)
+    let ptr = f.dfg.append_block_param(b0, branelift_ir.I64)
+    let c10 = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I32, 10i64)
+    let c5 = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I32, 5i64)
+    let c99 = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I32, 99i64)
+    let c15_raw = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I32, 15i64)
+    let c15_alias = branelift_ir.append_inst_iconst(mut f, b0, branelift_ir.I32, 0i64)
+    f.dfg.change_to_alias(c15_alias, c15_raw)
+
+    branelift_ir.append_inst_nop(mut f, b0)
+    branelift_ir.append_inst_with_results(
+        mut f, b0, branelift_ir.InstructionData.Nullary { opcode: .Fence }, branelift_ir.INVALID,
+    )
+    branelift_ir.append_inst_with_results(
+        mut f,
+        b0,
+        branelift_ir.InstructionData.StoreNoOffset {
+            opcode: .AtomicStore,
+            flags: branelift_ir.MemFlags.new(),
+            args: [c10, ptr],
+        },
+        branelift_ir.I32,
+    )
+    let rmw_inst = branelift_ir.append_inst_with_results(
+        mut f,
+        b0,
+        branelift_ir.InstructionData.AtomicRmw {
+            opcode: .AtomicRmw,
+            flags: branelift_ir.MemFlags.new(),
+            op: .Add,
+            args: [ptr, c5],
+        },
+        branelift_ir.I32,
+    )
+    let cas_inst = branelift_ir.append_inst_with_results(
+        mut f,
+        b0,
+        branelift_ir.InstructionData.AtomicCas {
+            opcode: .AtomicCas,
+            flags: branelift_ir.MemFlags.new(),
+            args: [ptr, c15_alias, c99],
+        },
+        branelift_ir.I32,
+    )
+    let load_inst = branelift_ir.append_inst_with_results(
+        mut f,
+        b0,
+        branelift_ir.InstructionData.LoadNoOffset {
+            opcode: .AtomicLoad,
+            flags: branelift_ir.MemFlags.new(),
+            arg: ptr,
+        },
+        branelift_ir.I32,
+    )
+    branelift_ir.append_inst_return(
+        mut f,
+        b0,
+        [f.dfg.first_result(rmw_inst), f.dfg.first_result(cas_inst), f.dfg.first_result(load_inst)],
+    )
+
+    let interp = Interpreter.new(FunctionStore.new())
+    let buf_addr: u64 = interp.alloc_region(16u64, 8u64)
+    let out: ControlFlow = try {
+        interp.call_function(f, [DataValue.i64(buf_addr.cast_signed())])?
+    } catch { _ => { assert false; return } }
+    assert out == .Return([DataValue.i32(10i32), DataValue.i32(15i32), DataValue.i32(99i32)])
+
+    // Conditional trapz / trapnz
+    let f_trap = branelift_ir.Function.new()
+    let bt = f_trap.dfg.create_block()
+    f_trap.layout.append_block(bt)
+    let p_t = f_trap.dfg.append_block_param(bt, branelift_ir.I32)
+    branelift_ir.append_inst_with_results(
+        mut f_trap,
+        bt,
+        branelift_ir.InstructionData.CondTrap {
+            opcode: .Trapz,
+            arg: p_t,
+            code: .User(7u8),
+        },
+        branelift_ir.INVALID,
+    )
+    branelift_ir.append_inst_return(mut f_trap, bt, [p_t])
+    let t0: ControlFlow = try { interp.call_function(f_trap, [DataValue.i32(0i32)])? } catch { _ => { assert false; return } }
+    let t1: ControlFlow = try { interp.call_function(f_trap, [DataValue.i32(5i32)])? } catch { _ => { assert false; return } }
+    assert t0 == .Trap(.User(7u8))
+    assert t1 == .Return([DataValue.i32(5i32)])
+
+    // Infinite loop hits StepLimitExceeded
+    let f_inf = branelift_ir.Function.new()
+    let bi = f_inf.dfg.create_block()
+    f_inf.layout.append_block(bi)
+    branelift_ir.append_inst_jump(mut f_inf, bi, bi, [])
+    interp.with_step_limit(50u64)
+    let res_inf: Result<ControlFlow, InterpError> = try { interp.call_function(f_inf, [])? }
+    assert res_inf == .Err(.StepLimitExceeded)
+}
+
+test "select, bitselect, fma, indirect call, direct memory API, and interpreter errors" {
+    // select + select_spectre_guard + bitselect + fma
+    let f_ops = branelift_ir.Function.new()
+    let b0 = f_ops.dfg.create_block()
+    f_ops.layout.append_block(b0)
+    let c = f_ops.dfg.append_block_param(b0, branelift_ir.I8)
+    let x = f_ops.dfg.append_block_param(b0, branelift_ir.I32)
+    let y = f_ops.dfg.append_block_param(b0, branelift_ir.I32)
+    let sel = branelift_ir.append_inst_select(mut f_ops, b0, c, x, y)
+    let mask = branelift_ir.append_inst_iconst(mut f_ops, b0, branelift_ir.I32, 0x0000_FFFFi64)
+    let bsel_inst = branelift_ir.append_inst_with_results(
+        mut f_ops,
+        b0,
+        branelift_ir.InstructionData.Ternary { opcode: .Bitselect, args: [mask, x, y] },
+        branelift_ir.I32,
+    )
+    let fa = branelift_ir.append_inst_f64const(mut f_ops, b0, 2.0f64)
+    let fb = branelift_ir.append_inst_f64const(mut f_ops, b0, 3.0f64)
+    let fc = branelift_ir.append_inst_f64const(mut f_ops, b0, 4.5f64)
+    let fma_inst = branelift_ir.append_inst_with_results(
+        mut f_ops,
+        b0,
+        branelift_ir.InstructionData.Ternary { opcode: .Fma, args: [fa, fb, fc] },
+        branelift_ir.F64,
+    )
+    branelift_ir.append_inst_return(
+        mut f_ops,
+        b0,
+        [sel, f_ops.dfg.first_result(bsel_inst), f_ops.dfg.first_result(fma_inst)],
+    )
+
+    let interp = Interpreter.new(FunctionStore.new())
+    let out: ControlFlow = try {
+        interp.call_function(
+            f_ops,
+            [DataValue.i8(1i8), DataValue.i32(0x1111_2222i32), DataValue.i32(0x3333_4444i32)],
+        )?
+    } catch { _ => { assert false; return } }
+    assert out == .Return([
+        DataValue.i32(0x1111_2222i32),
+        DataValue.i32(0x3333_2222i32),
+        DataValue.f64(10.5f64),
+    ])
+
+    // Direct Memory API & DataValue byte roundtrips
+    let mem = Memory.new()
+    let base: u64 = mem.alloc_region(16u64, 16u64)
+    assert (base % 16u64) == 0u64
+    let payload = DataValue.f64(-0.0f64).to_le_bytes()
+    try { mem.store_bytes(base, payload.view_of())? } catch { _ => { assert false; return } }
+    let raw: Vec<u8> = try { mem.load_bytes(base, 8u64)? } catch { _ => { assert false; return } }
+    let rt: DataValue = try { DataValue.from_le_bytes(branelift_ir.F64, raw.view_of())? } catch { _ => { assert false; return } }
+    assert rt == DataValue.f64_from_bits(0x8000_0000_0000_0000u64)
+
+    let oob_res: Result<Vec<u8>, InterpError> = try { mem.load_bytes(base + 12u64, 8u64)? }
+    assert oob_res == .Err(.MemoryOutOfBounds)
+
+    // func_addr + call_indirect
+    let sig = branelift_ir.Signature.new(.Fast)
+    sig.params.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    sig.returns.push(branelift_ir.AbiParam.new(branelift_ir.I64))
+    let f_double = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("double"),
+        sig.clone(),
+    )
+    let db0 = f_double.dfg.create_block()
+    f_double.layout.append_block(db0)
+    let dp0 = f_double.dfg.append_block_param(db0, branelift_ir.I64)
+    let dsum = branelift_ir.append_inst_iadd(mut f_double, db0, dp0, dp0)
+    branelift_ir.append_inst_return(mut f_double, db0, [dsum])
+
+    let f_caller = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("call_ind"),
+        sig.clone(),
+    )
+    let csig = f_caller.dfg.import_signature(move sig)
+    let cfn = f_caller.dfg.import_function(branelift_ir.ExtFuncData {
+        name: branelift_ir.ExternalName.testcase("double"),
+        signature: csig,
+        colocated: true,
+    })
+    let cb0 = f_caller.dfg.create_block()
+    f_caller.layout.append_block(cb0)
+    let cp0 = f_caller.dfg.append_block_param(cb0, branelift_ir.I64)
+    let faddr_inst = branelift_ir.append_inst_with_results(
+        mut f_caller,
+        cb0,
+        branelift_ir.InstructionData.FuncAddr { opcode: .FuncAddr, func_ref: cfn },
+        branelift_ir.I64,
+    )
+    let faddr = f_caller.dfg.first_result(faddr_inst)
+    let ind_inst = branelift_ir.append_inst_call_indirect(mut f_caller, cb0, csig, faddr, [cp0])
+    branelift_ir.append_inst_return(mut f_caller, cb0, [f_caller.dfg.first_result(ind_inst)])
+
+    let store2 = FunctionStore.new()
+    store2.add(move f_double)
+    store2.add(move f_caller)
+    let interp2 = Interpreter.new(move store2)
+    let ind_out: ControlFlow = try {
+        interp2.call_by_name("call_ind", [DataValue.i64(21i64)])?
+    } catch { _ => { assert false; return } }
+    assert ind_out == .Return([DataValue.i64(42i64)])
+
+    // Interpreter errors: MissingFunction, MissingEntryBlock, MissingTerminator
+    let err_missing: Result<ControlFlow, InterpError> = try { interp2.call_by_name("nope", [])? }
+    assert err_missing == .Err(.MissingFunction("nope"))
+
+    let f_empty = branelift_ir.Function.new()
+    let err_entry: Result<ControlFlow, InterpError> = try { interp2.call_function(f_empty, [])? }
+    assert err_entry == .Err(.MissingEntryBlock)
+
+    let f_noterm = branelift_ir.Function.new()
+    let bn = f_noterm.dfg.create_block()
+    f_noterm.layout.append_block(bn)
+    branelift_ir.append_inst_nop(mut f_noterm, bn)
+    let err_term: Result<ControlFlow, InterpError> = try { interp2.call_function(f_noterm, [])? }
+    assert err_term == .Err(.MissingTerminator)
+}

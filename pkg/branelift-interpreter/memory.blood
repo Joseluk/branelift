@@ -1,0 +1,192 @@
+/// Simulated synthetic address space (`Memory`) for stack slots, heap buffers, and globals.
+namespace branelift_interpreter
+
+/// Starting base address for synthetic allocations (well above null page).
+priv const REGION_BASE_START: u64 = 0x0001_0000_0000u64
+
+/// Guard gap placed between consecutive regions so out-of-bounds accesses cannot silently alias.
+priv const REGION_GUARD_GAP: u64 = 0x1000u64
+
+/// A single contiguous allocated memory region in the simulated address space.
+priv struct Region {
+    priv base: u64
+    priv data: Vec<u8>
+    priv alive: bool
+}
+
+/// Simulated flat-address memory with disjoint guarded regions for stack frames and heap objects.
+pub struct Memory {
+    priv regions: Vec<Region>
+    priv next_base: u64
+}
+
+/// Creates a new empty `Memory` address space.
+pub fn Memory.new() -> Memory {
+    Memory {
+        regions: Vec.new<Region>(),
+        next_base: REGION_BASE_START,
+    }
+}
+
+/// Rounds `addr` up to the next multiple of `align` (with `align == 0` treated as `1`).
+priv fn align_up(addr: u64, align: u64) -> u64 {
+    let a: u64 = if align == 0u64 { 1u64 } else { align }
+    let rem: u64 = addr % a
+    if rem == 0u64 {
+        addr
+    } else {
+        addr + (a - rem)
+    }
+}
+
+/// Allocates a new zero-initialized memory region of `size` bytes aligned to `align` bytes,
+/// returning its synthetic 64-bit base address.
+pub fn Memory.alloc_region(mut mem: Memory, size: u64, align: u64) -> u64 {
+    let eff_align: u64 = if align == 0u64 { 1u64 } else { align }
+    let base: u64 = align_up(mem.next_base, eff_align)
+    let data: Vec<u8> = Vec.filled<u8>(size, 0u8)
+    let span: u64 = if size == 0u64 { 1u64 } else { size }
+    mem.next_base = align_up(base + span + REGION_GUARD_GAP, REGION_GUARD_GAP)
+    mem.regions.push(Region { base, data: move data, alive: true })
+    base
+}
+
+/// Finds the index of the live region covering `[addr, addr + len)`, or `.None` if out of bounds.
+priv fn find_live_region(mem: Memory, addr: u64, len: u64) -> Option<u64> {
+    let regs: [Region] = mem.regions.view_of()
+    for i: u64 in 0..regs.len {
+        let r = regs[i]
+        if !r.alive {
+            continue
+        }
+        let rlen: u64 = r.data.len()
+        if addr >= r.base {
+            let off: u64 = addr - r.base
+            if off <= rlen && len <= (rlen - off) {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Loads `len` bytes starting at synthetic address `addr`, failing with `MemoryOutOfBounds` if any
+/// byte falls outside a live allocated region.
+pub fn Memory.load_bytes(mem: Memory, addr: u64, len: u64) -> Vec<u8> fails { InterpError } {
+    let .Some(idx) = find_live_region(mem, addr, len) else {
+        fail .MemoryOutOfBounds
+    }
+    let regs: [Region] = mem.regions.view_of()
+    let off: u64 = addr - regs[idx].base
+    let src: [u8] = regs[idx].data.view_of()
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i: u64 in 0..len {
+        out.push(src[off + i])
+    }
+    out
+}
+
+/// Stores `data` bytes starting at synthetic address `addr`, failing with `MemoryOutOfBounds` if any
+/// byte falls outside a live allocated region.
+pub fn Memory.store_bytes(mut mem: Memory, addr: u64, data: [u8]) fails { InterpError } {
+    let .Some(idx) = find_live_region(mem, addr, data.len) else {
+        fail .MemoryOutOfBounds
+    }
+    let off: u64 = addr - mem.regions[idx].base
+    for i: u64 in 0..data.len {
+        mem.regions[idx].data[off + i] = data[i]
+    }
+}
+
+/// Allocates a distinct region for every stack slot declared in `slots`, returning a `Vec` of
+/// `(base_addr, region_index, size)` entries indexed by `StackSlot`.
+@derive(Copy)
+priv struct SlotBinding {
+    priv base: u64
+    priv region_idx: u64
+    priv size: u64
+}
+
+/// Allocates stack-slot regions for a new call frame.
+priv fn alloc_frame_slots(
+    mut mem: Memory,
+    slots: branelift_entity.PrimaryMap<branelift_ir.StackSlot, branelift_ir.StackSlotData>,
+) -> Vec<SlotBinding> {
+    let bindings: Vec<SlotBinding> = Vec.with_capacity<SlotBinding>(slots.len())
+    slots.for_each { _slot, data =>
+        let align: u64 = if data.align_shift == 0u8 {
+            8u64
+        } else {
+            1u64 << (data.align_shift.to_u64() & 63u64)
+        }
+        let region_idx: u64 = mem.regions.len()
+        let base: u64 = mem.alloc_region(data.size.to_u64(), align)
+        bindings.push(SlotBinding { base, region_idx, size: data.size.to_u64() })
+    }
+    bindings
+}
+
+/// Deactivates all stack-slot regions belonging to a returning or trapping call frame.
+priv fn release_frame_slots(mut mem: Memory, bindings: [SlotBinding]) {
+    for i: u64 in 0..bindings.len {
+        let idx: u64 = bindings[i].region_idx
+        if idx < mem.regions.len() {
+            mem.regions[idx].alive = false
+        }
+    }
+}
+
+/// Loads a `DataValue` of type `ty` from `addr` honoring `flags` (endianness and alignment).
+///
+/// Returns `EvalOutcome.Trap(TrapCode.HeapOutOfBounds)` on out-of-bounds or alignment failure.
+priv fn mem_load_value(
+    mem: Memory,
+    addr: u64,
+    ty: branelift_ir.Type,
+    flags: branelift_ir.MemFlags,
+) -> EvalOutcome fails { InterpError } {
+    let size: u64 = ty.bytes().to_u64()
+    if size == 0u64 {
+        fail .TypeMismatch("cannot load zero-sized type")
+    }
+    if flags.aligned() && (addr % size) != 0u64 {
+        return .Trap(branelift_ir.TrapCode.HeapOutOfBounds)
+    }
+    let bytes: Vec<u8> = try {
+        mem.load_bytes(addr, size)?
+    } catch {
+        InterpError.MemoryOutOfBounds => return .Trap(branelift_ir.TrapCode.HeapOutOfBounds),
+        _ => ?,
+    }
+    let dv: DataValue = match flags.endianness() {
+        .Some(.Big) => DataValue.from_be_bytes(ty, bytes.view_of())?,
+        _ => DataValue.from_le_bytes(ty, bytes.view_of())?,
+    }
+    .Single(dv)
+}
+
+/// Stores `val` at `addr` honoring `flags` (endianness and alignment).
+///
+/// Returns `.Some(TrapCode.HeapOutOfBounds)` on out-of-bounds or alignment failure, else `.None`.
+priv fn mem_store_value(
+    mut mem: Memory,
+    addr: u64,
+    val: DataValue,
+    flags: branelift_ir.MemFlags,
+) -> Option<branelift_ir.TrapCode> fails { InterpError } {
+    let bytes: Vec<u8> = match flags.endianness() {
+        .Some(.Big) => val.to_be_bytes(),
+        _ => val.to_le_bytes(),
+    }
+    let size: u64 = bytes.len()
+    if flags.aligned() && size > 0u64 && (addr % size) != 0u64 {
+        return .Some(branelift_ir.TrapCode.HeapOutOfBounds)
+    }
+    try {
+        mem.store_bytes(addr, bytes.view_of())?
+    } catch {
+        InterpError.MemoryOutOfBounds => return .Some(branelift_ir.TrapCode.HeapOutOfBounds),
+        _ => ?,
+    }
+    .None
+}

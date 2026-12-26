@@ -1,0 +1,96 @@
+/// `FunctionStore` registry mapping names, `ExternalName`s, and synthetic addresses to functions.
+namespace branelift_interpreter
+
+/// Synthetic address base for `func_addr` / `call_indirect` targets.
+priv const FUNC_ADDR_BASE: u64 = 0x7000_0000_0000u64
+
+/// Registry mapping function names and `ExternalName`s to `branelift_ir.Function`s.
+pub struct FunctionStore {
+    priv funcs: Vec<branelift_ir.Function>
+    priv by_name: Map<str, u64>
+    priv by_ext: Map<branelift_ir.ExternalName, u64>
+}
+
+/// Creates an empty `FunctionStore`.
+pub fn FunctionStore.new() -> FunctionStore {
+    FunctionStore {
+        funcs: Vec.new<branelift_ir.Function>(),
+        by_name: Map.new<str, u64>(),
+        by_ext: Map.new<branelift_ir.ExternalName, u64>(),
+    }
+}
+
+/// Inserts `func` into `store`, indexing it by its `ExternalName`, its formatted CLIF name,
+/// and (for `ExternalName.TestCase(s)`) its bare name `s`.
+pub fn FunctionStore.add(mut store: FunctionStore, move func: branelift_ir.Function) {
+    let idx: u64 = store.funcs.len()
+    let ext: branelift_ir.ExternalName = func.name.clone()
+    let shown: str = std.text.show(ext)
+    store.by_name.insert(move shown, idx)
+    if ext is .TestCase(s) {
+        store.by_name.insert(s.clone(), idx)
+    }
+    store.by_ext.insert(move ext, idx)
+    store.funcs.push(move func)
+}
+
+/// Inserts `func` into `store` with an additional explicit string lookup alias `name`.
+pub fn FunctionStore.add_named(
+    mut store: FunctionStore,
+    name: str,
+    move func: branelift_ir.Function,
+) {
+    let idx: u64 = store.funcs.len()
+    store.by_name.insert(name.clone(), idx)
+    store.add(move func)
+}
+
+/// Borrows the function registered under string `name`, if present.
+pub fn FunctionStore.get_by_name(
+    store: FunctionStore,
+    name: str,
+) -> Option<view branelift_ir.Function> from { store } {
+    let .Some(idx_view) = store.by_name.get_view(name) else {
+        return .None
+    }
+    store.funcs.get_view(idx_view.to_owned())
+}
+
+/// Borrows the function registered under `ExternalName`, if present.
+pub fn FunctionStore.get_by_external_name(
+    store: FunctionStore,
+    name: branelift_ir.ExternalName,
+) -> Option<view branelift_ir.Function> from { store } {
+    let .Some(idx_view) = store.by_ext.get_view(name) else {
+        return .None
+    }
+    store.funcs.get_view(idx_view.to_owned())
+}
+
+/// Returns the number of functions stored in `store`.
+@inline
+pub fn FunctionStore.len(store: FunctionStore) -> u64 {
+    store.funcs.len()
+}
+
+/// Returns the synthetic function address for `name`, or `.None` if unregistered.
+priv fn store_addr_of_external_name(
+    store: FunctionStore,
+    name: branelift_ir.ExternalName,
+) -> Option<u64> {
+    let .Some(idx_view) = store.by_ext.get_view(name) else {
+        return .None
+    }
+    .Some(FUNC_ADDR_BASE + idx_view.to_owned())
+}
+
+/// Borrows the function corresponding to synthetic function address `addr`, if valid.
+priv fn store_get_by_addr(
+    store: FunctionStore,
+    addr: u64,
+) -> Option<view branelift_ir.Function> from { store } {
+    if addr < FUNC_ADDR_BASE {
+        return .None
+    }
+    store.funcs.get_view(addr - FUNC_ADDR_BASE)
+}

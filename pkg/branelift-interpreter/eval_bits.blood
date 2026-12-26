@@ -1,0 +1,432 @@
+/// Bitwise logic, masked shifts/rotates, bit-counting, and `bitselect` semantics.
+namespace branelift_interpreter
+
+/// Evaluates bitwise AND `band` across integer, float, and vector `DataValue`s.
+pub fn eval_band(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => .I8(a & b),
+        (.I16(a), .I16(b)) => .I16(a & b),
+        (.I32(a), .I32(b)) => .I32(a & b),
+        (.I64(a), .I64(b)) => .I64(a & b),
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            .I128 { lo: a_lo & b_lo, hi: a_hi & b_hi }
+        }
+        (.F32(a), .F32(b)) => .F32(a & b),
+        (.F64(a), .F64(b)) => .F64(a & b),
+        (.V128 { lo: a_lo, hi: a_hi }, .V128 { lo: b_lo, hi: b_hi }) => {
+            .V128 { lo: a_lo & b_lo, hi: a_hi & b_hi }
+        }
+        _ => fail .TypeMismatch("band requires matching operands"),
+    }
+}
+
+/// Evaluates bitwise OR `bor` across integer, float, and vector `DataValue`s.
+pub fn eval_bor(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => .I8(a | b),
+        (.I16(a), .I16(b)) => .I16(a | b),
+        (.I32(a), .I32(b)) => .I32(a | b),
+        (.I64(a), .I64(b)) => .I64(a | b),
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            .I128 { lo: a_lo | b_lo, hi: a_hi | b_hi }
+        }
+        (.F32(a), .F32(b)) => .F32(a | b),
+        (.F64(a), .F64(b)) => .F64(a | b),
+        (.V128 { lo: a_lo, hi: a_hi }, .V128 { lo: b_lo, hi: b_hi }) => {
+            .V128 { lo: a_lo | b_lo, hi: a_hi | b_hi }
+        }
+        _ => fail .TypeMismatch("bor requires matching operands"),
+    }
+}
+
+/// Evaluates bitwise XOR `bxor` across integer, float, and vector `DataValue`s.
+pub fn eval_bxor(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => .I8(a ^ b),
+        (.I16(a), .I16(b)) => .I16(a ^ b),
+        (.I32(a), .I32(b)) => .I32(a ^ b),
+        (.I64(a), .I64(b)) => .I64(a ^ b),
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            .I128 { lo: a_lo ^ b_lo, hi: a_hi ^ b_hi }
+        }
+        (.F32(a), .F32(b)) => .F32(a ^ b),
+        (.F64(a), .F64(b)) => .F64(a ^ b),
+        (.V128 { lo: a_lo, hi: a_hi }, .V128 { lo: b_lo, hi: b_hi }) => {
+            .V128 { lo: a_lo ^ b_lo, hi: a_hi ^ b_hi }
+        }
+        _ => fail .TypeMismatch("bxor requires matching operands"),
+    }
+}
+
+/// Evaluates bitwise NOT `bnot` across integer, float, and vector `DataValue`s.
+pub fn eval_bnot(arg: DataValue) -> DataValue {
+    match arg {
+        .I8(a) => .I8(a ^ -1i8),
+        .I16(a) => .I16(a ^ -1i16),
+        .I32(a) => .I32(a ^ -1i32),
+        .I64(a) => .I64(a ^ -1i64),
+        .I128 { lo, hi } => .I128 { lo: lo ^ std.u64.MAX, hi: hi ^ std.u64.MAX },
+        .F32(a) => .F32(a ^ std.u32.MAX),
+        .F64(a) => .F64(a ^ std.u64.MAX),
+        .V128 { lo, hi } => .V128 { lo: lo ^ std.u64.MAX, hi: hi ^ std.u64.MAX },
+    }
+}
+
+/// Evaluates `band_not` (`lhs & ~rhs`).
+pub fn eval_band_not(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    eval_band(lhs, eval_bnot(rhs))?
+}
+
+/// Evaluates `bor_not` (`lhs | ~rhs`).
+pub fn eval_bor_not(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    eval_bor(lhs, eval_bnot(rhs))?
+}
+
+/// Evaluates `bxor_not` (`lhs ^ ~rhs`).
+pub fn eval_bxor_not(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    eval_bxor(lhs, eval_bnot(rhs))?
+}
+
+/// Evaluates `bitselect(c, x, y)` = `(c & x) | (~c & y)`.
+pub fn eval_bitselect(
+    c: DataValue,
+    x: DataValue,
+    y: DataValue,
+) -> DataValue fails { InterpError } {
+    let left: DataValue = eval_band(c, x)?
+    let right: DataValue = eval_band(eval_bnot(c), y)?
+    eval_bor(left, right)?
+}
+
+/// Evaluates `ishl` with shift count masked modulo `arg.ty().bits()`.
+pub fn eval_ishl_count(arg: DataValue, cnt: u64) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(a) => .I8(wrap_shl_i8(a, cnt)),
+        .I16(a) => .I16(wrap_shl_i16(a, cnt)),
+        .I32(a) => .I32(wrap_shl_i32(a, cnt)),
+        .I64(a) => .I64(wrap_shl_i64(a, cnt)),
+        .I128 { lo, hi } => {
+            let r = u128_shl(lo, hi, cnt)
+            .I128 { lo: r.0, hi: r.1 }
+        }
+        _ => fail .TypeMismatch("ishl requires an integer operand"),
+    }
+}
+
+/// Evaluates `ushr` with shift count masked modulo `arg.ty().bits()`.
+pub fn eval_ushr_count(arg: DataValue, cnt: u64) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(a) => .I8(wrap_ushr_i8(a, cnt)),
+        .I16(a) => .I16(wrap_ushr_i16(a, cnt)),
+        .I32(a) => .I32(wrap_ushr_i32(a, cnt)),
+        .I64(a) => .I64(wrap_ushr_i64(a, cnt)),
+        .I128 { lo, hi } => {
+            let r = u128_ushr(lo, hi, cnt)
+            .I128 { lo: r.0, hi: r.1 }
+        }
+        _ => fail .TypeMismatch("ushr requires an integer operand"),
+    }
+}
+
+/// Evaluates `sshr` with shift count masked modulo `arg.ty().bits()`.
+pub fn eval_sshr_count(arg: DataValue, cnt: u64) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(a) => .I8(wrap_sshr_i8(a, cnt)),
+        .I16(a) => .I16(wrap_sshr_i16(a, cnt)),
+        .I32(a) => .I32(wrap_sshr_i32(a, cnt)),
+        .I64(a) => .I64(wrap_sshr_i64(a, cnt)),
+        .I128 { lo, hi } => {
+            let r = i128_sshr(lo, hi, cnt)
+            .I128 { lo: r.0, hi: r.1 }
+        }
+        _ => fail .TypeMismatch("sshr requires an integer operand"),
+    }
+}
+
+/// Evaluates `rotl` with rotate count masked modulo `arg.ty().bits()`.
+@overflow(wrap)
+pub fn eval_rotl_count(arg: DataValue, cnt: u64) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(a) => {
+            let s: u8 = (cnt & 7u64).to_u8()
+            let u: u8 = a.to_u8()
+            if s == 0u8 { arg } else { .I8(((u << s) | (u >> (8u8 - s))).to_i8()) }
+        }
+        .I16(a) => {
+            let s: u16 = (cnt & 15u64).to_u16()
+            let u: u16 = a.to_u16()
+            if s == 0u16 { arg } else { .I16(((u << s) | (u >> (16u16 - s))).to_i16()) }
+        }
+        .I32(a) => {
+            let s: u32 = (cnt & 31u64).to_u32()
+            let u: u32 = a.cast_unsigned()
+            if s == 0u32 { arg } else { .I32(((u << s) | (u >> (32u32 - s))).cast_signed()) }
+        }
+        .I64(a) => {
+            let s: u64 = cnt & 63u64
+            let u: u64 = a.cast_unsigned()
+            if s == 0u64 { arg } else { .I64(((u << s) | (u >> (64u64 - s))).cast_signed()) }
+        }
+        .I128 { lo, hi } => {
+            let s: u64 = cnt & 127u64
+            if s == 0u64 {
+                arg
+            } else {
+                let left = u128_shl(lo, hi, s)
+                let right = u128_ushr(lo, hi, 128u64 - s)
+                .I128 { lo: left.0 | right.0, hi: left.1 | right.1 }
+            }
+        }
+        _ => fail .TypeMismatch("rotl requires an integer operand"),
+    }
+}
+
+/// Evaluates `rotr` with rotate count masked modulo `arg.ty().bits()`.
+@overflow(wrap)
+pub fn eval_rotr_count(arg: DataValue, cnt: u64) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(a) => {
+            let s: u8 = (cnt & 7u64).to_u8()
+            let u: u8 = a.to_u8()
+            if s == 0u8 { arg } else { .I8(((u >> s) | (u << (8u8 - s))).to_i8()) }
+        }
+        .I16(a) => {
+            let s: u16 = (cnt & 15u64).to_u16()
+            let u: u16 = a.to_u16()
+            if s == 0u16 { arg } else { .I16(((u >> s) | (u << (16u16 - s))).to_i16()) }
+        }
+        .I32(a) => {
+            let s: u32 = (cnt & 31u64).to_u32()
+            let u: u32 = a.cast_unsigned()
+            if s == 0u32 { arg } else { .I32(((u >> s) | (u << (32u32 - s))).cast_signed()) }
+        }
+        .I64(a) => {
+            let s: u64 = cnt & 63u64
+            let u: u64 = a.cast_unsigned()
+            if s == 0u64 { arg } else { .I64(((u >> s) | (u << (64u64 - s))).cast_signed()) }
+        }
+        .I128 { lo, hi } => {
+            let s: u64 = cnt & 127u64
+            if s == 0u64 {
+                arg
+            } else {
+                let right = u128_ushr(lo, hi, s)
+                let left = u128_shl(lo, hi, 128u64 - s)
+                .I128 { lo: left.0 | right.0, hi: left.1 | right.1 }
+            }
+        }
+        _ => fail .TypeMismatch("rotr requires an integer operand"),
+    }
+}
+
+/// Evaluates `clz` (count leading zero bits).
+pub fn eval_clz(arg: DataValue) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(a) => .I8(std.u8.leading_zeros(a.to_u8()).to_i8()),
+        .I16(a) => .I16(std.u16.leading_zeros(a.to_u16()).to_i16()),
+        .I32(a) => .I32(std.u32.leading_zeros(a.cast_unsigned()).cast_signed()),
+        .I64(a) => .I64(std.u64.leading_zeros(a.cast_unsigned()).cast_signed()),
+        .I128 { lo, hi } => {
+            let c: u64 = if hi == 0u64 {
+                64u64 + std.u64.leading_zeros(lo)
+            } else {
+                std.u64.leading_zeros(hi)
+            }
+            .I128 { lo: c, hi: 0u64 }
+        }
+        _ => fail .TypeMismatch("clz requires an integer operand"),
+    }
+}
+
+/// Evaluates `cls` (count leading redundant sign bits: leading bits matching MSB minus 1).
+pub fn eval_cls(arg: DataValue) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(a) => {
+            let u: u8 = if a < 0i8 { a.to_u8() ^ 0xFFu8 } else { a.to_u8() }
+            .I8((std.u8.leading_zeros(u) - 1u8).to_i8())
+        }
+        .I16(a) => {
+            let u: u16 = if a < 0i16 { a.to_u16() ^ 0xFFFFu16 } else { a.to_u16() }
+            .I16((std.u16.leading_zeros(u) - 1u16).to_i16())
+        }
+        .I32(a) => {
+            let u: u32 = if a < 0i32 { a.cast_unsigned() ^ std.u32.MAX } else { a.cast_unsigned() }
+            .I32((std.u32.leading_zeros(u) - 1u32).cast_signed())
+        }
+        .I64(a) => {
+            let u: u64 = if a < 0i64 { a.cast_unsigned() ^ std.u64.MAX } else { a.cast_unsigned() }
+            .I64((std.u64.leading_zeros(u) - 1u64).cast_signed())
+        }
+        .I128 { lo, hi } => {
+            let inv: bool = hi.cast_signed() < 0i64
+            let n_hi: u64 = if inv { hi ^ std.u64.MAX } else { hi }
+            let n_lo: u64 = if inv { lo ^ std.u64.MAX } else { lo }
+            let lz: u64 = if n_hi == 0u64 {
+                64u64 + std.u64.leading_zeros(n_lo)
+            } else {
+                std.u64.leading_zeros(n_hi)
+            }
+            .I128 { lo: lz - 1u64, hi: 0u64 }
+        }
+        _ => fail .TypeMismatch("cls requires an integer operand"),
+    }
+}
+
+/// Evaluates `ctz` (count trailing zero bits).
+pub fn eval_ctz(arg: DataValue) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(a) => .I8(std.u8.trailing_zeros(a.to_u8()).to_i8()),
+        .I16(a) => .I16(std.u16.trailing_zeros(a.to_u16()).to_i16()),
+        .I32(a) => .I32(std.u32.trailing_zeros(a.cast_unsigned()).cast_signed()),
+        .I64(a) => .I64(std.u64.trailing_zeros(a.cast_unsigned()).cast_signed()),
+        .I128 { lo, hi } => {
+            let c: u64 = if lo == 0u64 {
+                64u64 + std.u64.trailing_zeros(hi)
+            } else {
+                std.u64.trailing_zeros(lo)
+            }
+            .I128 { lo: c, hi: 0u64 }
+        }
+        _ => fail .TypeMismatch("ctz requires an integer operand"),
+    }
+}
+
+/// Evaluates `popcnt` (population count of 1 bits).
+pub fn eval_popcnt(arg: DataValue) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(a) => .I8(std.u8.popcount(a.to_u8()).to_i8()),
+        .I16(a) => .I16(std.u16.popcount(a.to_u16()).to_i16()),
+        .I32(a) => .I32(std.u32.popcount(a.cast_unsigned()).cast_signed()),
+        .I64(a) => .I64(std.u64.popcount(a.cast_unsigned()).cast_signed()),
+        .I128 { lo, hi } => {
+            let c: u64 = std.u64.popcount(lo) + std.u64.popcount(hi)
+            .I128 { lo: c, hi: 0u64 }
+        }
+        _ => fail .TypeMismatch("popcnt requires an integer operand"),
+    }
+}
+
+/// Evaluates `bitrev` (bit-reversal).
+pub fn eval_bitrev(arg: DataValue) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(a) => .I8(std.u8.reverse_bits(a.to_u8()).to_i8()),
+        .I16(a) => .I16(std.u16.reverse_bits(a.to_u16()).to_i16()),
+        .I32(a) => .I32(std.u32.reverse_bits(a.cast_unsigned()).cast_signed()),
+        .I64(a) => .I64(std.u64.reverse_bits(a.cast_unsigned()).cast_signed()),
+        .I128 { lo, hi } => .I128 {
+            lo: std.u64.reverse_bits(hi),
+            hi: std.u64.reverse_bits(lo),
+        },
+        _ => fail .TypeMismatch("bitrev requires an integer operand"),
+    }
+}
+
+/// Evaluates `bswap` (byte-order reversal).
+pub fn eval_bswap(arg: DataValue) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(_) => arg,
+        .I16(a) => .I16(std.u16.swap_bytes(a.to_u16()).to_i16()),
+        .I32(a) => .I32(std.u32.swap_bytes(a.cast_unsigned()).cast_signed()),
+        .I64(a) => .I64(std.u64.swap_bytes(a.cast_unsigned()).cast_signed()),
+        .I128 { lo, hi } => .I128 {
+            lo: std.u64.swap_bytes(hi),
+            hi: std.u64.swap_bytes(lo),
+        },
+        _ => fail .TypeMismatch("bswap requires an integer operand"),
+    }
+}
+
+/// Evaluates zero-extension `uextend` to target integer type `dst_ty`.
+pub fn eval_uextend(arg: DataValue, dst_ty: branelift_ir.Type) -> DataValue fails { InterpError } {
+    let bits: u64 = arg.to_u64_zext()?
+    DataValue.from_u64_truncated(dst_ty, bits)?
+}
+
+/// Evaluates sign-extension `sextend` to target integer type `dst_ty`.
+pub fn eval_sextend(arg: DataValue, dst_ty: branelift_ir.Type) -> DataValue fails { InterpError } {
+    let val: i64 = arg.to_i64_sext()?
+    DataValue.from_i64_sext(dst_ty, val)?
+}
+
+/// Evaluates integer truncation `ireduce` to narrower target integer type `dst_ty`.
+pub fn eval_ireduce(arg: DataValue, dst_ty: branelift_ir.Type) -> DataValue fails { InterpError } {
+    let bits: u64 = arg.to_u64_zext()?
+    DataValue.from_u64_truncated(dst_ty, bits)?
+}
+
+/// Evaluates `iconcat` (combining low and high integer halves into double-width integer).
+pub fn eval_iconcat(lo: DataValue, hi: DataValue) -> DataValue fails { InterpError } {
+    match (lo, hi) {
+        (.I8(a), .I8(b)) => {
+            let v: u16 = a.to_u8().to_u16() | (b.to_u8().to_u16() << 8u16)
+            .I16(v.to_i16())
+        }
+        (.I16(a), .I16(b)) => {
+            let v: u32 = a.to_u16().to_u32() | (b.to_u16().to_u32() << 16u32)
+            .I32(v.cast_signed())
+        }
+        (.I32(a), .I32(b)) => {
+            let v: u64 = a.cast_unsigned().to_u64() | (b.cast_unsigned().to_u64() << 32u64)
+            .I64(v.cast_signed())
+        }
+        (.I64(a), .I64(b)) => .I128 { lo: a.cast_unsigned(), hi: b.cast_unsigned() },
+        _ => fail .TypeMismatch("iconcat requires matching integer operands"),
+    }
+}
+
+/// Evaluates `isplit` (splitting an integer into `(lo, hi)` halves).
+priv fn eval_isplit(arg: DataValue) -> EvalOutcome fails { InterpError } {
+    match arg {
+        .I16(x) => {
+            let u: u16 = x.to_u16()
+            .Pair(.I8(u.to_u8().to_i8()), .I8((u >> 8u16).to_u8().to_i8()))
+        }
+        .I32(x) => {
+            let u: u32 = x.cast_unsigned()
+            .Pair(.I16(u.to_u16().to_i16()), .I16((u >> 16u32).to_u16().to_i16()))
+        }
+        .I64(x) => {
+            let u: u64 = x.cast_unsigned()
+            .Pair(.I32(u.to_u32().cast_signed()), .I32((u >> 32u64).to_u32().cast_signed()))
+        }
+        .I128 { lo, hi } => .Pair(.I64(lo.cast_signed()), .I64(hi.cast_signed())),
+        _ => fail .TypeMismatch("isplit requires I16..I128 operand"),
+    }
+}
+
+/// Evaluates `bmask` (expanding a boolean integer to all-1s or all-0s of type `dst_ty`).
+pub fn eval_bmask(arg: DataValue, dst_ty: branelift_ir.Type) -> DataValue fails { InterpError } {
+    let b: bool = arg.to_bool()?
+    let val: i64 = if b { -1i64 } else { 0i64 }
+    DataValue.from_i64_sext(dst_ty, val)?
+}
+
+/// Dispatches binary immediate integer ALU ops (`iadd_imm`, `imul_imm`, `udiv_imm`, `sdiv_imm`,
+/// `urem_imm`, `srem_imm`, `irsub_imm`, `band_imm`, `bor_imm`, `bxor_imm`, and shift/rotate imms).
+priv fn eval_binary_imm64(
+    op: branelift_ir.Opcode,
+    arg: DataValue,
+    imm: branelift_ir.Imm64,
+) -> EvalOutcome fails { InterpError } {
+    let ty: branelift_ir.Type = arg.ty()
+    let imm_val: DataValue = DataValue.from_i64_sext(ty, imm.as_i64())?
+    let cnt: u64 = imm.as_u64()
+    match op {
+        .IaddImm => .Single(eval_iadd(arg, imm_val)?),
+        .ImulImm => .Single(eval_imul(arg, imm_val)?),
+        .UdivImm => eval_udiv_or_urem(arg, imm_val, false)?,
+        .SdivImm => eval_sdiv_or_srem(arg, imm_val, false)?,
+        .UremImm => eval_udiv_or_urem(arg, imm_val, true)?,
+        .SremImm => eval_sdiv_or_srem(arg, imm_val, true)?,
+        .IrsubImm => .Single(eval_isub(imm_val, arg)?),
+        .BandImm => .Single(eval_band(arg, imm_val)?),
+        .BorImm => .Single(eval_bor(arg, imm_val)?),
+        .BxorImm => .Single(eval_bxor(arg, imm_val)?),
+        .IshlImm => .Single(eval_ishl_count(arg, cnt)?),
+        .UshrImm => .Single(eval_ushr_count(arg, cnt)?),
+        .SshrImm => .Single(eval_sshr_count(arg, cnt)?),
+        .RotlImm => .Single(eval_rotl_count(arg, cnt)?),
+        .RotrImm => .Single(eval_rotr_count(arg, cnt)?),
+        _ => fail .UnimplementedOpcode(op),
+    }
+}

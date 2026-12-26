@@ -1,0 +1,370 @@
+/// Per-instruction operand dispatch for unary, binary, ternary, memory, atomic, and global ops.
+namespace branelift_interpreter
+
+/// Resolves an SSA `Value` through `ValueData.Alias` chains and reads its current runtime value.
+priv fn frame_get(
+    func: branelift_ir.Function,
+    frame: [Option<DataValue>],
+    v: branelift_ir.Value,
+) -> DataValue fails { InterpError } {
+    let canonical: branelift_ir.Value = func.dfg.resolve_aliases(v)
+    let idx: u64 = canonical.as_u32().to_u64()
+    if idx >= frame.len {
+        fail .InvalidOperand("SSA value index out of range")
+    }
+    let .Some(dv) = frame[idx] else {
+        fail .InvalidOperand("read of unbound SSA value")
+    }
+    dv
+}
+
+/// Binds an SSA `Value` directly at its own entity slot in `frame`.
+///
+/// Does not follow aliases so a stale aliased instruction result cannot clobber its alias target.
+priv fn frame_set(
+    mut frame: Vec<Option<DataValue>>,
+    v: branelift_ir.Value,
+    val: DataValue,
+) fails { InterpError } {
+    let idx: u64 = v.as_u32().to_u64()
+    if idx >= frame.len() {
+        fail .InvalidOperand("SSA value index out of range")
+    }
+    frame[idx] = .Some(val)
+}
+
+/// Binds all SSA results of `inst` to `vals`, verifying exact arity.
+priv fn bind_inst_results(
+    func: branelift_ir.Function,
+    mut frame: Vec<Option<DataValue>>,
+    inst: branelift_ir.Inst,
+    vals: [DataValue],
+) fails { InterpError } {
+    let results: [branelift_ir.Value] = func.dfg.inst_results(inst)
+    if results.len != vals.len {
+        fail .InvalidOperand("instruction result count mismatch")
+    }
+    for i: u64 in 0..results.len {
+        frame_set(mut frame, results[i], vals[i])?
+    }
+}
+
+/// Evaluates a unary pure opcode (ALU, bitwise, bit-count, conversion, or float).
+priv fn eval_unary_op(
+    op: branelift_ir.Opcode,
+    arg: DataValue,
+    ctrl_ty: branelift_ir.Type,
+) -> EvalOutcome fails { InterpError } {
+    match op {
+        .Ineg => .Single(eval_ineg(arg)?),
+        .Iabs => .Single(eval_iabs(arg)?),
+        .Bnot => .Single(eval_bnot(arg)),
+        .Clz => .Single(eval_clz(arg)?),
+        .Cls => .Single(eval_cls(arg)?),
+        .Ctz => .Single(eval_ctz(arg)?),
+        .Popcnt => .Single(eval_popcnt(arg)?),
+        .Bitrev => .Single(eval_bitrev(arg)?),
+        .Bswap => .Single(eval_bswap(arg)?),
+        .Uextend => .Single(eval_uextend(arg, ctrl_ty)?),
+        .Sextend => .Single(eval_sextend(arg, ctrl_ty)?),
+        .Ireduce => .Single(eval_ireduce(arg, ctrl_ty)?),
+        .Isplit => eval_isplit(arg)?,
+        .Bmask => .Single(eval_bmask(arg, ctrl_ty)?),
+        .Sqrt => .Single(eval_sqrt(arg)?),
+        .Fneg => .Single(eval_fneg(arg)?),
+        .Fabs => .Single(eval_fabs(arg)?),
+        .Ceil | .Floor | .Trunc | .Nearest => .Single(eval_float_round(op, arg)?),
+        .Fpromote => .Single(eval_fpromote(arg, ctrl_ty)?),
+        .Fdemote => .Single(eval_fdemote(arg, ctrl_ty)?),
+        .FcvtFromUint => .Single(eval_fcvt_from_int(arg, ctrl_ty, false)?),
+        .FcvtFromSint => .Single(eval_fcvt_from_int(arg, ctrl_ty, true)?),
+        .FcvtToUint => eval_fcvt_to_int_trap(arg, ctrl_ty, false)?,
+        .FcvtToSint => eval_fcvt_to_int_trap(arg, ctrl_ty, true)?,
+        .FcvtToUintSat => .Single(eval_fcvt_to_int_sat(arg, ctrl_ty, false)?),
+        .FcvtToSintSat => .Single(eval_fcvt_to_int_sat(arg, ctrl_ty, true)?),
+        .Bitcast => .Single(eval_bitcast(arg, ctrl_ty, branelift_ir.MemFlags.new())?),
+        _ => fail .UnimplementedOpcode(op),
+    }
+}
+
+/// Evaluates a binary pure opcode (ALU, overflow, bitwise, shift/rotate, concat, or float).
+priv fn eval_binary_op(
+    op: branelift_ir.Opcode,
+    lhs: DataValue,
+    rhs: DataValue,
+) -> EvalOutcome fails { InterpError } {
+    match op {
+        .Iadd => .Single(eval_iadd(lhs, rhs)?),
+        .Isub => .Single(eval_isub(lhs, rhs)?),
+        .Imul => .Single(eval_imul(lhs, rhs)?),
+        .Umulhi => .Single(eval_umulhi(lhs, rhs)?),
+        .Smulhi => .Single(eval_smulhi(lhs, rhs)?),
+        .Udiv => eval_udiv_or_urem(lhs, rhs, false)?,
+        .Sdiv => eval_sdiv_or_srem(lhs, rhs, false)?,
+        .Urem => eval_udiv_or_urem(lhs, rhs, true)?,
+        .Srem => eval_sdiv_or_srem(lhs, rhs, true)?,
+        .UaddOverflow | .IaddCout => eval_uadd_overflow(lhs, rhs)?,
+        .SaddOverflow => eval_sadd_overflow(lhs, rhs)?,
+        .UsubOverflow => eval_usub_overflow(lhs, rhs)?,
+        .SsubOverflow => eval_ssub_overflow(lhs, rhs)?,
+        .UmulOverflow => eval_umul_overflow(lhs, rhs)?,
+        .SmulOverflow => eval_smul_overflow(lhs, rhs)?,
+        .Smin | .Smax | .Umin | .Umax => .Single(eval_int_minmax(op, lhs, rhs)?),
+        .Band => .Single(eval_band(lhs, rhs)?),
+        .Bor => .Single(eval_bor(lhs, rhs)?),
+        .Bxor => .Single(eval_bxor(lhs, rhs)?),
+        .BandNot => .Single(eval_band_not(lhs, rhs)?),
+        .BorNot => .Single(eval_bor_not(lhs, rhs)?),
+        .BxorNot => .Single(eval_bxor_not(lhs, rhs)?),
+        .Ishl => .Single(eval_ishl_count(lhs, rhs.to_u64_zext()?)?),
+        .Ushr => .Single(eval_ushr_count(lhs, rhs.to_u64_zext()?)?),
+        .Sshr => .Single(eval_sshr_count(lhs, rhs.to_u64_zext()?)?),
+        .Rotl => .Single(eval_rotl_count(lhs, rhs.to_u64_zext()?)?),
+        .Rotr => .Single(eval_rotr_count(lhs, rhs.to_u64_zext()?)?),
+        .Iconcat => .Single(eval_iconcat(lhs, rhs)?),
+        .Fadd => .Single(eval_fadd(lhs, rhs)?),
+        .Fsub => .Single(eval_fsub(lhs, rhs)?),
+        .Fmul => .Single(eval_fmul(lhs, rhs)?),
+        .Fdiv => .Single(eval_fdiv(lhs, rhs)?),
+        .Fmin => .Single(eval_fmin(lhs, rhs)?),
+        .Fmax => .Single(eval_fmax(lhs, rhs)?),
+        .Fcopysign => .Single(eval_fcopysign(lhs, rhs)?),
+        _ => fail .UnimplementedOpcode(op),
+    }
+}
+
+/// Evaluates a ternary pure opcode (`select`, `select_spectre_guard`, `bitselect`, `fma`, `iadd_cin`).
+priv fn eval_ternary_op(
+    op: branelift_ir.Opcode,
+    a0: DataValue,
+    a1: DataValue,
+    a2: DataValue,
+) -> EvalOutcome fails { InterpError } {
+    match op {
+        .Select | .SelectSpectreGuard => .Single(if a0.to_bool()? { a1 } else { a2 }),
+        .Bitselect => .Single(eval_bitselect(a0, a1, a2)?),
+        .Fma => .Single(eval_fma(a0, a1, a2)?),
+        .IaddCin => {
+            let sum: DataValue = eval_iadd(a0, a1)?
+            if a2.to_bool()? {
+                let one: DataValue = DataValue.from_i64_sext(a0.ty(), 1i64)?
+                .Single(eval_iadd(sum, one)?)
+            } else {
+                .Single(sum)
+            }
+        }
+        _ => fail .UnimplementedOpcode(op),
+    }
+}
+
+/// Evaluates a load instruction (`load`, `uload8/16/32`, `sload8/16/32`, `atomic_load`, `bitcast`).
+priv fn eval_load_op(
+    mem: Memory,
+    op: branelift_ir.Opcode,
+    flags: branelift_ir.MemFlags,
+    addr_val: DataValue,
+    offset: i32,
+    ctrl_ty: branelift_ir.Type,
+) -> EvalOutcome fails { InterpError } {
+    if op == branelift_ir.Opcode.Bitcast {
+        return .Single(eval_bitcast(addr_val, ctrl_ty, flags)?)
+    }
+    let addr: u64 = addr_add_offset32(addr_val.to_u64_zext()?, offset)
+    let raw_ty: branelift_ir.Type = match op {
+        .Load | .AtomicLoad => ctrl_ty,
+        .Uload8 | .Sload8 => branelift_ir.I8,
+        .Uload16 | .Sload16 => branelift_ir.I16,
+        .Uload32 | .Sload32 => branelift_ir.I32,
+        _ => fail .UnimplementedOpcode(op),
+    }
+    let loaded: EvalOutcome = mem_load_value(mem, addr, raw_ty, flags)?
+    let .Single(raw_val) = loaded else {
+        return loaded
+    }
+    match op {
+        .Load | .AtomicLoad => .Single(raw_val),
+        .Uload8 | .Uload16 | .Uload32 => .Single(eval_uextend(raw_val, ctrl_ty)?),
+        .Sload8 | .Sload16 | .Sload32 => .Single(eval_sextend(raw_val, ctrl_ty)?),
+        _ => fail .UnimplementedOpcode(op),
+    }
+}
+
+/// Evaluates a store instruction (`store`, `istore8/16/32`, `atomic_store`).
+priv fn eval_store_op(
+    mut mem: Memory,
+    op: branelift_ir.Opcode,
+    flags: branelift_ir.MemFlags,
+    val: DataValue,
+    addr_val: DataValue,
+    offset: i32,
+) -> Option<branelift_ir.TrapCode> fails { InterpError } {
+    let addr: u64 = addr_add_offset32(addr_val.to_u64_zext()?, offset)
+    let to_store: DataValue = match op {
+        .Store | .AtomicStore => val,
+        .Istore8 => eval_ireduce(val, branelift_ir.I8)?,
+        .Istore16 => eval_ireduce(val, branelift_ir.I16)?,
+        .Istore32 => eval_ireduce(val, branelift_ir.I32)?,
+        _ => fail .UnimplementedOpcode(op),
+    }
+    mem_store_value(mut mem, addr, to_store, flags)?
+}
+
+/// Evaluates `atomic_rmw`, storing the updated value and returning the previous value.
+priv fn eval_atomic_rmw(
+    mut mem: Memory,
+    flags: branelift_ir.MemFlags,
+    rmw_op: branelift_ir.AtomicRmwOp,
+    addr_val: DataValue,
+    rhs: DataValue,
+    ctrl_ty: branelift_ir.Type,
+) -> EvalOutcome fails { InterpError } {
+    let addr: u64 = addr_val.to_u64_zext()?
+    let loaded: EvalOutcome = mem_load_value(mem, addr, ctrl_ty, flags)?
+    let .Single(prev) = loaded else {
+        return loaded
+    }
+    let next: DataValue = match rmw_op {
+        .Xchg => rhs,
+        .Add => eval_iadd(prev, rhs)?,
+        .Sub => eval_isub(prev, rhs)?,
+        .And => eval_band(prev, rhs)?,
+        .Or => eval_bor(prev, rhs)?,
+        .Xor => eval_bxor(prev, rhs)?,
+        .Nand => eval_bnot(eval_band(prev, rhs)?),
+        .Umin => eval_int_minmax(branelift_ir.Opcode.Umin, prev, rhs)?,
+        .Umax => eval_int_minmax(branelift_ir.Opcode.Umax, prev, rhs)?,
+        .Smin => eval_int_minmax(branelift_ir.Opcode.Smin, prev, rhs)?,
+        .Smax => eval_int_minmax(branelift_ir.Opcode.Smax, prev, rhs)?,
+    }
+    if mem_store_value(mut mem, addr, next, flags)? is .Some(code) {
+        return .Trap(code)
+    }
+    .Single(prev)
+}
+
+/// Evaluates `atomic_cas(addr, expected, replacement)`, returning the previously stored value.
+priv fn eval_atomic_cas(
+    mut mem: Memory,
+    flags: branelift_ir.MemFlags,
+    addr_val: DataValue,
+    expected: DataValue,
+    replacement: DataValue,
+    ctrl_ty: branelift_ir.Type,
+) -> EvalOutcome fails { InterpError } {
+    let addr: u64 = addr_val.to_u64_zext()?
+    let loaded: EvalOutcome = mem_load_value(mem, addr, ctrl_ty, flags)?
+    let .Single(prev) = loaded else {
+        return loaded
+    }
+    if prev == expected {
+        if mem_store_value(mut mem, addr, replacement, flags)? is .Some(code) {
+            return .Trap(code)
+        }
+    }
+    .Single(prev)
+}
+
+/// Evaluates `stack_addr` or `stack_load` against the current call frame's `slot_bindings`.
+priv fn eval_stack_addr_or_load(
+    mem: Memory,
+    slot_bindings: [SlotBinding],
+    op: branelift_ir.Opcode,
+    slot: branelift_ir.StackSlot,
+    offset: branelift_ir.Offset32,
+    ctrl_ty: branelift_ir.Type,
+) -> EvalOutcome fails { InterpError } {
+    let idx: u64 = slot.as_u32().to_u64()
+    if idx >= slot_bindings.len {
+        return .Trap(branelift_ir.TrapCode.HeapOutOfBounds)
+    }
+    let binding: SlotBinding = slot_bindings[idx]
+    let off_i32: i32 = offset.as_i32()
+    if off_i32 < 0i32 {
+        return .Trap(branelift_ir.TrapCode.HeapOutOfBounds)
+    }
+    let off_u64: u64 = off_i32.to_u64()
+    let addr: u64 = binding.base + off_u64
+    if op == branelift_ir.Opcode.StackAddr {
+        if binding.size > 0u64 && off_u64 >= binding.size {
+            return .Trap(branelift_ir.TrapCode.HeapOutOfBounds)
+        }
+        if binding.size == 0u64 && off_u64 != 0u64 {
+            return .Trap(branelift_ir.TrapCode.HeapOutOfBounds)
+        }
+        .Single(DataValue.from_u64_truncated(ctrl_ty, addr)?)
+    } else if op == branelift_ir.Opcode.StackLoad {
+        mem_load_value(mem, addr, ctrl_ty, branelift_ir.MemFlags.new())?
+    } else {
+        fail .UnimplementedOpcode(op)
+    }
+}
+
+/// Evaluates `stack_store` against the current call frame's `slot_bindings`.
+priv fn eval_stack_store(
+    mut mem: Memory,
+    slot_bindings: [SlotBinding],
+    slot: branelift_ir.StackSlot,
+    offset: branelift_ir.Offset32,
+    val: DataValue,
+) -> Option<branelift_ir.TrapCode> fails { InterpError } {
+    let idx: u64 = slot.as_u32().to_u64()
+    if idx >= slot_bindings.len {
+        return .Some(branelift_ir.TrapCode.HeapOutOfBounds)
+    }
+    let binding: SlotBinding = slot_bindings[idx]
+    let off_i32: i32 = offset.as_i32()
+    if off_i32 < 0i32 {
+        return .Some(branelift_ir.TrapCode.HeapOutOfBounds)
+    }
+    let addr: u64 = binding.base + off_i32.to_u64()
+    mem_store_value(mut mem, addr, val, branelift_ir.MemFlags.new())?
+}
+
+/// Recursively resolves a `GlobalValue` declaration into a `DataValue` (or memory trap).
+priv fn resolve_global_value(
+    func: branelift_ir.Function,
+    mem: Memory,
+    globals: Map<branelift_ir.ExternalName, u64>,
+    gv: branelift_ir.GlobalValue,
+    ctrl_ty: branelift_ir.Type,
+) -> EvalOutcome fails { InterpError } {
+    let gvd = func.global_values.at(gv)
+    match gvd {
+        .VMContext => .Single(DataValue.zero(ctrl_ty)?),
+        .Symbol { name, offset, .. } => {
+            let .Some(base_view) = globals.get_view(name) else {
+                fail .InvalidOperand("undefined global symbol")
+            }
+            let addr: u64 = addr_add_offset64(base_view.to_owned(), offset.as_i64())
+            .Single(DataValue.from_u64_truncated(ctrl_ty, addr)?)
+        }
+        .IAddImm { base, offset, global_type } => {
+            let base_res: EvalOutcome = resolve_global_value(
+                func,
+                mem,
+                globals,
+                base,
+                global_type,
+            )?
+            let .Single(base_val) = base_res else {
+                return base_res
+            }
+            let addr: u64 = addr_add_offset64(base_val.to_u64_zext()?, offset.as_i64())
+            .Single(DataValue.from_u64_truncated(global_type, addr)?)
+        }
+        .Load { base, offset, global_type, flags } => {
+            let base_res: EvalOutcome = resolve_global_value(
+                func,
+                mem,
+                globals,
+                base,
+                branelift_ir.I64,
+            )?
+            let .Single(base_val) = base_res else {
+                return base_res
+            }
+            let addr: u64 = addr_add_offset32(base_val.to_u64_zext()?, offset.as_i32())
+            mem_load_value(mem, addr, global_type, flags)?
+        }
+    }
+}

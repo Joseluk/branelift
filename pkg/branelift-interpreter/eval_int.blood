@@ -1,0 +1,570 @@
+/// Integer ALU, overflow-flag, comparison, selection, and width-conversion semantics.
+namespace branelift_interpreter
+
+/// Wrapping signed absolute value (`iabs(MIN) == MIN`).
+@overflow(wrap)
+@inline
+priv fn wrap_iabs_i8(x: i8) -> i8 {
+    if x < 0i8 { 0i8 - x } else { x }
+}
+
+/// Wrapping signed absolute value (`iabs(MIN) == MIN`).
+@overflow(wrap)
+@inline
+priv fn wrap_iabs_i16(x: i16) -> i16 {
+    if x < 0i16 { 0i16 - x } else { x }
+}
+
+/// Wrapping signed absolute value (`iabs(MIN) == MIN`).
+@overflow(wrap)
+@inline
+priv fn wrap_iabs_i32(x: i32) -> i32 {
+    if x < 0i32 { 0i32 - x } else { x }
+}
+
+/// Wrapping signed absolute value (`iabs(MIN) == MIN`).
+@overflow(wrap)
+@inline
+priv fn wrap_iabs_i64(x: i64) -> i64 {
+    if x < 0i64 { 0i64 - x } else { x }
+}
+
+/// Exact signed high 64 bits of a 64x64->128 signed multiplication.
+@overflow(wrap)
+priv fn smulhi_i64(a: i64, b: i64) -> i64 {
+    let au: u64 = a.cast_unsigned()
+    let bu: u64 = b.cast_unsigned()
+    let hi: u64 = std.u64.mul_hi(au, bu)
+    if a < 0i64 {
+        hi = hi - bu
+    }
+    if b < 0i64 {
+        hi = hi - au
+    }
+    hi.cast_signed()
+}
+
+/// Unsigned 128-bit long division returning `(quot_lo, quot_hi, rem_lo, rem_hi)`.
+@overflow(wrap)
+priv fn u128_div_rem(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64, u64, u64) {
+    let q_lo: u64 = 0u64
+    let q_hi: u64 = 0u64
+    let r_lo: u64 = 0u64
+    let r_hi: u64 = 0u64
+    let bit: u64 = 128u64
+    while bit > 0u64 {
+        bit = bit - 1u64
+        r_hi = (r_hi << 1u64) | (r_lo >> 63u64)
+        r_lo = r_lo << 1u64
+        let a_bit: u64 = if bit >= 64u64 {
+            (a_hi >> (bit - 64u64)) & 1u64
+        } else {
+            (a_lo >> bit) & 1u64
+        }
+        r_lo = r_lo | a_bit
+        if u128_cmp(r_lo, r_hi, b_lo, b_hi) >= 0i32 {
+            let sub = u128_sub_borrow(r_lo, r_hi, b_lo, b_hi)
+            r_lo = sub.0
+            r_hi = sub.1
+            if bit >= 64u64 {
+                q_hi = q_hi | (1u64 << (bit - 64u64))
+            } else {
+                q_lo = q_lo | (1u64 << bit)
+            }
+        }
+    }
+    (q_lo, q_hi, r_lo, r_hi)
+}
+
+/// Negates a 128-bit two's-complement integer `(lo, hi)`.
+@overflow(wrap)
+@inline
+priv fn u128_neg(lo: u64, hi: u64) -> (u64, u64) {
+    let sub = u128_sub_borrow(0u64, 0u64, lo, hi)
+    (sub.0, sub.1)
+}
+
+/// Evaluates wrapping integer addition `iadd`.
+pub fn eval_iadd(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => .I8(a.wrapping_add(b)),
+        (.I16(a), .I16(b)) => .I16(a.wrapping_add(b)),
+        (.I32(a), .I32(b)) => .I32(a.wrapping_add(b)),
+        (.I64(a), .I64(b)) => .I64(a.wrapping_add(b)),
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            let r = u128_add_carry(a_lo, a_hi, b_lo, b_hi)
+            .I128 { lo: r.0, hi: r.1 }
+        }
+        _ => fail .TypeMismatch("iadd requires matching integer operands"),
+    }
+}
+
+/// Evaluates wrapping integer subtraction `isub`.
+pub fn eval_isub(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => .I8(a.wrapping_sub(b)),
+        (.I16(a), .I16(b)) => .I16(a.wrapping_sub(b)),
+        (.I32(a), .I32(b)) => .I32(a.wrapping_sub(b)),
+        (.I64(a), .I64(b)) => .I64(a.wrapping_sub(b)),
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            let r = u128_sub_borrow(a_lo, a_hi, b_lo, b_hi)
+            .I128 { lo: r.0, hi: r.1 }
+        }
+        _ => fail .TypeMismatch("isub requires matching integer operands"),
+    }
+}
+
+/// Evaluates wrapping integer negation `ineg`.
+pub fn eval_ineg(arg: DataValue) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(a) => .I8(a.wrapping_neg()),
+        .I16(a) => .I16(a.wrapping_neg()),
+        .I32(a) => .I32(a.wrapping_neg()),
+        .I64(a) => .I64(a.wrapping_neg()),
+        .I128 { lo, hi } => {
+            let r = u128_neg(lo, hi)
+            .I128 { lo: r.0, hi: r.1 }
+        }
+        _ => fail .TypeMismatch("ineg requires an integer operand"),
+    }
+}
+
+/// Evaluates wrapping integer absolute value `iabs` (`iabs(MIN) == MIN`).
+pub fn eval_iabs(arg: DataValue) -> DataValue fails { InterpError } {
+    match arg {
+        .I8(a) => .I8(wrap_iabs_i8(a)),
+        .I16(a) => .I16(wrap_iabs_i16(a)),
+        .I32(a) => .I32(wrap_iabs_i32(a)),
+        .I64(a) => .I64(wrap_iabs_i64(a)),
+        .I128 { lo, hi } => {
+            if hi.cast_signed() < 0i64 {
+                let r = u128_neg(lo, hi)
+                .I128 { lo: r.0, hi: r.1 }
+            } else {
+                arg
+            }
+        }
+        _ => fail .TypeMismatch("iabs requires an integer operand"),
+    }
+}
+
+/// Evaluates wrapping integer multiplication `imul`.
+pub fn eval_imul(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => .I8(a.wrapping_mul(b)),
+        (.I16(a), .I16(b)) => .I16(a.wrapping_mul(b)),
+        (.I32(a), .I32(b)) => .I32(a.wrapping_mul(b)),
+        (.I64(a), .I64(b)) => .I64(a.wrapping_mul(b)),
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            let r = u128_mul_wrap(a_lo, a_hi, b_lo, b_hi)
+            .I128 { lo: r.0, hi: r.1 }
+        }
+        _ => fail .TypeMismatch("imul requires matching integer operands"),
+    }
+}
+
+/// Evaluates unsigned multiply-high `umulhi`.
+pub fn eval_umulhi(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => {
+            let p: u16 = a.to_u8().to_u16() * b.to_u8().to_u16()
+            .I8((p >> 8u16).to_u8().to_i8())
+        }
+        (.I16(a), .I16(b)) => {
+            let p: u32 = a.to_u16().to_u32() * b.to_u16().to_u32()
+            .I16((p >> 16u32).to_u16().to_i16())
+        }
+        (.I32(a), .I32(b)) => {
+            let p: u64 = a.cast_unsigned().to_u64() * b.cast_unsigned().to_u64()
+            .I32((p >> 32u64).to_u32().cast_signed())
+        }
+        (.I64(a), .I64(b)) => {
+            let hi: u64 = std.u64.mul_hi(a.cast_unsigned(), b.cast_unsigned())
+            .I64(hi.cast_signed())
+        }
+        _ => fail .TypeMismatch("umulhi requires matching I8..I64 operands"),
+    }
+}
+
+/// Evaluates signed multiply-high `smulhi`.
+pub fn eval_smulhi(lhs: DataValue, rhs: DataValue) -> DataValue fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => {
+            let p: i16 = a.to_i16() * b.to_i16()
+            .I8((p >> 8i16).to_i8())
+        }
+        (.I16(a), .I16(b)) => {
+            let p: i32 = a.to_i32() * b.to_i32()
+            .I16((p >> 16i32).to_i16())
+        }
+        (.I32(a), .I32(b)) => {
+            let p: i64 = a.to_i64() * b.to_i64()
+            .I32((p >> 32i64).to_i32())
+        }
+        (.I64(a), .I64(b)) => .I64(smulhi_i64(a, b)),
+        _ => fail .TypeMismatch("smulhi requires matching I8..I64 operands"),
+    }
+}
+
+/// Evaluates unsigned division `udiv` or remainder `urem`, trapping `int_divz` on division by zero.
+priv fn eval_udiv_or_urem(
+    lhs: DataValue,
+    rhs: DataValue,
+    is_rem: bool,
+) -> EvalOutcome fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => {
+            let bu: u8 = b.to_u8()
+            if bu == 0u8 { return .Trap(branelift_ir.TrapCode.IntegerDivisionByZero) }
+            let au: u8 = a.to_u8()
+            .Single(.I8((if is_rem { au % bu } else { au / bu }).to_i8()))
+        }
+        (.I16(a), .I16(b)) => {
+            let bu: u16 = b.to_u16()
+            if bu == 0u16 { return .Trap(branelift_ir.TrapCode.IntegerDivisionByZero) }
+            let au: u16 = a.to_u16()
+            .Single(.I16((if is_rem { au % bu } else { au / bu }).to_i16()))
+        }
+        (.I32(a), .I32(b)) => {
+            let bu: u32 = b.cast_unsigned()
+            if bu == 0u32 { return .Trap(branelift_ir.TrapCode.IntegerDivisionByZero) }
+            let au: u32 = a.cast_unsigned()
+            .Single(.I32((if is_rem { au % bu } else { au / bu }).cast_signed()))
+        }
+        (.I64(a), .I64(b)) => {
+            let bu: u64 = b.cast_unsigned()
+            if bu == 0u64 { return .Trap(branelift_ir.TrapCode.IntegerDivisionByZero) }
+            let au: u64 = a.cast_unsigned()
+            .Single(.I64((if is_rem { au % bu } else { au / bu }).cast_signed()))
+        }
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            if b_lo == 0u64 && b_hi == 0u64 {
+                return .Trap(branelift_ir.TrapCode.IntegerDivisionByZero)
+            }
+            let dr = u128_div_rem(a_lo, a_hi, b_lo, b_hi)
+            if is_rem {
+                .Single(.I128 { lo: dr.2, hi: dr.3 })
+            } else {
+                .Single(.I128 { lo: dr.0, hi: dr.1 })
+            }
+        }
+        _ => fail .TypeMismatch("udiv/urem requires matching integer operands"),
+    }
+}
+
+/// Evaluates signed division `sdiv` or remainder `srem`.
+///
+/// Traps `int_divz` when `rhs == 0`, and `int_ovf` on `MIN / -1` and `MIN % -1`.
+priv fn eval_sdiv_or_srem(
+    lhs: DataValue,
+    rhs: DataValue,
+    is_rem: bool,
+) -> EvalOutcome fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => {
+            if b == 0i8 { return .Trap(branelift_ir.TrapCode.IntegerDivisionByZero) }
+            if a == std.i8.MIN && b == -1i8 {
+                return .Trap(branelift_ir.TrapCode.IntegerOverflow)
+            }
+            .Single(.I8(if is_rem { a % b } else { a / b }))
+        }
+        (.I16(a), .I16(b)) => {
+            if b == 0i16 { return .Trap(branelift_ir.TrapCode.IntegerDivisionByZero) }
+            if a == std.i16.MIN && b == -1i16 {
+                return .Trap(branelift_ir.TrapCode.IntegerOverflow)
+            }
+            .Single(.I16(if is_rem { a % b } else { a / b }))
+        }
+        (.I32(a), .I32(b)) => {
+            if b == 0i32 { return .Trap(branelift_ir.TrapCode.IntegerDivisionByZero) }
+            if a == std.i32.MIN && b == -1i32 {
+                return .Trap(branelift_ir.TrapCode.IntegerOverflow)
+            }
+            .Single(.I32(if is_rem { a % b } else { a / b }))
+        }
+        (.I64(a), .I64(b)) => {
+            if b == 0i64 { return .Trap(branelift_ir.TrapCode.IntegerDivisionByZero) }
+            if a == std.i64.MIN && b == -1i64 {
+                return .Trap(branelift_ir.TrapCode.IntegerOverflow)
+            }
+            .Single(.I64(if is_rem { a % b } else { a / b }))
+        }
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            if b_lo == 0u64 && b_hi == 0u64 {
+                return .Trap(branelift_ir.TrapCode.IntegerDivisionByZero)
+            }
+            let a_is_min: bool = a_lo == 0u64 && a_hi == 0x8000_0000_0000_0000u64
+            let b_is_neg1: bool = b_lo == std.u64.MAX && b_hi == std.u64.MAX
+            if a_is_min && b_is_neg1 {
+                return .Trap(branelift_ir.TrapCode.IntegerOverflow)
+            }
+            let a_neg: bool = a_hi.cast_signed() < 0i64
+            let b_neg: bool = b_hi.cast_signed() < 0i64
+            let abs_a = if a_neg { u128_neg(a_lo, a_hi) } else { (a_lo, a_hi) }
+            let abs_b = if b_neg { u128_neg(b_lo, b_hi) } else { (b_lo, b_hi) }
+            let dr = u128_div_rem(abs_a.0, abs_a.1, abs_b.0, abs_b.1)
+            if is_rem {
+                let rem = if a_neg { u128_neg(dr.2, dr.3) } else { (dr.2, dr.3) }
+                .Single(.I128 { lo: rem.0, hi: rem.1 })
+            } else {
+                let q_neg: bool = a_neg != b_neg
+                let quot = if q_neg { u128_neg(dr.0, dr.1) } else { (dr.0, dr.1) }
+                .Single(.I128 { lo: quot.0, hi: quot.1 })
+            }
+        }
+        _ => fail .TypeMismatch("sdiv/srem requires matching integer operands"),
+    }
+}
+
+/// Converts a `bool` overflow flag to `DataValue.I8(1 | 0)`.
+@inline
+priv fn flag_dv(b: bool) -> DataValue {
+    DataValue.I8(if b { 1i8 } else { 0i8 })
+}
+
+/// Evaluates `uadd_overflow` (and `iadd_cout`), returning `(sum, overflow_flag)`.
+priv fn eval_uadd_overflow(lhs: DataValue, rhs: DataValue) -> EvalOutcome fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => {
+            let au: u8 = a.to_u8()
+            let s: u8 = au.wrapping_add(b.to_u8())
+            .Pair(.I8(s.to_i8()), flag_dv(s < au))
+        }
+        (.I16(a), .I16(b)) => {
+            let au: u16 = a.to_u16()
+            let s: u16 = au.wrapping_add(b.to_u16())
+            .Pair(.I16(s.to_i16()), flag_dv(s < au))
+        }
+        (.I32(a), .I32(b)) => {
+            let au: u32 = a.cast_unsigned()
+            let s: u32 = au.wrapping_add(b.cast_unsigned())
+            .Pair(.I32(s.cast_signed()), flag_dv(s < au))
+        }
+        (.I64(a), .I64(b)) => {
+            let au: u64 = a.cast_unsigned()
+            let s: u64 = au.wrapping_add(b.cast_unsigned())
+            .Pair(.I64(s.cast_signed()), flag_dv(s < au))
+        }
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            let r = u128_add_carry(a_lo, a_hi, b_lo, b_hi)
+            .Pair(.I128 { lo: r.0, hi: r.1 }, flag_dv(r.2))
+        }
+        _ => fail .TypeMismatch("uadd_overflow requires matching integer operands"),
+    }
+}
+
+/// Evaluates `sadd_overflow`, returning `(sum, overflow_flag)`.
+priv fn eval_sadd_overflow(lhs: DataValue, rhs: DataValue) -> EvalOutcome fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => {
+            let s: i8 = a.wrapping_add(b)
+            .Pair(.I8(s), flag_dv(((s ^ a) & (s ^ b)) < 0i8))
+        }
+        (.I16(a), .I16(b)) => {
+            let s: i16 = a.wrapping_add(b)
+            .Pair(.I16(s), flag_dv(((s ^ a) & (s ^ b)) < 0i16))
+        }
+        (.I32(a), .I32(b)) => {
+            let s: i32 = a.wrapping_add(b)
+            .Pair(.I32(s), flag_dv(((s ^ a) & (s ^ b)) < 0i32))
+        }
+        (.I64(a), .I64(b)) => {
+            let s: i64 = a.wrapping_add(b)
+            .Pair(.I64(s), flag_dv(((s ^ a) & (s ^ b)) < 0i64))
+        }
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            let r = u128_add_carry(a_lo, a_hi, b_lo, b_hi)
+            let ah: i64 = a_hi.cast_signed()
+            let bh: i64 = b_hi.cast_signed()
+            let sh: i64 = r.1.cast_signed()
+            .Pair(.I128 { lo: r.0, hi: r.1 }, flag_dv(((sh ^ ah) & (sh ^ bh)) < 0i64))
+        }
+        _ => fail .TypeMismatch("sadd_overflow requires matching integer operands"),
+    }
+}
+
+/// Evaluates `usub_overflow`, returning `(diff, overflow_flag)`.
+priv fn eval_usub_overflow(lhs: DataValue, rhs: DataValue) -> EvalOutcome fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => {
+            let au: u8 = a.to_u8()
+            let bu: u8 = b.to_u8()
+            .Pair(.I8(au.wrapping_sub(bu).to_i8()), flag_dv(au < bu))
+        }
+        (.I16(a), .I16(b)) => {
+            let au: u16 = a.to_u16()
+            let bu: u16 = b.to_u16()
+            .Pair(.I16(au.wrapping_sub(bu).to_i16()), flag_dv(au < bu))
+        }
+        (.I32(a), .I32(b)) => {
+            let au: u32 = a.cast_unsigned()
+            let bu: u32 = b.cast_unsigned()
+            .Pair(.I32(au.wrapping_sub(bu).cast_signed()), flag_dv(au < bu))
+        }
+        (.I64(a), .I64(b)) => {
+            let au: u64 = a.cast_unsigned()
+            let bu: u64 = b.cast_unsigned()
+            .Pair(.I64(au.wrapping_sub(bu).cast_signed()), flag_dv(au < bu))
+        }
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            let r = u128_sub_borrow(a_lo, a_hi, b_lo, b_hi)
+            .Pair(.I128 { lo: r.0, hi: r.1 }, flag_dv(r.2))
+        }
+        _ => fail .TypeMismatch("usub_overflow requires matching integer operands"),
+    }
+}
+
+/// Evaluates `ssub_overflow`, returning `(diff, overflow_flag)`.
+priv fn eval_ssub_overflow(lhs: DataValue, rhs: DataValue) -> EvalOutcome fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => {
+            let d: i8 = a.wrapping_sub(b)
+            .Pair(.I8(d), flag_dv(((a ^ b) & (a ^ d)) < 0i8))
+        }
+        (.I16(a), .I16(b)) => {
+            let d: i16 = a.wrapping_sub(b)
+            .Pair(.I16(d), flag_dv(((a ^ b) & (a ^ d)) < 0i16))
+        }
+        (.I32(a), .I32(b)) => {
+            let d: i32 = a.wrapping_sub(b)
+            .Pair(.I32(d), flag_dv(((a ^ b) & (a ^ d)) < 0i32))
+        }
+        (.I64(a), .I64(b)) => {
+            let d: i64 = a.wrapping_sub(b)
+            .Pair(.I64(d), flag_dv(((a ^ b) & (a ^ d)) < 0i64))
+        }
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            let r = u128_sub_borrow(a_lo, a_hi, b_lo, b_hi)
+            let ah: i64 = a_hi.cast_signed()
+            let bh: i64 = b_hi.cast_signed()
+            let dh: i64 = r.1.cast_signed()
+            .Pair(.I128 { lo: r.0, hi: r.1 }, flag_dv(((ah ^ bh) & (ah ^ dh)) < 0i64))
+        }
+        _ => fail .TypeMismatch("ssub_overflow requires matching integer operands"),
+    }
+}
+
+/// Evaluates `umul_overflow`, returning `(product, overflow_flag)`.
+priv fn eval_umul_overflow(lhs: DataValue, rhs: DataValue) -> EvalOutcome fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => {
+            let w: u16 = a.to_u8().to_u16() * b.to_u8().to_u16()
+            .Pair(.I8(w.to_u8().to_i8()), flag_dv(w > 255u16))
+        }
+        (.I16(a), .I16(b)) => {
+            let w: u32 = a.to_u16().to_u32() * b.to_u16().to_u32()
+            .Pair(.I16(w.to_u16().to_i16()), flag_dv(w > 65535u32))
+        }
+        (.I32(a), .I32(b)) => {
+            let w: u64 = a.cast_unsigned().to_u64() * b.cast_unsigned().to_u64()
+            .Pair(.I32(w.to_u32().cast_signed()), flag_dv(w > 0xFFFF_FFFFu64))
+        }
+        (.I64(a), .I64(b)) => {
+            let au: u64 = a.cast_unsigned()
+            let bu: u64 = b.cast_unsigned()
+            let lo: u64 = au.wrapping_mul(bu)
+            let hi: u64 = std.u64.mul_hi(au, bu)
+            .Pair(.I64(lo.cast_signed()), flag_dv(hi != 0u64))
+        }
+        _ => fail .TypeMismatch("umul_overflow requires matching I8..I64 operands"),
+    }
+}
+
+/// Evaluates `smul_overflow`, returning `(product, overflow_flag)`.
+priv fn eval_smul_overflow(lhs: DataValue, rhs: DataValue) -> EvalOutcome fails { InterpError } {
+    match (lhs, rhs) {
+        (.I8(a), .I8(b)) => {
+            let w: i16 = a.to_i16() * b.to_i16()
+            .Pair(.I8(w.to_i8()), flag_dv(w < -128i16 || w > 127i16))
+        }
+        (.I16(a), .I16(b)) => {
+            let w: i32 = a.to_i32() * b.to_i32()
+            .Pair(.I16(w.to_i16()), flag_dv(w < -32768i32 || w > 32767i32))
+        }
+        (.I32(a), .I32(b)) => {
+            let w: i64 = a.to_i64() * b.to_i64()
+            .Pair(.I32(w.to_i32()), flag_dv(w < -2147483648i64 || w > 2147483647i64))
+        }
+        (.I64(a), .I64(b)) => {
+            let lo: i64 = a.wrapping_mul(b)
+            let hi: i64 = smulhi_i64(a, b)
+            let sign_ext: i64 = if lo < 0i64 { -1i64 } else { 0i64 }
+            .Pair(.I64(lo), flag_dv(hi != sign_ext))
+        }
+        _ => fail .TypeMismatch("smul_overflow requires matching I8..I64 operands"),
+    }
+}
+
+/// Evaluates `icmp` / `icmp_imm` across all 10 `IntCC` variants, returning `DataValue.I8(0 | 1)`.
+pub fn eval_icmp(
+    cc: branelift_ir.IntCC,
+    lhs: DataValue,
+    rhs: DataValue,
+) -> DataValue fails { InterpError } {
+    let scmp: i32 = match (lhs, rhs) {
+        (.I8(a), .I8(b)) => if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 },
+        (.I16(a), .I16(b)) => if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 },
+        (.I32(a), .I32(b)) => if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 },
+        (.I64(a), .I64(b)) => if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 },
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            i128_cmp(a_lo, a_hi, b_lo, b_hi)
+        }
+        _ => fail .TypeMismatch("icmp requires matching integer operands"),
+    }
+    let ucmp: i32 = match (lhs, rhs) {
+        (.I8(a), .I8(b)) => {
+            let au: u8 = a.to_u8()
+            let bu: u8 = b.to_u8()
+            if au < bu { -1i32 } else if au > bu { 1i32 } else { 0i32 }
+        }
+        (.I16(a), .I16(b)) => {
+            let au: u16 = a.to_u16()
+            let bu: u16 = b.to_u16()
+            if au < bu { -1i32 } else if au > bu { 1i32 } else { 0i32 }
+        }
+        (.I32(a), .I32(b)) => {
+            let au: u32 = a.cast_unsigned()
+            let bu: u32 = b.cast_unsigned()
+            if au < bu { -1i32 } else if au > bu { 1i32 } else { 0i32 }
+        }
+        (.I64(a), .I64(b)) => {
+            let au: u64 = a.cast_unsigned()
+            let bu: u64 = b.cast_unsigned()
+            if au < bu { -1i32 } else if au > bu { 1i32 } else { 0i32 }
+        }
+        (.I128 { lo: a_lo, hi: a_hi }, .I128 { lo: b_lo, hi: b_hi }) => {
+            u128_cmp(a_lo, a_hi, b_lo, b_hi)
+        }
+        _ => 0i32,
+    }
+    let res: bool = match cc {
+        .Equal => scmp == 0i32,
+        .NotEqual => scmp != 0i32,
+        .SignedLessThan => scmp < 0i32,
+        .SignedGreaterThanOrEqual => scmp >= 0i32,
+        .SignedGreaterThan => scmp > 0i32,
+        .SignedLessThanOrEqual => scmp <= 0i32,
+        .UnsignedLessThan => ucmp < 0i32,
+        .UnsignedGreaterThanOrEqual => ucmp >= 0i32,
+        .UnsignedGreaterThan => ucmp > 0i32,
+        .UnsignedLessThanOrEqual => ucmp <= 0i32,
+    }
+    flag_dv(res)
+}
+
+/// Evaluates signed/unsigned integer min/max (`smin`, `smax`, `umin`, `umax`).
+priv fn eval_int_minmax(
+    op: branelift_ir.Opcode,
+    lhs: DataValue,
+    rhs: DataValue,
+) -> DataValue fails { InterpError } {
+    let cc: branelift_ir.IntCC = match op {
+        .Smin => .SignedLessThan,
+        .Smax => .SignedGreaterThan,
+        .Umin => .UnsignedLessThan,
+        .Umax => .UnsignedGreaterThan,
+        _ => fail .UnimplementedOpcode(op),
+    }
+    let pick_lhs: DataValue = eval_icmp(cc, lhs, rhs)?
+    if pick_lhs.to_bool()? { lhs } else { rhs }
+}

@@ -1,0 +1,534 @@
+/// Runtime SSA values (`DataValue`), byte-level serialization, and wrapping bit-manipulation helpers.
+namespace branelift_interpreter
+
+/// A concrete runtime value held by an SSA variable in the Cranelift reference interpreter.
+///
+/// Floating-point values store their exact IEEE-754 bit patterns so `-0.0` and NaN payloads
+/// are preserved bit-for-bit across moves, loads, stores, and bitcasts.
+@derive(Copy, Eq, Show)
+pub enum DataValue {
+    I8(i8),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    I128 { lo: u64, hi: u64 },
+    F32(u32),
+    F64(u64),
+    V128 { lo: u64, hi: u64 },
+}
+
+/// Constructs an 8-bit integer `DataValue`.
+@inline
+pub fn DataValue.i8(v: i8) -> DataValue {
+    DataValue.I8(v)
+}
+
+/// Constructs a 16-bit integer `DataValue`.
+@inline
+pub fn DataValue.i16(v: i16) -> DataValue {
+    DataValue.I16(v)
+}
+
+/// Constructs a 32-bit integer `DataValue`.
+@inline
+pub fn DataValue.i32(v: i32) -> DataValue {
+    DataValue.I32(v)
+}
+
+/// Constructs a 64-bit integer `DataValue`.
+@inline
+pub fn DataValue.i64(v: i64) -> DataValue {
+    DataValue.I64(v)
+}
+
+/// Constructs a 128-bit integer `DataValue` from low and high 64-bit limbs.
+@inline
+pub fn DataValue.i128(lo: u64, hi: u64) -> DataValue {
+    DataValue.I128 { lo, hi }
+}
+
+/// Constructs a 32-bit floating-point `DataValue` from its exact IEEE-754 bit pattern.
+@inline
+pub fn DataValue.f32_from_bits(bits: u32) -> DataValue {
+    DataValue.F32(bits)
+}
+
+/// Constructs a 64-bit floating-point `DataValue` from its exact IEEE-754 bit pattern.
+@inline
+pub fn DataValue.f64_from_bits(bits: u64) -> DataValue {
+    DataValue.F64(bits)
+}
+
+/// Constructs a 32-bit floating-point `DataValue` from a Blood `f32`.
+@inline
+pub fn DataValue.f32(v: f32) -> DataValue {
+    DataValue.F32(std.f32.to_bits(v))
+}
+
+/// Constructs a 64-bit floating-point `DataValue` from a Blood `f64`.
+@inline
+pub fn DataValue.f64(v: f64) -> DataValue {
+    DataValue.F64(std.f64.to_bits(v))
+}
+
+/// Constructs a 128-bit vector `DataValue` from low and high 64-bit limbs.
+@inline
+pub fn DataValue.v128(lo: u64, hi: u64) -> DataValue {
+    DataValue.V128 { lo, hi }
+}
+
+/// Returns the canonical `branelift_ir.Type` corresponding to `v`.
+@inline
+pub fn DataValue.ty(v: DataValue) -> branelift_ir.Type {
+    match v {
+        .I8(_) => branelift_ir.I8,
+        .I16(_) => branelift_ir.I16,
+        .I32(_) => branelift_ir.I32,
+        .I64(_) => branelift_ir.I64,
+        .I128 { .. } => branelift_ir.I128,
+        .F32(_) => branelift_ir.F32,
+        .F64(_) => branelift_ir.F64,
+        .V128 { .. } => branelift_ir.I8X16,
+    }
+}
+
+/// Sign-extends an integer `DataValue` to `i64` (truncating `I128` to its low 64 bits).
+pub fn DataValue.to_i64_sext(v: DataValue) -> i64 fails { InterpError } {
+    match v {
+        .I8(x) => x.to_i64(),
+        .I16(x) => x.to_i64(),
+        .I32(x) => x.to_i64(),
+        .I64(x) => x,
+        .I128 { lo, .. } => lo.cast_signed(),
+        _ => fail .TypeMismatch("expected integer DataValue for to_i64_sext"),
+    }
+}
+
+/// Zero-extends an integer `DataValue` to `u64` (truncating `I128` to its low 64 bits).
+pub fn DataValue.to_u64_zext(v: DataValue) -> u64 fails { InterpError } {
+    match v {
+        .I8(x) => x.to_u8().to_u64(),
+        .I16(x) => x.to_u16().to_u64(),
+        .I32(x) => x.to_u32().to_u64(),
+        .I64(x) => x.cast_unsigned(),
+        .I128 { lo, .. } => lo,
+        _ => fail .TypeMismatch("expected integer DataValue for to_u64_zext"),
+    }
+}
+
+/// Interprets an integer `DataValue` as a Cranelift boolean (`!= 0` is `true`).
+pub fn DataValue.to_bool(v: DataValue) -> bool fails { InterpError } {
+    match v {
+        .I8(x) => x != 0i8,
+        .I16(x) => x != 0i16,
+        .I32(x) => x != 0i32,
+        .I64(x) => x != 0i64,
+        .I128 { lo, hi } => lo != 0u64 || hi != 0u64,
+        _ => fail .TypeMismatch("expected integer DataValue for boolean condition"),
+    }
+}
+
+/// Constructs a `DataValue` of type `ty` by truncating or zero-extending raw `u64` bits.
+pub fn DataValue.from_u64_truncated(
+    ty: branelift_ir.Type,
+    bits: u64,
+) -> DataValue fails { InterpError } {
+    if ty == branelift_ir.I8 {
+        DataValue.I8(bits.to_u8().to_i8())
+    } else if ty == branelift_ir.I16 {
+        DataValue.I16(bits.to_u16().to_i16())
+    } else if ty == branelift_ir.I32 {
+        DataValue.I32(bits.to_u32().cast_signed())
+    } else if ty == branelift_ir.I64 {
+        DataValue.I64(bits.cast_signed())
+    } else if ty == branelift_ir.I128 {
+        DataValue.I128 { lo: bits, hi: 0u64 }
+    } else if ty == branelift_ir.F32 {
+        DataValue.F32(bits.to_u32())
+    } else if ty == branelift_ir.F64 {
+        DataValue.F64(bits)
+    } else {
+        fail .TypeMismatch("unsupported type for DataValue.from_u64_truncated")
+    }
+}
+
+/// Constructs an integer `DataValue` of type `ty` from a signed `i64` (sign-extending to `I128`).
+pub fn DataValue.from_i64_sext(
+    ty: branelift_ir.Type,
+    val: i64,
+) -> DataValue fails { InterpError } {
+    if ty == branelift_ir.I8 {
+        DataValue.I8(val.to_i8())
+    } else if ty == branelift_ir.I16 {
+        DataValue.I16(val.to_i16())
+    } else if ty == branelift_ir.I32 {
+        DataValue.I32(val.to_i32())
+    } else if ty == branelift_ir.I64 {
+        DataValue.I64(val)
+    } else if ty == branelift_ir.I128 {
+        let hi: u64 = if val < 0i64 { std.u64.MAX } else { 0u64 }
+        DataValue.I128 { lo: val.cast_unsigned(), hi }
+    } else {
+        fail .TypeMismatch("expected integer type for DataValue.from_i64_sext")
+    }
+}
+
+/// Encodes `v` into its little-endian byte representation.
+pub fn DataValue.to_le_bytes(v: DataValue) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    match v {
+        .I8(x) => out.push_byte(x.to_u8()),
+        .I16(x) => out.push_u16_le(x.to_u16()),
+        .I32(x) => out.push_u32_le(x.cast_unsigned()),
+        .I64(x) => out.push_u64_le(x.cast_unsigned()),
+        .I128 { lo, hi } => {
+            out.push_u64_le(lo)
+            out.push_u64_le(hi)
+        }
+        .F32(bits) => out.push_u32_le(bits),
+        .F64(bits) => out.push_u64_le(bits),
+        .V128 { lo, hi } => {
+            out.push_u64_le(lo)
+            out.push_u64_le(hi)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `v` into its big-endian byte representation.
+pub fn DataValue.to_be_bytes(v: DataValue) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    match v {
+        .I8(x) => out.push_byte(x.to_u8()),
+        .I16(x) => out.push_u16_be(x.to_u16()),
+        .I32(x) => out.push_u32_be(x.cast_unsigned()),
+        .I64(x) => out.push_u64_be(x.cast_unsigned()),
+        .I128 { lo, hi } => {
+            out.push_u64_be(hi)
+            out.push_u64_be(lo)
+        }
+        .F32(bits) => out.push_u32_be(bits),
+        .F64(bits) => out.push_u64_be(bits),
+        .V128 { lo, hi } => {
+            out.push_u64_be(hi)
+            out.push_u64_be(lo)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a `DataValue` of type `ty` from its little-endian byte slice `bytes`.
+pub fn DataValue.from_le_bytes(
+    ty: branelift_ir.Type,
+    bytes: [u8],
+) -> DataValue fails { InterpError } {
+    let need: u64 = ty.bytes().to_u64()
+    if need == 0u64 || bytes.len < need {
+        fail .TypeMismatch("insufficient bytes for DataValue.from_le_bytes")
+    }
+    if ty == branelift_ir.I8 {
+        DataValue.I8(bytes[0u64].to_i8())
+    } else if ty == branelift_ir.I16 {
+        DataValue.I16(std.bytes.load_i16_le(bytes, 0u64))
+    } else if ty == branelift_ir.I32 {
+        DataValue.I32(std.bytes.load_i32_le(bytes, 0u64))
+    } else if ty == branelift_ir.I64 {
+        DataValue.I64(std.bytes.load_i64_le(bytes, 0u64))
+    } else if ty == branelift_ir.I128 {
+        let lo: u64 = std.bytes.load_u64_le(bytes, 0u64)
+        let hi: u64 = std.bytes.load_u64_le(bytes, 8u64)
+        DataValue.I128 { lo, hi }
+    } else if ty == branelift_ir.F32 {
+        DataValue.F32(std.bytes.load_u32_le(bytes, 0u64))
+    } else if ty == branelift_ir.F64 {
+        DataValue.F64(std.bytes.load_u64_le(bytes, 0u64))
+    } else if ty.is_vector() && need == 16u64 {
+        let lo: u64 = std.bytes.load_u64_le(bytes, 0u64)
+        let hi: u64 = std.bytes.load_u64_le(bytes, 8u64)
+        DataValue.V128 { lo, hi }
+    } else {
+        fail .TypeMismatch("unsupported type for DataValue.from_le_bytes")
+    }
+}
+
+/// Decodes a `DataValue` of type `ty` from its big-endian byte slice `bytes`.
+pub fn DataValue.from_be_bytes(
+    ty: branelift_ir.Type,
+    bytes: [u8],
+) -> DataValue fails { InterpError } {
+    let need: u64 = ty.bytes().to_u64()
+    if need == 0u64 || bytes.len < need {
+        fail .TypeMismatch("insufficient bytes for DataValue.from_be_bytes")
+    }
+    if ty == branelift_ir.I8 {
+        DataValue.I8(bytes[0u64].to_i8())
+    } else if ty == branelift_ir.I16 {
+        DataValue.I16(std.bytes.load_i16_be(bytes, 0u64))
+    } else if ty == branelift_ir.I32 {
+        DataValue.I32(std.bytes.load_i32_be(bytes, 0u64))
+    } else if ty == branelift_ir.I64 {
+        DataValue.I64(std.bytes.load_i64_be(bytes, 0u64))
+    } else if ty == branelift_ir.I128 {
+        let hi: u64 = std.bytes.load_u64_be(bytes, 0u64)
+        let lo: u64 = std.bytes.load_u64_be(bytes, 8u64)
+        DataValue.I128 { lo, hi }
+    } else if ty == branelift_ir.F32 {
+        DataValue.F32(std.bytes.load_u32_be(bytes, 0u64))
+    } else if ty == branelift_ir.F64 {
+        DataValue.F64(std.bytes.load_u64_be(bytes, 0u64))
+    } else if ty.is_vector() && need == 16u64 {
+        let hi: u64 = std.bytes.load_u64_be(bytes, 0u64)
+        let lo: u64 = std.bytes.load_u64_be(bytes, 8u64)
+        DataValue.V128 { lo, hi }
+    } else {
+        fail .TypeMismatch("unsupported type for DataValue.from_be_bytes")
+    }
+}
+
+/// Returns the zero `DataValue` for `ty`.
+pub fn DataValue.zero(ty: branelift_ir.Type) -> DataValue fails { InterpError } {
+    if ty == branelift_ir.I8 {
+        DataValue.I8(0i8)
+    } else if ty == branelift_ir.I16 {
+        DataValue.I16(0i16)
+    } else if ty == branelift_ir.I32 {
+        DataValue.I32(0i32)
+    } else if ty == branelift_ir.I64 {
+        DataValue.I64(0i64)
+    } else if ty == branelift_ir.I128 {
+        DataValue.I128 { lo: 0u64, hi: 0u64 }
+    } else if ty == branelift_ir.F32 {
+        DataValue.F32(0u32)
+    } else if ty == branelift_ir.F64 {
+        DataValue.F64(0u64)
+    } else if ty.is_vector() && ty.bytes() == 16u32 {
+        DataValue.V128 { lo: 0u64, hi: 0u64 }
+    } else {
+        fail .TypeMismatch("unsupported type for DataValue.zero")
+    }
+}
+
+// ============================================================================
+// Wrapping & Masked-Shift Primitives (`@overflow(wrap)`)
+// ============================================================================
+
+/// Wrapping 8-bit shift left with shift count masked modulo 8.
+@overflow(wrap)
+@inline
+priv fn wrap_shl_i8(x: i8, cnt: u64) -> i8 {
+    let s: u8 = (cnt & 7u64).to_u8()
+    (x.to_u8() << s).to_i8()
+}
+
+/// Wrapping 16-bit shift left with shift count masked modulo 16.
+@overflow(wrap)
+@inline
+priv fn wrap_shl_i16(x: i16, cnt: u64) -> i16 {
+    let s: u16 = (cnt & 15u64).to_u16()
+    (x.to_u16() << s).to_i16()
+}
+
+/// Wrapping 32-bit shift left with shift count masked modulo 32.
+@overflow(wrap)
+@inline
+priv fn wrap_shl_i32(x: i32, cnt: u64) -> i32 {
+    let s: u32 = (cnt & 31u64).to_u32()
+    (x.cast_unsigned() << s).cast_signed()
+}
+
+/// Wrapping 64-bit shift left with shift count masked modulo 64.
+@overflow(wrap)
+@inline
+priv fn wrap_shl_i64(x: i64, cnt: u64) -> i64 {
+    let s: u64 = cnt & 63u64
+    (x.cast_unsigned() << s).cast_signed()
+}
+
+/// Logical 8-bit shift right with shift count masked modulo 8.
+@overflow(wrap)
+@inline
+priv fn wrap_ushr_i8(x: i8, cnt: u64) -> i8 {
+    let s: u8 = (cnt & 7u64).to_u8()
+    (x.to_u8() >> s).to_i8()
+}
+
+/// Logical 16-bit shift right with shift count masked modulo 16.
+@overflow(wrap)
+@inline
+priv fn wrap_ushr_i16(x: i16, cnt: u64) -> i16 {
+    let s: u16 = (cnt & 15u64).to_u16()
+    (x.to_u16() >> s).to_i16()
+}
+
+/// Logical 32-bit shift right with shift count masked modulo 32.
+@overflow(wrap)
+@inline
+priv fn wrap_ushr_i32(x: i32, cnt: u64) -> i32 {
+    let s: u32 = (cnt & 31u64).to_u32()
+    (x.cast_unsigned() >> s).cast_signed()
+}
+
+/// Logical 64-bit shift right with shift count masked modulo 64.
+@overflow(wrap)
+@inline
+priv fn wrap_ushr_i64(x: i64, cnt: u64) -> i64 {
+    let s: u64 = cnt & 63u64
+    (x.cast_unsigned() >> s).cast_signed()
+}
+
+/// Arithmetic 8-bit shift right with shift count masked modulo 8.
+@overflow(wrap)
+@inline
+priv fn wrap_sshr_i8(x: i8, cnt: u64) -> i8 {
+    let s: i8 = (cnt & 7u64).to_i8()
+    x >> s
+}
+
+/// Arithmetic 16-bit shift right with shift count masked modulo 16.
+@overflow(wrap)
+@inline
+priv fn wrap_sshr_i16(x: i16, cnt: u64) -> i16 {
+    let s: i16 = (cnt & 15u64).to_i16()
+    x >> s
+}
+
+/// Arithmetic 32-bit shift right with shift count masked modulo 32.
+@overflow(wrap)
+@inline
+priv fn wrap_sshr_i32(x: i32, cnt: u64) -> i32 {
+    let s: i32 = (cnt & 31u64).to_i32()
+    x >> s
+}
+
+/// Arithmetic 64-bit shift right with shift count masked modulo 64.
+@overflow(wrap)
+@inline
+priv fn wrap_sshr_i64(x: i64, cnt: u64) -> i64 {
+    let s: i64 = (cnt & 63u64).to_i64()
+    x >> s
+}
+
+/// Adds two 128-bit unsigned integers `(a_lo, a_hi) + (b_lo, b_hi)`, returning `(lo, hi, carry)`.
+@overflow(wrap)
+priv fn u128_add_carry(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64, bool) {
+    let lo: u64 = a_lo + b_lo
+    let c1: u64 = if lo < a_lo { 1u64 } else { 0u64 }
+    let hi_mid: u64 = a_hi + b_hi
+    let c2: bool = hi_mid < a_hi
+    let hi: u64 = hi_mid + c1
+    let c3: bool = hi < hi_mid
+    (lo, hi, c2 || c3)
+}
+
+/// Subtracts two 128-bit unsigned integers `(a_lo, a_hi) - (b_lo, b_hi)`, returning `(lo, hi, borrow)`.
+@overflow(wrap)
+priv fn u128_sub_borrow(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64, bool) {
+    let lo: u64 = a_lo - b_lo
+    let b1: u64 = if a_lo < b_lo { 1u64 } else { 0u64 }
+    let hi_mid: u64 = a_hi - b_hi
+    let br1: bool = a_hi < b_hi
+    let hi: u64 = hi_mid - b1
+    let br2: bool = hi_mid < b1
+    (lo, hi, br1 || br2)
+}
+
+/// Wrapping 128-bit multiplication returning the low 128 bits `(lo, hi)`.
+@overflow(wrap)
+priv fn u128_mul_wrap(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> (u64, u64) {
+    let lo: u64 = a_lo * b_lo
+    let hi_cross: u64 = std.u64.mul_hi(a_lo, b_lo) + (a_lo * b_hi) + (a_hi * b_lo)
+    (lo, hi_cross)
+}
+
+/// Wrapping 128-bit shift left with shift count masked modulo 128.
+@overflow(wrap)
+priv fn u128_shl(lo: u64, hi: u64, cnt: u64) -> (u64, u64) {
+    let s: u64 = cnt & 127u64
+    if s == 0u64 {
+        (lo, hi)
+    } else if s < 64u64 {
+        let new_lo: u64 = lo << s
+        let new_hi: u64 = (hi << s) | (lo >> (64u64 - s))
+        (new_lo, new_hi)
+    } else {
+        (0u64, lo << (s - 64u64))
+    }
+}
+
+/// Logical 128-bit shift right with shift count masked modulo 128.
+@overflow(wrap)
+priv fn u128_ushr(lo: u64, hi: u64, cnt: u64) -> (u64, u64) {
+    let s: u64 = cnt & 127u64
+    if s == 0u64 {
+        (lo, hi)
+    } else if s < 64u64 {
+        let new_lo: u64 = (lo >> s) | (hi << (64u64 - s))
+        let new_hi: u64 = hi >> s
+        (new_lo, new_hi)
+    } else {
+        (hi >> (s - 64u64), 0u64)
+    }
+}
+
+/// Arithmetic 128-bit shift right with shift count masked modulo 128.
+@overflow(wrap)
+priv fn i128_sshr(lo: u64, hi: u64, cnt: u64) -> (u64, u64) {
+    let s: u64 = cnt & 127u64
+    let sign_fill: u64 = if hi.cast_signed() < 0i64 { std.u64.MAX } else { 0u64 }
+    if s == 0u64 {
+        (lo, hi)
+    } else if s < 64u64 {
+        let new_lo: u64 = (lo >> s) | (hi << (64u64 - s))
+        let new_hi: u64 = (hi.cast_signed() >> s.to_i64()).cast_unsigned()
+        (new_lo, new_hi)
+    } else {
+        let shifted: u64 = (hi.cast_signed() >> (s - 64u64).to_i64()).cast_unsigned()
+        (shifted, sign_fill)
+    }
+}
+
+/// Unsigned 128-bit comparison returning `-1`, `0`, or `1`.
+priv fn u128_cmp(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> i32 {
+    if a_hi < b_hi {
+        -1i32
+    } else if a_hi > b_hi {
+        1i32
+    } else if a_lo < b_lo {
+        -1i32
+    } else if a_lo > b_lo {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// Signed 128-bit comparison returning `-1`, `0`, or `1`.
+priv fn i128_cmp(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> i32 {
+    let as_hi: i64 = a_hi.cast_signed()
+    let bs_hi: i64 = b_hi.cast_signed()
+    if as_hi < bs_hi {
+        -1i32
+    } else if as_hi > bs_hi {
+        1i32
+    } else if a_lo < b_lo {
+        -1i32
+    } else if a_lo > b_lo {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// Adds a signed 32-bit byte offset to a 64-bit address with wrapping semantics.
+@overflow(wrap)
+@inline
+priv fn addr_add_offset32(base: u64, offset: i32) -> u64 {
+    base + offset.to_i64().cast_unsigned()
+}
+
+/// Adds a signed 64-bit byte offset to a 64-bit address with wrapping semantics.
+@overflow(wrap)
+@inline
+priv fn addr_add_offset64(base: u64, offset: i64) -> u64 {
+    base + offset.cast_unsigned()
+}

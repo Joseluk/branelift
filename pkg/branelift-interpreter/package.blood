@@ -1,0 +1,12 @@
+/// `branelift-interpreter`: reference interpreter for Cranelift IR (`DataValue`, execution state, and full opcode semantics), ported from `cranelift-interpreter`.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_interpreter"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "branelift_entity" }
+        Dep { name: "branelift_ir" }
+    ]
+    caps: []
+}

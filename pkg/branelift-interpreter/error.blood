@@ -1,0 +1,73 @@
+/// Control-flow outcomes (`ControlFlow`), interpreter errors (`InterpError`), and internal evaluation results.
+namespace branelift_interpreter
+
+/// Observable result of interpreting a Cranelift IR function to completion.
+@derive(Eq, Show)
+pub enum ControlFlow {
+    /// Normal function return carrying the returned SSA values.
+    Return(Vec<DataValue>),
+    /// Architectural program trap (division by zero, integer overflow, memory OOB, explicit trap, etc.).
+    Trap(branelift_ir.TrapCode),
+}
+
+/// Returns `true` if `cf` is a normal `Return`.
+@inline
+pub fn ControlFlow.is_return(cf: ControlFlow) -> bool {
+    cf is .Return(_)
+}
+
+/// Returns `true` if `cf` is a `Trap`.
+@inline
+pub fn ControlFlow.is_trap(cf: ControlFlow) -> bool {
+    cf is .Trap(_)
+}
+
+/// Returns the trapped `TrapCode` if `cf` is `.Trap`, else `.None`.
+@inline
+pub fn ControlFlow.as_trap(cf: ControlFlow) -> Option<branelift_ir.TrapCode> {
+    match cf {
+        .Trap(code) => .Some(code),
+        .Return(_) => .None,
+    }
+}
+
+/// Borrows the returned `DataValue` slice if `cf` is `.Return`, else `.None`.
+@inline
+pub fn ControlFlow.as_return_view(cf: ControlFlow) -> Option<[DataValue]> from { cf } {
+    match cf {
+        .Return(vals) => .Some(vals.view_of()),
+        .Trap(_) => .None,
+    }
+}
+
+/// Interpreter-level error (distinct from guest program traps represented by `ControlFlow.Trap`).
+@derive(Eq, Show)
+pub enum InterpError {
+    /// Instruction execution exceeded the configured `step_limit`.
+    StepLimitExceeded,
+    /// Target function was not registered in the `FunctionStore`.
+    MissingFunction(str),
+    /// Function layout contains no entry basic block.
+    MissingEntryBlock,
+    /// Operand or result type did not match what the instruction required.
+    TypeMismatch(str),
+    /// Memory load or store fell outside any live allocated region.
+    MemoryOutOfBounds,
+    /// Encountered a Cranelift opcode not yet supported by the interpreter.
+    UnimplementedOpcode(branelift_ir.Opcode),
+    /// Malformed instruction operand, unbound SSA value, or arity mismatch.
+    InvalidOperand(str),
+    /// Reached the end of a basic block without executing a terminating instruction.
+    MissingTerminator,
+}
+
+/// Internal result of evaluating a pure arithmetic, bitwise, or floating-point instruction.
+@derive(Copy, Eq, Show)
+priv enum EvalOutcome {
+    /// Instruction produced a single SSA value.
+    Single(DataValue),
+    /// Instruction produced two SSA values (e.g. `uadd_overflow`, `isplit`).
+    Pair(DataValue, DataValue),
+    /// Instruction raised a guest program trap (e.g. `int_divz`, `int_ovf`, `bad_toint`).
+    Trap(branelift_ir.TrapCode),
+}

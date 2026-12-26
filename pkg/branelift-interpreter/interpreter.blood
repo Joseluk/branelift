@@ -1,0 +1,551 @@
+/// Cranelift IR `Interpreter` execution engine and block dispatch loop.
+namespace branelift_interpreter
+
+/// Default instruction step budget preventing accidental infinite loops.
+priv const DEFAULT_STEP_LIMIT: u64 = 1_000_000u64
+
+/// Mutable runtime state kept disjoint from `FunctionStore` so recursive calls borrow functions
+/// without cloning.
+priv struct ExecState {
+    priv memory: Memory
+    priv step_limit: u64
+    priv steps_executed: u64
+    priv pinned_reg: DataValue
+    priv globals: Map<branelift_ir.ExternalName, u64>
+}
+
+/// Reference interpreter for Cranelift IR functions.
+pub struct Interpreter {
+    priv store: FunctionStore
+    priv state: ExecState
+}
+
+/// Creates a new `Interpreter` backed by `store` with default step limit (`1_000_000`).
+pub fn Interpreter.new(move store: FunctionStore) -> Interpreter {
+    Interpreter {
+        store: move store,
+        state: ExecState {
+            memory: Memory.new(),
+            step_limit: DEFAULT_STEP_LIMIT,
+            steps_executed: 0u64,
+            pinned_reg: DataValue.I64(0i64),
+            globals: Map.new<branelift_ir.ExternalName, u64>(),
+        },
+    }
+}
+
+/// Sets the maximum number of instructions executed before failing with `StepLimitExceeded`.
+pub fn Interpreter.with_step_limit(mut interp: Interpreter, limit: u64) {
+    interp.state.step_limit = limit
+}
+
+/// Returns the configured instruction step limit.
+@inline
+pub fn Interpreter.step_limit(interp: Interpreter) -> u64 {
+    interp.state.step_limit
+}
+
+/// Returns the number of instructions executed during the most recent call.
+@inline
+pub fn Interpreter.steps_executed(interp: Interpreter) -> u64 {
+    interp.state.steps_executed
+}
+
+/// Allocates a heap/global memory region in the interpreter's simulated address space.
+pub fn Interpreter.alloc_region(mut interp: Interpreter, size: u64, align: u64) -> u64 {
+    interp.state.memory.alloc_region(size, align)
+}
+
+/// Loads `len` bytes from `addr` in the interpreter's simulated memory.
+pub fn Interpreter.load_bytes(
+    interp: Interpreter,
+    addr: u64,
+    len: u64,
+) -> Vec<u8> fails { InterpError } {
+    interp.state.memory.load_bytes(addr, len)?
+}
+
+/// Stores `data` at `addr` in the interpreter's simulated memory.
+pub fn Interpreter.store_bytes(
+    mut interp: Interpreter,
+    addr: u64,
+    data: [u8],
+) fails { InterpError } {
+    interp.state.memory.store_bytes(addr, data)?
+}
+
+/// Binds a global symbol `name` to synthetic address `addr`.
+pub fn Interpreter.define_symbol(
+    mut interp: Interpreter,
+    move name: branelift_ir.ExternalName,
+    addr: u64,
+) {
+    interp.state.globals.insert(move name, addr)
+}
+
+/// Interprets the function registered under `name` with `args`.
+pub fn Interpreter.call_by_name(
+    mut interp: Interpreter,
+    name: str,
+    args: [DataValue],
+) -> ControlFlow fails { InterpError } {
+    let .Some(func) = interp.store.get_by_name(name) else {
+        fail .MissingFunction(name.clone())
+    }
+    interp.state.steps_executed = 0u64
+    exec_function(interp.store, mut interp.state, func, args)?
+}
+
+/// Interprets `func` directly with `args` (resolving callees through `interp`'s `FunctionStore`).
+pub fn Interpreter.call_function(
+    mut interp: Interpreter,
+    func: branelift_ir.Function,
+    args: [DataValue],
+) -> ControlFlow fails { InterpError } {
+    interp.state.steps_executed = 0u64
+    exec_function(interp.store, mut interp.state, func, args)?
+}
+
+/// Evaluates all `BlockCall` arguments BEFORE overwriting target block parameters (parallel copy),
+/// returning the first instruction of the target block.
+priv fn jump_to_block_call(
+    func: branelift_ir.Function,
+    mut frame: Vec<Option<DataValue>>,
+    bc: branelift_ir.BlockCall,
+) -> Option<branelift_ir.Inst> fails { InterpError } {
+    let arg_refs: [branelift_ir.Value] = func.dfg.block_call_args(bc)
+    let eval_args: Vec<DataValue> = Vec.with_capacity<DataValue>(arg_refs.len)
+    for i: u64 in 0..arg_refs.len {
+        eval_args.push(frame_get(func, frame.view_of(), arg_refs[i])?)
+    }
+    let target: branelift_ir.Block = func.dfg.block_call_target(bc)
+    let params: [branelift_ir.Value] = func.dfg.block_params(target)
+    if params.len != eval_args.len() {
+        fail .InvalidOperand("block call argument count does not match target block parameters")
+    }
+    for i: u64 in 0..params.len {
+        frame_set(mut frame, params[i], eval_args[i])?
+    }
+    func.layout.first_inst(target)
+}
+
+/// Applies an `EvalOutcome` to `inst` results, returning `.Some(code)` if a trap occurred.
+priv fn apply_eval_outcome(
+    func: branelift_ir.Function,
+    mut frame: Vec<Option<DataValue>>,
+    inst: branelift_ir.Inst,
+    outcome: EvalOutcome,
+) -> Option<branelift_ir.TrapCode> fails { InterpError } {
+    match outcome {
+        .Single(v) => {
+            bind_inst_results(func, mut frame, inst, [v])?
+            .None
+        }
+        .Pair(v0, v1) => {
+            bind_inst_results(func, mut frame, inst, [v0, v1])?
+            .None
+        }
+        .Trap(code) => .Some(code),
+    }
+}
+
+/// Executes `func` in a fresh call frame with stack-slot lifetime tracking.
+priv fn exec_function(
+    store: FunctionStore,
+    mut state: ExecState,
+    func: branelift_ir.Function,
+    args: [DataValue],
+) -> ControlFlow fails { InterpError } {
+    let .Some(entry) = func.layout.entry_block() else {
+        fail .MissingEntryBlock
+    }
+    let entry_params: [branelift_ir.Value] = func.dfg.block_params(entry)
+    if entry_params.len != args.len {
+        fail .InvalidOperand("function call argument count does not match entry block parameters")
+    }
+
+    let frame: Vec<Option<DataValue>> = Vec.filled<Option<DataValue>>(
+        func.dfg.num_values(),
+        .None,
+    )
+    for i: u64 in 0..entry_params.len {
+        frame_set(mut frame, entry_params[i], args[i])?
+    }
+
+    let slot_bindings: Vec<SlotBinding> = alloc_frame_slots(mut state.memory, func.stack_slots)
+    let result: Result<ControlFlow, InterpError> = try {
+        exec_blocks(store, mut state, func, mut frame, slot_bindings.view_of(), entry)?
+    }
+    release_frame_slots(mut state.memory, slot_bindings.view_of())
+    match result {
+        .Ok(cf) => cf,
+        .Err(e) => fail e,
+    }
+}
+
+/// Runs the basic-block / instruction dispatch loop for an active frame.
+priv fn exec_blocks(
+    store: FunctionStore,
+    mut state: ExecState,
+    func: branelift_ir.Function,
+    mut frame: Vec<Option<DataValue>>,
+    slot_bindings: [SlotBinding],
+    entry: branelift_ir.Block,
+) -> ControlFlow fails { InterpError } {
+    let cur_inst: Option<branelift_ir.Inst> = func.layout.first_inst(entry)
+    while cur_inst is .Some(inst) {
+        if state.steps_executed >= state.step_limit {
+            fail .StepLimitExceeded
+        }
+        state.steps_executed = state.steps_executed + 1u64
+
+        let data: branelift_ir.InstructionData = func.dfg.insts.at(inst).to_owned()
+        let ctrl_ty: branelift_ir.Type = func.dfg.ctrl_typevar(inst)
+        let op: branelift_ir.Opcode = data.opcode()
+
+        match data {
+            .Nullary { .. } => {
+                match op {
+                    .Nop | .Fence => {
+                        cur_inst = func.layout.next_inst(inst)
+                    }
+                    .Debugtrap => {
+                        return .Trap(branelift_ir.TrapCode.UnreachableCodeReached)
+                    }
+                    .Null => {
+                        bind_inst_results(func, mut frame, inst, [DataValue.zero(ctrl_ty)?])?
+                        cur_inst = func.layout.next_inst(inst)
+                    }
+                    .GetPinnedReg => {
+                        bind_inst_results(func, mut frame, inst, [state.pinned_reg])?
+                        cur_inst = func.layout.next_inst(inst)
+                    }
+                    _ => fail .UnimplementedOpcode(op),
+                }
+            }
+            .Unary { arg, .. } => {
+                let v: DataValue = frame_get(func, frame.view_of(), arg)?
+                if op == branelift_ir.Opcode.SetPinnedReg {
+                    state.pinned_reg = v
+                    cur_inst = func.layout.next_inst(inst)
+                } else {
+                    let out: EvalOutcome = eval_unary_op(op, v, ctrl_ty)?
+                    if apply_eval_outcome(func, mut frame, inst, out)? is .Some(code) {
+                        return .Trap(code)
+                    }
+                    cur_inst = func.layout.next_inst(inst)
+                }
+            }
+            .UnaryImm { imm, .. } => {
+                if op != branelift_ir.Opcode.Iconst {
+                    fail .UnimplementedOpcode(op)
+                }
+                let val: DataValue = DataValue.from_i64_sext(ctrl_ty, imm.as_i64())?
+                bind_inst_results(func, mut frame, inst, [val])?
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .UnaryIeee32 { imm, .. } => {
+                if op != branelift_ir.Opcode.F32const {
+                    fail .UnimplementedOpcode(op)
+                }
+                bind_inst_results(func, mut frame, inst, [DataValue.F32(imm.bits())])?
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .UnaryIeee64 { imm, .. } => {
+                if op != branelift_ir.Opcode.F64const {
+                    fail .UnimplementedOpcode(op)
+                }
+                bind_inst_results(func, mut frame, inst, [DataValue.F64(imm.bits())])?
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .UnaryConst { constant_handle, .. } => {
+                if op != branelift_ir.Opcode.Vconst {
+                    fail .UnimplementedOpcode(op)
+                }
+                let cdata = func.dfg.constants.get(constant_handle)
+                let dv: DataValue = DataValue.from_le_bytes(branelift_ir.I8X16, cdata.as_slice())?
+                bind_inst_results(func, mut frame, inst, [dv])?
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .UnaryGlobalValue { global_value, .. } => {
+                let out: EvalOutcome = resolve_global_value(
+                    func,
+                    state.memory,
+                    state.globals,
+                    global_value,
+                    ctrl_ty,
+                )?
+                if apply_eval_outcome(func, mut frame, inst, out)? is .Some(code) {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .Binary { args: bargs, .. } => {
+                let lhs: DataValue = frame_get(func, frame.view_of(), bargs[0])?
+                let rhs: DataValue = frame_get(func, frame.view_of(), bargs[1])?
+                let out: EvalOutcome = eval_binary_op(op, lhs, rhs)?
+                if apply_eval_outcome(func, mut frame, inst, out)? is .Some(code) {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .BinaryImm64 { arg, imm, .. } => {
+                let v: DataValue = frame_get(func, frame.view_of(), arg)?
+                let out: EvalOutcome = eval_binary_imm64(op, v, imm)?
+                if apply_eval_outcome(func, mut frame, inst, out)? is .Some(code) {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .Ternary { args: targs, .. } => {
+                let a0: DataValue = frame_get(func, frame.view_of(), targs[0])?
+                let a1: DataValue = frame_get(func, frame.view_of(), targs[1])?
+                let a2: DataValue = frame_get(func, frame.view_of(), targs[2])?
+                let out: EvalOutcome = eval_ternary_op(op, a0, a1, a2)?
+                if apply_eval_outcome(func, mut frame, inst, out)? is .Some(code) {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .IntCompare { cond, args: cargs, .. } => {
+                let lhs: DataValue = frame_get(func, frame.view_of(), cargs[0])?
+                let rhs: DataValue = frame_get(func, frame.view_of(), cargs[1])?
+                let res: DataValue = eval_icmp(cond, lhs, rhs)?
+                bind_inst_results(func, mut frame, inst, [res])?
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .IntCompareImm { cond, arg, imm, .. } => {
+                let lhs: DataValue = frame_get(func, frame.view_of(), arg)?
+                let rhs: DataValue = DataValue.from_i64_sext(lhs.ty(), imm.as_i64())?
+                let res: DataValue = eval_icmp(cond, lhs, rhs)?
+                bind_inst_results(func, mut frame, inst, [res])?
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .FloatCompare { cond, args: cargs, .. } => {
+                let lhs: DataValue = frame_get(func, frame.view_of(), cargs[0])?
+                let rhs: DataValue = frame_get(func, frame.view_of(), cargs[1])?
+                let res: DataValue = eval_fcmp(cond, lhs, rhs)?
+                bind_inst_results(func, mut frame, inst, [res])?
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .Load { flags, arg, offset, .. } => {
+                let addr_val: DataValue = frame_get(func, frame.view_of(), arg)?
+                let out: EvalOutcome = eval_load_op(
+                    state.memory,
+                    op,
+                    flags,
+                    addr_val,
+                    offset.as_i32(),
+                    ctrl_ty,
+                )?
+                if apply_eval_outcome(func, mut frame, inst, out)? is .Some(code) {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .LoadNoOffset { flags, arg, .. } => {
+                let addr_val: DataValue = frame_get(func, frame.view_of(), arg)?
+                let out: EvalOutcome = eval_load_op(
+                    state.memory,
+                    op,
+                    flags,
+                    addr_val,
+                    0i32,
+                    ctrl_ty,
+                )?
+                if apply_eval_outcome(func, mut frame, inst, out)? is .Some(code) {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .Store { flags, args: sargs, offset, .. } => {
+                let val: DataValue = frame_get(func, frame.view_of(), sargs[0])?
+                let addr_val: DataValue = frame_get(func, frame.view_of(), sargs[1])?
+                if eval_store_op(
+                    mut state.memory,
+                    op,
+                    flags,
+                    val,
+                    addr_val,
+                    offset.as_i32(),
+                )? is .Some(code) {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .StoreNoOffset { flags, args: sargs, .. } => {
+                let val: DataValue = frame_get(func, frame.view_of(), sargs[0])?
+                let addr_val: DataValue = frame_get(func, frame.view_of(), sargs[1])?
+                if eval_store_op(mut state.memory, op, flags, val, addr_val, 0i32)? is .Some(code) {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .StackLoad { stack_slot, offset, .. } => {
+                let out: EvalOutcome = eval_stack_addr_or_load(
+                    state.memory,
+                    slot_bindings,
+                    op,
+                    stack_slot,
+                    offset,
+                    ctrl_ty,
+                )?
+                if apply_eval_outcome(func, mut frame, inst, out)? is .Some(code) {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .StackStore { arg, stack_slot, offset, .. } => {
+                let val: DataValue = frame_get(func, frame.view_of(), arg)?
+                if eval_stack_store(
+                    mut state.memory,
+                    slot_bindings,
+                    stack_slot,
+                    offset,
+                    val,
+                )? is .Some(code) {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .AtomicRmw { flags, op: rmw_op, args: aargs, .. } => {
+                let addr_val: DataValue = frame_get(func, frame.view_of(), aargs[0])?
+                let rhs: DataValue = frame_get(func, frame.view_of(), aargs[1])?
+                let out: EvalOutcome = eval_atomic_rmw(
+                    mut state.memory,
+                    flags,
+                    rmw_op,
+                    addr_val,
+                    rhs,
+                    ctrl_ty,
+                )?
+                if apply_eval_outcome(func, mut frame, inst, out)? is .Some(code) {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .AtomicCas { flags, args: aargs, .. } => {
+                let addr_val: DataValue = frame_get(func, frame.view_of(), aargs[0])?
+                let expected: DataValue = frame_get(func, frame.view_of(), aargs[1])?
+                let replacement: DataValue = frame_get(func, frame.view_of(), aargs[2])?
+                let out: EvalOutcome = eval_atomic_cas(
+                    mut state.memory,
+                    flags,
+                    addr_val,
+                    expected,
+                    replacement,
+                    ctrl_ty,
+                )?
+                if apply_eval_outcome(func, mut frame, inst, out)? is .Some(code) {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .FuncAddr { func_ref, .. } => {
+                let ext_name = func.dfg.ext_funcs.at(func_ref).name
+                let .Some(addr) = store_addr_of_external_name(store, ext_name) else {
+                    fail .MissingFunction(std.text.show(ext_name))
+                }
+                let dv: DataValue = DataValue.from_u64_truncated(ctrl_ty, addr)?
+                bind_inst_results(func, mut frame, inst, [dv])?
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .Call { func_ref, args: arg_list, .. } => {
+                let ext_name = func.dfg.ext_funcs.at(func_ref).name
+                let .Some(callee) = store.get_by_external_name(ext_name) else {
+                    fail .MissingFunction(std.text.show(ext_name))
+                }
+                let arg_refs: [branelift_ir.Value] = arg_list.as_slice(func.dfg.value_lists)
+                let call_args: Vec<DataValue> = Vec.with_capacity<DataValue>(arg_refs.len)
+                for i: u64 in 0..arg_refs.len {
+                    call_args.push(frame_get(func, frame.view_of(), arg_refs[i])?)
+                }
+                if op == branelift_ir.Opcode.ReturnCall {
+                    release_frame_slots(mut state.memory, slot_bindings)
+                    return exec_function(store, mut state, callee, call_args.view_of())?
+                }
+                let cf: ControlFlow = exec_function(store, mut state, callee, call_args.view_of())?
+                match cf {
+                    .Return(rets) => {
+                        bind_inst_results(func, mut frame, inst, rets.view_of())?
+                        cur_inst = func.layout.next_inst(inst)
+                    }
+                    .Trap(code) => return .Trap(code),
+                }
+            }
+            .CallIndirect { args: arg_list, .. } => {
+                let arg_refs: [branelift_ir.Value] = arg_list.as_slice(func.dfg.value_lists)
+                if arg_refs.len == 0u64 {
+                    fail .InvalidOperand("call_indirect requires callee address operand")
+                }
+                let callee_addr: u64 = frame_get(func, frame.view_of(), arg_refs[0])?.to_u64_zext()?
+                let .Some(callee) = store_get_by_addr(store, callee_addr) else {
+                    return .Trap(branelift_ir.TrapCode.HeapOutOfBounds)
+                }
+                let call_args: Vec<DataValue> = Vec.with_capacity<DataValue>(arg_refs.len - 1u64)
+                for i: u64 in 1..arg_refs.len {
+                    call_args.push(frame_get(func, frame.view_of(), arg_refs[i])?)
+                }
+                if op == branelift_ir.Opcode.ReturnCallIndirect {
+                    release_frame_slots(mut state.memory, slot_bindings)
+                    return exec_function(store, mut state, callee, call_args.view_of())?
+                }
+                let cf: ControlFlow = exec_function(store, mut state, callee, call_args.view_of())?
+                match cf {
+                    .Return(rets) => {
+                        bind_inst_results(func, mut frame, inst, rets.view_of())?
+                        cur_inst = func.layout.next_inst(inst)
+                    }
+                    .Trap(code) => return .Trap(code),
+                }
+            }
+            .Jump { destination, .. } => {
+                cur_inst = jump_to_block_call(func, mut frame, destination)?
+            }
+            .Brif { arg, blocks, .. } => {
+                let cond: bool = frame_get(func, frame.view_of(), arg)?.to_bool()?
+                let target_bc: branelift_ir.BlockCall = if cond { blocks[0] } else { blocks[1] }
+                cur_inst = jump_to_block_call(func, mut frame, target_bc)?
+            }
+            .BranchTable { arg, table, .. } => {
+                let idx: u64 = frame_get(func, frame.view_of(), arg)?.to_u64_zext()?
+                let jt = func.jump_tables.at(table)
+                let targets: [branelift_ir.BlockCall] = jt.targets.view_of()
+                let chosen: branelift_ir.BlockCall = if idx < targets.len {
+                    targets[idx]
+                } else {
+                    jt.default_block
+                }
+                cur_inst = jump_to_block_call(func, mut frame, chosen)?
+            }
+            .Trap { code, .. } => {
+                return .Trap(code)
+            }
+            .CondTrap { arg, code, .. } => {
+                let b: bool = frame_get(func, frame.view_of(), arg)?.to_bool()?
+                let should_trap: bool = match op {
+                    .Trapz => !b,
+                    .Trapnz => b,
+                    _ => fail .UnimplementedOpcode(op),
+                }
+                if should_trap {
+                    return .Trap(code)
+                }
+                cur_inst = func.layout.next_inst(inst)
+            }
+            .MultiAry { args: arg_list, .. } => {
+                if op != branelift_ir.Opcode.Return {
+                    fail .UnimplementedOpcode(op)
+                }
+                let ret_refs: [branelift_ir.Value] = arg_list.as_slice(func.dfg.value_lists)
+                let rets: Vec<DataValue> = Vec.with_capacity<DataValue>(ret_refs.len)
+                for i: u64 in 0..ret_refs.len {
+                    rets.push(frame_get(func, frame.view_of(), ret_refs[i])?)
+                }
+                return .Return(move rets)
+            }
+            _ => fail .UnimplementedOpcode(op),
+        }
+    }
+    fail .MissingTerminator
+}
