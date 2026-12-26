@@ -1,0 +1,386 @@
+/// Host target triple, ABI calling convention, object format, and CPU feature detection,
+/// ported from Cranelift's `cranelift-native` crate.
+namespace branelift_native
+
+/// Errors produced when parsing target triples or building a `HostConfig`.
+@derive(Eq)
+pub enum NativeError {
+    InvalidTriple { input: str },
+    UnsupportedArch { arch: str },
+    UnsupportedOs { os: str },
+}
+
+impl Show for NativeError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .InvalidTriple { input } => {
+                s.push("invalid target triple '")
+                s.push(input)
+                s.push("'")
+            }
+            .UnsupportedArch { arch } => {
+                s.push("unsupported target architecture '")
+                s.push(arch)
+                s.push("'")
+            }
+            .UnsupportedOs { os } => {
+                s.push("unsupported target operating system '")
+                s.push(os)
+                s.push("'")
+            }
+        }
+    }
+}
+
+/// Resolved target ISA configuration combining triple, ABI, object format, flags, and CPU features.
+@derive(Eq)
+pub struct HostConfig {
+    pub triple: branelift_ir.TargetTriple
+    pub call_conv: branelift_ir.CallConv
+    pub pointer_type: branelift_ir.Type
+    pub object_format: branelift_objfmt.BinaryFormat
+    pub object_arch: branelift_objfmt.Architecture
+    pub flags: branelift_ir.Flags
+    pub features: Vec<str>
+}
+
+/// Returns the detected host `TargetTriple` from Blood's `std.os.target()` and `std.os.host_cpu()`.
+pub fn host_triple() -> branelift_ir.TargetTriple {
+    let os = match std.os.target() {
+        .Linux => branelift_ir.OperatingSystem.Linux,
+        .MacOs => branelift_ir.OperatingSystem.MacOS,
+        .Windows => branelift_ir.OperatingSystem.Windows,
+        .Wasm => branelift_ir.OperatingSystem.Unknown,
+    }
+    let arch = match std.os.host_cpu() {
+        .X86_64 => branelift_ir.Arch.X86_64,
+        .Aarch64 => branelift_ir.Arch.Aarch64,
+    }
+    branelift_ir.TargetTriple.new(arch, os)
+}
+
+/// Maps `os` to its relocatable object container format (`Elf64`, `Coff`, or `MachO64`).
+pub fn object_format_for_os(os: branelift_ir.OperatingSystem) -> branelift_objfmt.BinaryFormat fails { NativeError } {
+    match os {
+        .Linux | .Unknown => branelift_objfmt.BinaryFormat.Elf64,
+        .Windows => branelift_objfmt.BinaryFormat.Coff,
+        .MacOS => branelift_objfmt.BinaryFormat.MachO64,
+        .Wasi => fail NativeError.UnsupportedOs { os: os.name() },
+    }
+}
+
+/// Maps a `branelift_ir.Arch` to a supported `branelift_objfmt.Architecture`.
+pub fn object_arch_for_arch(arch: branelift_ir.Arch) -> branelift_objfmt.Architecture fails { NativeError } {
+    match arch {
+        .X86_64 => branelift_objfmt.Architecture.X86_64,
+        .Aarch64 => branelift_objfmt.Architecture.Aarch64,
+        .Riscv64 | .Wasm32 | .Wasm64 | .S390x => fail NativeError.UnsupportedArch { arch: arch.name() },
+    }
+}
+
+/// Returns baseline ISA feature flags implied by `triple` without probing the local CPU.
+priv fn baseline_features(triple: branelift_ir.TargetTriple) -> Vec<str> {
+    let features = Vec.new<str>()
+    match triple.arch {
+        .X86_64 => {
+            features.push("has_sse2")
+        }
+        .Aarch64 => {
+            if triple.os == branelift_ir.OperatingSystem.MacOS {
+                features.push("sign_return_address_with_bkey")
+            }
+        }
+        .Riscv64 | .Wasm32 | .Wasm64 | .S390x => {}
+    }
+    features
+}
+
+/// Returns baseline ISA features augmented with runtime `std.cpu` probes for the running host.
+priv fn detect_host_features(triple: branelift_ir.TargetTriple) -> Vec<str> {
+    let features = baseline_features(triple)
+    if triple.arch == branelift_ir.Arch.X86_64 {
+        if std.cpu.has_avx512_v4() {
+            features.push("has_avx512f")
+            features.push("has_avx512dq")
+            features.push("has_avx512vl")
+        }
+        if std.cpu.has_avx512_vnni() {
+            features.push("has_avx512vnni")
+        }
+        if std.cpu.has_avx512_vbmi2() {
+            features.push("has_avx512vbmi2")
+        }
+        if std.cpu.has_avx512_bitalg() {
+            features.push("has_avx512bitalg")
+        }
+    }
+    features
+}
+
+/// Auto-detects the current host's target triple, calling convention, pointer type,
+/// object format, object architecture, default flags, and CPU features.
+pub fn detect_host() -> HostConfig {
+    let triple = host_triple()
+    let object_format = match triple.os {
+        .Windows => branelift_objfmt.BinaryFormat.Coff,
+        .MacOS => branelift_objfmt.BinaryFormat.MachO64,
+        .Linux | .Wasi | .Unknown => branelift_objfmt.BinaryFormat.Elf64,
+    }
+    let object_arch = match triple.arch {
+        .Aarch64 => branelift_objfmt.Architecture.Aarch64,
+        .X86_64 | .Riscv64 | .Wasm32 | .Wasm64 | .S390x => branelift_objfmt.Architecture.X86_64,
+    }
+    HostConfig {
+        triple,
+        call_conv: triple.default_call_conv(),
+        pointer_type: triple.pointer_type(),
+        object_format,
+        object_arch,
+        flags: branelift_ir.Flags.default(),
+        features: detect_host_features(triple),
+    }
+}
+
+/// Builds a `HostConfig` for an explicit `triple` and `flags`, failing if the architecture
+/// or operating system has no supported object backend.
+pub fn config_for_triple(
+    triple: branelift_ir.TargetTriple,
+    flags: branelift_ir.Flags,
+) -> HostConfig fails { NativeError } {
+    let object_arch = object_arch_for_arch(triple.arch)?
+    let object_format = object_format_for_os(triple.os)?
+    HostConfig {
+        triple,
+        call_conv: triple.default_call_conv(),
+        pointer_type: triple.pointer_type(),
+        object_format,
+        object_arch,
+        flags,
+        features: baseline_features(triple),
+    }
+}
+
+/// Parses an architecture token into `branelift_ir.Arch`.
+priv fn parse_arch_token(tok: str) -> Option<branelift_ir.Arch> {
+    if tok == "x86_64" || tok == "x64" || tok == "amd64" {
+        .Some(branelift_ir.Arch.X86_64)
+    } else if tok == "aarch64" || tok == "arm64" {
+        .Some(branelift_ir.Arch.Aarch64)
+    } else if tok == "riscv64" {
+        .Some(branelift_ir.Arch.Riscv64)
+    } else if tok == "wasm32" {
+        .Some(branelift_ir.Arch.Wasm32)
+    } else if tok == "wasm64" {
+        .Some(branelift_ir.Arch.Wasm64)
+    } else if tok == "s390x" {
+        .Some(branelift_ir.Arch.S390x)
+    } else {
+        .None
+    }
+}
+
+/// Returns whether `tok` equals `prefix` or starts with `prefix` followed only by version characters (`0`..`9`, `.`).
+priv fn matches_os_prefix(tok: str, prefix: str) -> bool {
+    if !tok.starts_with(prefix) {
+        return false
+    }
+    let bytes: [u8] = tok
+    let plen = prefix.len()
+    for i in plen..bytes.len {
+        let b = bytes[i]
+        let is_ver = (b >= '0' && b <= '9') || b == '.'
+        if !is_ver {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses an operating system token into `branelift_ir.OperatingSystem`.
+priv fn parse_os_token(tok: str) -> Option<branelift_ir.OperatingSystem> {
+    if tok == "linux" {
+        .Some(branelift_ir.OperatingSystem.Linux)
+    } else if tok == "windows" || tok == "win32" {
+        .Some(branelift_ir.OperatingSystem.Windows)
+    } else if matches_os_prefix(tok, "darwin")
+        || matches_os_prefix(tok, "macosx")
+        || matches_os_prefix(tok, "macos")
+    {
+        .Some(branelift_ir.OperatingSystem.MacOS)
+    } else if tok == "wasi" || tok == "wasip1" || tok == "wasip2" {
+        .Some(branelift_ir.OperatingSystem.Wasi)
+    } else if tok == "unknown" || tok == "none" {
+        .Some(branelift_ir.OperatingSystem.Unknown)
+    } else {
+        .None
+    }
+}
+
+/// Returns whether `tok` is a recognized ABI/environment suffix for 3-part `<arch>-<os>-<env>` triples.
+priv fn is_known_env(tok: str) -> bool {
+    tok == "gnu"
+        || tok == "musl"
+        || tok == "msvc"
+        || tok == "eabi"
+        || tok == "eabihf"
+        || tok == "gnueabi"
+        || tok == "gnueabihf"
+        || tok == "gnullvm"
+        || tok == "sim"
+        || tok == "macabi"
+        || tok == "none"
+        || tok == "unknown"
+}
+
+/// Splits `s` on `'-'`, failing with `NativeError.InvalidTriple` on empty input, whitespace, or empty segments.
+priv fn split_triple_parts(s: str) -> Vec<str> fails { NativeError } {
+    let bytes: [u8] = s
+    if bytes.len == 0u64 {
+        fail NativeError.InvalidTriple { input: s.clone() }
+    }
+    let parts = Vec.new<str>()
+    let start = 0u64
+    for i in 0u64..bytes.len {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            fail NativeError.InvalidTriple { input: s.clone() }
+        }
+        if b == '-' {
+            if i == start {
+                fail NativeError.InvalidTriple { input: s.clone() }
+            }
+            let seg: view str = s[start..i]
+            parts.push(seg.to_owned())
+            start = i + 1u64
+        }
+    }
+    if start == bytes.len {
+        fail NativeError.InvalidTriple { input: s.clone() }
+    }
+    let tail: view str = s[start..bytes.len]
+    parts.push(tail.to_owned())
+    if parts.len() > 4u64 {
+        fail NativeError.InvalidTriple { input: s.clone() }
+    }
+    parts
+}
+
+/// Parses a target triple string (such as `"x86_64-unknown-linux-gnu"`,
+/// `"x86_64-pc-windows-msvc"`, `"x86_64-apple-darwin"`, `"aarch64-unknown-linux-gnu"`,
+/// `"aarch64-apple-darwin"`, `"aarch64-pc-windows-msvc"`, or short aliases
+/// `"x86_64"`, `"x64"`, `"aarch64"`, `"arm64"`) into a `branelift_ir.TargetTriple`.
+pub fn parse_triple(s: str) -> branelift_ir.TargetTriple fails { NativeError } {
+    let parts = split_triple_parts(s)?
+    let .Some(arch) = parse_arch_token(parts[0]) else {
+        fail NativeError.UnsupportedArch { arch: parts[0].clone() }
+    }
+    let n = parts.len()
+    let os = if n == 1u64 {
+        branelift_ir.OperatingSystem.Unknown
+    } else if n == 2u64 {
+        let .Some(parsed) = parse_os_token(parts[1]) else {
+            fail NativeError.UnsupportedOs { os: parts[1].clone() }
+        }
+        parsed
+    } else if n == 3u64 {
+        match parse_os_token(parts[2]) {
+            .Some(parsed) => parsed,
+            .None => {
+                if parse_os_token(parts[1]) is .Some(parsed)
+                    && parsed != branelift_ir.OperatingSystem.Unknown
+                    && is_known_env(parts[2])
+                {
+                    parsed
+                } else {
+                    fail NativeError.UnsupportedOs { os: parts[2].clone() }
+                }
+            }
+        }
+    } else {
+        let .Some(parsed) = parse_os_token(parts[2]) else {
+            fail NativeError.UnsupportedOs { os: parts[2].clone() }
+        }
+        parsed
+    }
+    branelift_ir.TargetTriple.new(arch, os)
+}
+
+/// Returns a copy of `c` with its compiler `flags` replaced.
+priv fn clone_with_flags(c: HostConfig, flags: branelift_ir.Flags) -> HostConfig {
+    HostConfig {
+        triple: c.triple,
+        call_conv: c.call_conv,
+        pointer_type: c.pointer_type,
+        object_format: c.object_format,
+        object_arch: c.object_arch,
+        flags,
+        features: c.features.clone(),
+    }
+}
+
+/// Returns a copy of `c` with `flags.opt_level` set to `level`.
+pub fn HostConfig.with_opt_level(c: HostConfig, level: branelift_ir.OptLevel) -> HostConfig {
+    clone_with_flags(c, c.flags.with_opt_level(level))
+}
+
+/// Returns a copy of `c` with `flags.enable_verifier` set to `enabled`.
+pub fn HostConfig.with_verifier(c: HostConfig, enabled: bool) -> HostConfig {
+    clone_with_flags(c, c.flags.with_verifier(enabled))
+}
+
+/// Returns a copy of `c` with `flags.is_pic` set to `enabled`.
+pub fn HostConfig.with_pic(c: HostConfig, enabled: bool) -> HostConfig {
+    clone_with_flags(c, c.flags.with_pic(enabled))
+}
+
+/// Returns a copy of `c` with `flags.preserve_frame_pointers` set to `enabled`.
+pub fn HostConfig.with_preserve_frame_pointers(c: HostConfig, enabled: bool) -> HostConfig {
+    clone_with_flags(c, c.flags.with_preserve_frame_pointers(enabled))
+}
+
+/// Returns a copy of `c` with `flags.enable_simd` set to `enabled`.
+pub fn HostConfig.with_simd(c: HostConfig, enabled: bool) -> HostConfig {
+    clone_with_flags(c, c.flags.with_simd(enabled))
+}
+
+/// Returns a copy of `c` with its full compiler `flags` replaced.
+pub fn HostConfig.with_flags(c: HostConfig, flags: branelift_ir.Flags) -> HostConfig {
+    clone_with_flags(c, flags)
+}
+
+/// Returns whether `feature` is present in `c.features`.
+pub fn HostConfig.has_feature(c: HostConfig, feature: str) -> bool {
+    for f in c.features {
+        if f == feature {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns a copy of `c` with `feature` enabled (without introducing duplicates).
+pub fn HostConfig.with_feature(c: HostConfig, feature: str) -> HostConfig {
+    let features = c.features.clone()
+    if !c.has_feature(feature) {
+        features.push(feature.clone())
+    }
+    HostConfig {
+        triple: c.triple,
+        call_conv: c.call_conv,
+        pointer_type: c.pointer_type,
+        object_format: c.object_format,
+        object_arch: c.object_arch,
+        flags: c.flags,
+        features: move features,
+    }
+}
+
+/// Returns the pointer width in bits for `c` (e.g. `64`).
+pub fn HostConfig.pointer_bits(c: HostConfig) -> u32 {
+    c.pointer_type.bits()
+}
+
+/// Returns the pointer width in bytes for `c` (e.g. `8`).
+pub fn HostConfig.pointer_bytes(c: HostConfig) -> u32 {
+    c.pointer_type.bytes()
+}

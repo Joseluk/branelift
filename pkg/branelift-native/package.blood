@@ -1,0 +1,12 @@
+/// `branelift-native`: host target triple, ABI, and binary format auto-detection, ported from `cranelift-native`.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_native"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "branelift_ir" }
+        Dep { name: "branelift_objfmt" }
+    ]
+    caps: []
+}

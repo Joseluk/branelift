@@ -1,0 +1,265 @@
+/// Unit tests for host target detection, triple parsing, error reporting,
+/// OS/arch ABI & object format mapping, and fluent `HostConfig` builders.
+namespace branelift_native
+
+/// Asserts that `parse_triple(input)` fails with `want`.
+priv fn assert_parse_fails(input: str, want: NativeError) {
+    let res = try parse_triple(input)
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => assert err == want,
+    }
+}
+
+/// Asserts that `config_for_triple(triple, flags)` fails with `want`.
+priv fn assert_config_fails(
+    triple: branelift_ir.TargetTriple,
+    flags: branelift_ir.Flags,
+    want: NativeError,
+) {
+    let res = try config_for_triple(triple, flags)
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => assert err == want,
+    }
+}
+
+test "detect_host matches current Blood target OS, host CPU, ABI, and object format" {
+    let cfg = detect_host()
+    let expected_os = match std.os.target() {
+        .Linux => branelift_ir.OperatingSystem.Linux,
+        .MacOs => branelift_ir.OperatingSystem.MacOS,
+        .Windows => branelift_ir.OperatingSystem.Windows,
+        .Wasm => branelift_ir.OperatingSystem.Unknown,
+    }
+    let expected_arch = match std.os.host_cpu() {
+        .X86_64 => branelift_ir.Arch.X86_64,
+        .Aarch64 => branelift_ir.Arch.Aarch64,
+    }
+
+    assert cfg.triple == branelift_ir.TargetTriple.new(expected_arch, expected_os)
+    assert cfg.triple == host_triple()
+    assert cfg.pointer_type == branelift_ir.I64
+    assert cfg.pointer_bits() == 64u32
+    assert cfg.pointer_bytes() == 8u32
+    assert cfg.flags == branelift_ir.Flags.default()
+
+    match expected_os {
+        .Windows => {
+            assert cfg.call_conv == branelift_ir.CallConv.WindowsFastcall
+            assert cfg.object_format == branelift_objfmt.BinaryFormat.Coff
+        }
+        .MacOS => {
+            assert cfg.object_format == branelift_objfmt.BinaryFormat.MachO64
+            if expected_arch == branelift_ir.Arch.Aarch64 {
+                assert cfg.call_conv == branelift_ir.CallConv.AppleAarch64
+                assert cfg.has_feature("sign_return_address_with_bkey")
+            } else {
+                assert cfg.call_conv == branelift_ir.CallConv.SystemV
+            }
+        }
+        .Linux | .Wasi | .Unknown => {
+            assert cfg.call_conv == branelift_ir.CallConv.SystemV
+            assert cfg.object_format == branelift_objfmt.BinaryFormat.Elf64
+        }
+    }
+
+    match expected_arch {
+        .X86_64 => {
+            assert cfg.object_arch == branelift_objfmt.Architecture.X86_64
+            assert cfg.has_feature("has_sse2")
+        }
+        .Aarch64 => {
+            assert cfg.object_arch == branelift_objfmt.Architecture.Aarch64
+        }
+        .Riscv64 | .Wasm32 | .Wasm64 | .S390x => assert false,
+    }
+}
+
+test "parse_triple parses all canonical target triples" {
+    assert parse_triple("x86_64-unknown-linux-gnu")? == branelift_ir.TargetTriple.new(.X86_64, .Linux)
+    assert parse_triple("x86_64-pc-windows-msvc")? == branelift_ir.TargetTriple.new(.X86_64, .Windows)
+    assert parse_triple("x86_64-apple-darwin")? == branelift_ir.TargetTriple.new(.X86_64, .MacOS)
+    assert parse_triple("aarch64-unknown-linux-gnu")? == branelift_ir.TargetTriple.new(.Aarch64, .Linux)
+    assert parse_triple("aarch64-apple-darwin")? == branelift_ir.TargetTriple.new(.Aarch64, .MacOS)
+    assert parse_triple("aarch64-pc-windows-msvc")? == branelift_ir.TargetTriple.new(.Aarch64, .Windows)
+
+    // Additional common vendor/env/versioned forms
+    assert parse_triple("x86_64-unknown-linux-musl")? == branelift_ir.TargetTriple.new(.X86_64, .Linux)
+    assert parse_triple("x86_64-pc-windows-gnu")? == branelift_ir.TargetTriple.new(.X86_64, .Windows)
+    assert parse_triple("aarch64-apple-darwin23")? == branelift_ir.TargetTriple.new(.Aarch64, .MacOS)
+    assert parse_triple("x86_64-linux-gnu")? == branelift_ir.TargetTriple.new(.X86_64, .Linux)
+    assert parse_triple("aarch64-linux")? == branelift_ir.TargetTriple.new(.Aarch64, .Linux)
+    assert parse_triple("riscv64-unknown-linux-gnu")? == branelift_ir.TargetTriple.new(.Riscv64, .Linux)
+    assert parse_triple("wasm32-unknown-wasi")? == branelift_ir.TargetTriple.new(.Wasm32, .Wasi)
+    assert parse_triple("wasm64-unknown-unknown")? == branelift_ir.TargetTriple.new(.Wasm64, .Unknown)
+    assert parse_triple("s390x-unknown-linux-gnu")? == branelift_ir.TargetTriple.new(.S390x, .Linux)
+}
+
+test "parse_triple parses short architecture aliases" {
+    assert parse_triple("x86_64")? == branelift_ir.TargetTriple.new(.X86_64, .Unknown)
+    assert parse_triple("x64")? == branelift_ir.TargetTriple.new(.X86_64, .Unknown)
+    assert parse_triple("amd64")? == branelift_ir.TargetTriple.new(.X86_64, .Unknown)
+    assert parse_triple("aarch64")? == branelift_ir.TargetTriple.new(.Aarch64, .Unknown)
+    assert parse_triple("arm64")? == branelift_ir.TargetTriple.new(.Aarch64, .Unknown)
+}
+
+test "parse_triple reports structured errors for invalid and unsupported triples" {
+    assert_parse_fails("", NativeError.InvalidTriple { input: "" })
+    assert_parse_fails("x86_64-", NativeError.InvalidTriple { input: "x86_64-" })
+    assert_parse_fails("-linux", NativeError.InvalidTriple { input: "-linux" })
+    assert_parse_fails("x86_64--linux", NativeError.InvalidTriple { input: "x86_64--linux" })
+    assert_parse_fails(" x86_64", NativeError.InvalidTriple { input: " x86_64" })
+    assert_parse_fails("x86_64-a-b-c-d", NativeError.InvalidTriple { input: "x86_64-a-b-c-d" })
+
+    assert_parse_fails("sparc-unknown-linux-gnu", NativeError.UnsupportedArch { arch: "sparc" })
+    assert_parse_fails("mips64", NativeError.UnsupportedArch { arch: "mips64" })
+
+    assert_parse_fails("x86_64-plan9", NativeError.UnsupportedOs { os: "plan9" })
+    assert_parse_fails("x86_64-unknown-plan9", NativeError.UnsupportedOs { os: "plan9" })
+    assert_parse_fails("x86_64-pc-solaris-gnu", NativeError.UnsupportedOs { os: "solaris" })
+}
+
+test "config_for_triple maps calling convention, object format, arch, and pointer type for every OS/arch combination" {
+    let flags = branelift_ir.Flags.default()
+
+    let lin_x64 = config_for_triple(parse_triple("x86_64-unknown-linux-gnu")?, flags)?
+    assert lin_x64.call_conv == branelift_ir.CallConv.SystemV
+    assert lin_x64.object_format == branelift_objfmt.BinaryFormat.Elf64
+    assert lin_x64.object_arch == branelift_objfmt.Architecture.X86_64
+    assert lin_x64.pointer_type == branelift_ir.I64
+    assert lin_x64.has_feature("has_sse2")
+
+    let win_x64 = config_for_triple(parse_triple("x86_64-pc-windows-msvc")?, flags)?
+    assert win_x64.call_conv == branelift_ir.CallConv.WindowsFastcall
+    assert win_x64.object_format == branelift_objfmt.BinaryFormat.Coff
+    assert win_x64.object_arch == branelift_objfmt.Architecture.X86_64
+    assert win_x64.pointer_type == branelift_ir.I64
+
+    let mac_x64 = config_for_triple(parse_triple("x86_64-apple-darwin")?, flags)?
+    assert mac_x64.call_conv == branelift_ir.CallConv.SystemV
+    assert mac_x64.object_format == branelift_objfmt.BinaryFormat.MachO64
+    assert mac_x64.object_arch == branelift_objfmt.Architecture.X86_64
+    assert mac_x64.pointer_type == branelift_ir.I64
+
+    let lin_arm = config_for_triple(parse_triple("aarch64-unknown-linux-gnu")?, flags)?
+    assert lin_arm.call_conv == branelift_ir.CallConv.SystemV
+    assert lin_arm.object_format == branelift_objfmt.BinaryFormat.Elf64
+    assert lin_arm.object_arch == branelift_objfmt.Architecture.Aarch64
+    assert lin_arm.pointer_type == branelift_ir.I64
+    assert !lin_arm.has_feature("sign_return_address_with_bkey")
+
+    let mac_arm = config_for_triple(parse_triple("aarch64-apple-darwin")?, flags)?
+    assert mac_arm.call_conv == branelift_ir.CallConv.AppleAarch64
+    assert mac_arm.object_format == branelift_objfmt.BinaryFormat.MachO64
+    assert mac_arm.object_arch == branelift_objfmt.Architecture.Aarch64
+    assert mac_arm.pointer_type == branelift_ir.I64
+    assert mac_arm.has_feature("sign_return_address_with_bkey")
+
+    let win_arm = config_for_triple(parse_triple("aarch64-pc-windows-msvc")?, flags)?
+    assert win_arm.call_conv == branelift_ir.CallConv.WindowsFastcall
+    assert win_arm.object_format == branelift_objfmt.BinaryFormat.Coff
+    assert win_arm.object_arch == branelift_objfmt.Architecture.Aarch64
+    assert win_arm.pointer_type == branelift_ir.I64
+
+    // Short alias defaults to ELF64 + SystemV
+    let bare_x64 = config_for_triple(parse_triple("x64")?, flags)?
+    assert bare_x64.call_conv == branelift_ir.CallConv.SystemV
+    assert bare_x64.object_format == branelift_objfmt.BinaryFormat.Elf64
+    assert bare_x64.object_arch == branelift_objfmt.Architecture.X86_64
+
+    let bare_arm = config_for_triple(parse_triple("arm64")?, flags)?
+    assert bare_arm.call_conv == branelift_ir.CallConv.SystemV
+    assert bare_arm.object_format == branelift_objfmt.BinaryFormat.Elf64
+    assert bare_arm.object_arch == branelift_objfmt.Architecture.Aarch64
+}
+
+test "config_for_triple rejects architectures and OSes without an object backend" {
+    let flags = branelift_ir.Flags.default()
+
+    assert_config_fails(
+        branelift_ir.TargetTriple.new(.Riscv64, .Linux),
+        flags,
+        NativeError.UnsupportedArch { arch: "riscv64" },
+    )
+    assert_config_fails(
+        branelift_ir.TargetTriple.new(.Wasm32, .Wasi),
+        flags,
+        NativeError.UnsupportedArch { arch: "wasm32" },
+    )
+    assert_config_fails(
+        branelift_ir.TargetTriple.new(.S390x, .Linux),
+        flags,
+        NativeError.UnsupportedArch { arch: "s390x" },
+    )
+    assert_config_fails(
+        branelift_ir.TargetTriple.new(.X86_64, .Wasi),
+        flags,
+        NativeError.UnsupportedOs { os: "wasi" },
+    )
+}
+
+test "HostConfig fluent configuration helpers preserve immutability and chain cleanly" {
+    let base = config_for_triple(
+        branelift_ir.TargetTriple.new(.X86_64, .Linux),
+        branelift_ir.Flags.default(),
+    )?
+
+    let tuned = base
+        .with_opt_level(branelift_ir.OptLevel.Speed)
+        .with_verifier(false)
+        .with_pic(true)
+        .with_preserve_frame_pointers(true)
+        .with_simd(false)
+        .with_feature("has_avx2")
+        .with_feature("has_avx2")
+
+    // Base configuration remains unchanged
+    assert base.flags.opt_level == branelift_ir.OptLevel.None
+    assert base.flags.enable_verifier
+    assert !base.flags.is_pic
+    assert !base.flags.preserve_frame_pointers
+    assert base.flags.enable_simd
+    assert !base.has_feature("has_avx2")
+
+    // Chained configuration reflects every update and deduplicates features
+    assert tuned.flags.opt_level == branelift_ir.OptLevel.Speed
+    assert !tuned.flags.enable_verifier
+    assert tuned.flags.is_pic
+    assert tuned.flags.preserve_frame_pointers
+    assert !tuned.flags.enable_simd
+    assert tuned.has_feature("has_sse2")
+    assert tuned.has_feature("has_avx2")
+    assert tuned.features.len() == 2u64
+
+    let custom_flags = branelift_ir.Flags.default().with_opt_level(branelift_ir.OptLevel.SpeedAndSize)
+    let overridden = tuned.with_flags(custom_flags)
+    assert overridden.flags.opt_level == branelift_ir.OptLevel.SpeedAndSize
+    assert overridden.flags.enable_verifier
+    assert overridden.has_feature("has_avx2")
+}
+
+test "NativeError formats readable diagnostics via Show" {
+    let e1 = "${NativeError.InvalidTriple { input: "bad-" }}"
+    assert e1 == "invalid target triple 'bad-'"
+
+    let e2 = "${NativeError.UnsupportedArch { arch: "sparc" }}"
+    assert e2 == "unsupported target architecture 'sparc'"
+
+    let e3 = "${NativeError.UnsupportedOs { os: "plan9" }}"
+    assert e3 == "unsupported target operating system 'plan9'"
+}
+
+test "detect_host configuration emits a valid host object file via branelift_objfmt" {
+    let cfg = detect_host()
+    let obj = branelift_objfmt.ObjectFile.new(cfg.object_format, cfg.object_arch)
+    let text = obj.standard_section(.Text)
+    let code: [u8; 4] = match cfg.object_arch {
+        .X86_64 => [0xC3u8, 0x90u8, 0x90u8, 0x90u8],
+        .Aarch64 => [0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8],
+    }
+    let _off = obj.append_section_data(text, code, 4u64)
+    let bytes = obj.emit()?
+    assert !bytes.is_empty()
+}
+
