@@ -184,7 +184,7 @@ jobs:
           if-no-files-found: error
 
   apple:
-    name: macOS arm64, macOS x86_64, iOS XCFramework (arm64 + simulator + Catalyst)
+    name: macOS arm64 and iOS XCFramework (arm64 + simulator + Catalyst)
     needs: [meta]
     runs-on: macos-26
     timeout-minutes: 45
@@ -211,18 +211,6 @@ jobs:
           "$stage/bin/branelift" verify tools/cranelift-oracle/fixtures/04_control_flow.clif
           "$stage/bin/branelift" interpret tools/cranelift-oracle/fixtures/04_control_flow.clif
           tar -C "$RUNNER_TEMP/stage" -czf "dist/branelift-${TAG}-macos-arm64.tar.gz" "branelift-${TAG}-macos-arm64"
-
-      - name: Build macOS x86_64 (CLI + dylib + header)
-        shell: bash
-        run: |
-          set -euo pipefail
-          stage="$RUNNER_TEMP/stage/branelift-${TAG}-macos-x86_64"
-          mkdir -p "$stage/bin" "$stage/lib" "$stage/include"
-          BLOOD_OBJ_CACHE=0 blood build branelift_cli.main --target macos-x64 --release -o "$stage/bin/branelift"
-          BLOOD_OBJ_CACHE=0 blood build branelift_capi --target macos-x64 --release --emit cdylib --emit-header "$stage/include/branelift.h" -o "$stage/lib/libbranelift.dylib"
-          cp LICENSE THIRD-PARTY-NOTICES.md README.md "$stage/"
-          file "$stage/bin/branelift" "$stage/lib/libbranelift.dylib"
-          tar -C "$RUNNER_TEMP/stage" -czf "dist/branelift-${TAG}-macos-x86_64.tar.gz" "branelift-${TAG}-macos-x86_64"
 
       - name: Build iOS XCFramework (ios-arm64 + ios-sim-arm64 + maccatalyst-arm64)
         shell: bash
@@ -344,7 +332,6 @@ jobs:
           | **Linux ARM64** | \`branelift-${TAG}-linux-aarch64.tar.gz\` | \`bin/branelift\`, \`lib/libbranelift.{so,a}\`, \`include/branelift.h\` |
           | **Windows x86-64** | \`branelift-${TAG}-windows-x86_64.zip\` | \`bin/branelift.exe\`, \`lib/branelift.{dll,lib}\`, \`include/branelift.h\` |
           | **macOS Apple Silicon** | \`branelift-${TAG}-macos-arm64.tar.gz\` | \`bin/branelift\`, \`lib/libbranelift.{dylib,a}\`, \`include/branelift.h\` |
-          | **macOS Intel** | \`branelift-${TAG}-macos-x86_64.tar.gz\` | \`bin/branelift\`, \`lib/libbranelift.dylib\`, \`include/branelift.h\` |
           | **iOS / iPadOS / Catalyst** | \`branelift-${TAG}-ios-xcframework.zip\` | \`Branelift.xcframework\` (\`ios-arm64\`, \`ios-sim-arm64\`, \`maccatalyst-arm64\`) + \`module.modulemap\` |
           | **Android ARM64 (API 28+)** | \`branelift-${TAG}-android-arm64-v8a.zip\` | \`jniLibs/arm64-v8a/libbranelift.so\`, \`bin/branelift\`, \`include/branelift.h\` |
           | **WebAssembly** | \`branelift-${TAG}-wasm32.zip\` | \`lib/branelift.wasm\`, \`include/branelift.h\` |

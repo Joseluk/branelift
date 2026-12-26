@@ -115,7 +115,7 @@ Prebuilt release archives are published on [GitHub Releases](https://github.com/
 
 - **Linux:** `x86_64` and `aarch64` (`bin/branelift`, `lib/libbranelift.{so,a}`, `include/branelift.h`)
 - **Windows:** `x86_64` (`bin/branelift.exe`, `lib/branelift.{dll,lib}`, `include/branelift.h`)
-- **macOS:** Apple Silicon (`arm64`) and Intel (`x86_64`) (`bin/branelift`, `lib/libbranelift.{dylib,a}`, `include/branelift.h`)
+- **macOS:** Apple Silicon (`arm64`) (`bin/branelift`, `lib/libbranelift.{dylib,a}`, `include/branelift.h`)
 - **iOS / iPadOS / Mac Catalyst:** `Branelift.xcframework` (`ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64` + `module.modulemap`)
 - **Android (API 28+):** `arm64-v8a` (`jniLibs/arm64-v8a/libbranelift.so`, `bin/branelift`, `include/branelift.h`)
 - **WebAssembly:** `wasm32-unknown-unknown` (`lib/branelift.wasm`, `include/branelift.h`)
