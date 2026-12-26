@@ -1,0 +1,444 @@
+/// Per-instruction operand constraint solver handling `FixedReg`, `Reuse(k)`, `Reg`, `Any`,
+/// and `Stack` constraints alongside `Early`/`Late` timing and clobber avoidance.
+namespace branelift_regalloc
+
+/// Per-instruction scratch register occupancy state used while solving operand constraints.
+priv struct InstRegState {
+    pub early_use: Vec<Option<VReg>>
+    pub early_def: Vec<bool>
+    pub late_use: Vec<Option<VReg>>
+    pub late_def: Vec<bool>
+    pub clobbered: Vec<bool>
+    pub live_through: Vec<bool>
+}
+
+/// Creates a fresh `InstRegState` for a single instruction.
+priv fn new_inst_reg_state(
+    inst: RegAllocInst,
+    live_after: branelift_entity.EntitySet<VReg>,
+    home: Vec<Allocation>,
+    func: RegAllocFunction,
+) -> InstRegState {
+    let clobbered: Vec<bool> = Vec.filled<bool>(MAX_PREGS, false)
+    for c in inst.clobbers {
+        clobbered.items.set(c.index(), true)
+    }
+
+    let is_def: Vec<bool> = Vec.filled<bool>(func.num_vregs.to_u64(), false)
+    for op in inst.operands {
+        if op.kind is .Def {
+            is_def.items.set(op.vreg.vreg().to_u64(), true)
+        }
+    }
+
+    let live_through: Vec<bool> = Vec.filled<bool>(MAX_PREGS, false)
+    for vi in 0u64..func.num_vregs.to_u64() {
+        if is_def[vi] { continue }
+        let v = VReg.new(vi.to_u32(), func.vreg_classes[vi])
+        if live_after.contains(v) {
+            if home[vi] is .Reg(p) {
+                live_through.items.set(p.index(), true)
+            }
+        }
+    }
+
+    InstRegState {
+        early_use: Vec.filled<Option<VReg>>(MAX_PREGS, .None),
+        early_def: Vec.filled<bool>(MAX_PREGS, false),
+        late_use: Vec.filled<Option<VReg>>(MAX_PREGS, .None),
+        late_def: Vec.filled<bool>(MAX_PREGS, false),
+        clobbered: move clobbered,
+        live_through: move live_through,
+    }
+}
+
+/// Solves all operand constraints for a single instruction in four passes:
+/// FixedReg -> Reuse(k) pairs -> remaining Uses -> remaining Defs.
+priv fn solve_inst_operands(
+    inst: RegAllocInst,
+    env: MachineEnv,
+    home: Vec<Allocation>,
+    live_after: branelift_entity.EntitySet<VReg>,
+    mut st: InstRegState,
+    mut next_spillslot: u32,
+) -> Vec<Allocation> fails { RegAllocError } {
+    let n = inst.operands.len()
+    let allocs: Vec<Allocation> = Vec.filled<Allocation>(n, .None)
+
+    // Pass 1: FixedReg constraints.
+    for k in 0u64..n {
+        let op = inst.operands[k]
+        if op.constraint is .FixedReg(p) {
+            let ok = match op.kind {
+                .Use => match op.pos {
+                    .Early => can_use_early(st, p, op.vreg)
+                    .Late => can_use_late(st, p, op.vreg)
+                }
+                .Def => match op.pos {
+                    .Early => can_def_early(st, p, live_after.contains(op.vreg))
+                    .Late => can_def_late(st, p)
+                }
+            }
+            if !ok {
+                fail .InvalidInput("conflicting FixedReg constraints on instruction")
+            }
+            mark_reg(mut st, p, op)
+            allocs.items.set(k, .Reg(p))
+        }
+    }
+
+    // Pass 2: Reuse(k) two-address Defs and their reused Use operands.
+    for d in 0u64..n {
+        let op = inst.operands[d]
+        if op.constraint is .Reuse(in_idx_u16) {
+            let k = in_idx_u16.to_u64()
+            let in_op = inst.operands[k]
+            let v_in = in_op.vreg
+            let v_def = op.vreg
+
+            if allocs[k] is .Reg(fixed_p) {
+                if !can_def_late(st, fixed_p) {
+                    fail .InvalidInput("Reuse target FixedReg conflicts with another Late Def/Use")
+                }
+                st.late_def.items.set(fixed_p.index(), true)
+                allocs.items.set(d, .Reg(fixed_p))
+                continue
+            }
+
+            let chosen = pick_reuse_reg(v_in, v_def, env, home, live_after, st)?
+            st.early_use.items.set(chosen.index(), .Some(v_in))
+            st.late_def.items.set(chosen.index(), true)
+            allocs.items.set(k, .Reg(chosen))
+            allocs.items.set(d, .Reg(chosen))
+        }
+    }
+
+    // Pass 3: Remaining Use operands.
+    for k in 0u64..n {
+        if !allocs[k].is_none() { continue }
+        let op = inst.operands[k]
+        if !(op.kind is .Use) { continue }
+        let h = home[op.vreg.vreg().to_u64()]
+        match op.constraint {
+            .Stack => {
+                if h is .Stack(_) {
+                    allocs.items.set(k, h)
+                } else {
+                    let s = alloc_fresh_spillslot(env, mut next_spillslot)
+                    allocs.items.set(k, .Stack(s))
+                }
+            }
+            .Any => {
+                match h {
+                    .Stack(_) => allocs.items.set(k, h)
+                    .Reg(p) if reg_ok_for_use(st, p, op) => {
+                        mark_reg(mut st, p, op)
+                        allocs.items.set(k, .Reg(p))
+                    }
+                    .Reg(_) | .None => {
+                        match try_pick_use_reg(op, env, home, st) {
+                            .Some(p) => {
+                                mark_reg(mut st, p, op)
+                                allocs.items.set(k, .Reg(p))
+                            }
+                            .None => {
+                                let s = alloc_fresh_spillslot(env, mut next_spillslot)
+                                allocs.items.set(k, .Stack(s))
+                            }
+                        }
+                    }
+                }
+            }
+            .Reg | .FixedReg(_) | .Reuse(_) => {
+                let p = pick_use_reg(op, env, home, st)?
+                mark_reg(mut st, p, op)
+                allocs.items.set(k, .Reg(p))
+            }
+        }
+    }
+
+    // Pass 4: Remaining Def operands.
+    for k in 0u64..n {
+        if !allocs[k].is_none() { continue }
+        let op = inst.operands[k]
+        if !(op.kind is .Def) { continue }
+        let h = home[op.vreg.vreg().to_u64()]
+        let live_after_def = live_after.contains(op.vreg)
+        match op.constraint {
+            .Stack => {
+                if h is .Stack(_) && !stack_def_taken(allocs, inst, k, h) {
+                    allocs.items.set(k, h)
+                } else {
+                    let s = alloc_fresh_spillslot(env, mut next_spillslot)
+                    allocs.items.set(k, .Stack(s))
+                }
+            }
+            .Any => {
+                match h {
+                    .Stack(_) if !stack_def_taken(allocs, inst, k, h) => allocs.items.set(k, h)
+                    .Reg(p) if reg_ok_for_def(st, p, op, live_after_def) => {
+                        mark_reg(mut st, p, op)
+                        allocs.items.set(k, .Reg(p))
+                    }
+                    .Stack(_) | .Reg(_) | .None => {
+                        match try_pick_def_reg(op, env, home, live_after_def, st) {
+                            .Some(p) => {
+                                mark_reg(mut st, p, op)
+                                allocs.items.set(k, .Reg(p))
+                            }
+                            .None => {
+                                let s = alloc_fresh_spillslot(env, mut next_spillslot)
+                                allocs.items.set(k, .Stack(s))
+                            }
+                        }
+                    }
+                }
+            }
+            .Reg | .FixedReg(_) | .Reuse(_) => {
+                let p = pick_def_reg(op, env, home, live_after_def, st)?
+                mark_reg(mut st, p, op)
+                allocs.items.set(k, .Reg(p))
+            }
+        }
+    }
+
+    allocs
+}
+
+/// Checks whether physical register `p` can hold an `Early` `Use` of `v`.
+priv fn can_use_early(st: InstRegState, p: PReg, v: VReg) -> bool {
+    let pi = p.index()
+    if st.early_def[pi] { return false }
+    let eu_ok = match st.early_use[pi] {
+        .None => true
+        .Some(u) => u == v
+    }
+    let lu_ok = match st.late_use[pi] {
+        .None => true
+        .Some(u) => u == v
+    }
+    eu_ok && lu_ok
+}
+
+/// Checks whether physical register `p` can hold a `Late` `Use` of `v`.
+priv fn can_use_late(st: InstRegState, p: PReg, v: VReg) -> bool {
+    let pi = p.index()
+    if st.early_def[pi] || st.clobbered[pi] || st.late_def[pi] { return false }
+    let eu_ok = match st.early_use[pi] {
+        .None => true
+        .Some(u) => u == v
+    }
+    let lu_ok = match st.late_use[pi] {
+        .None => true
+        .Some(u) => u == v
+    }
+    eu_ok && lu_ok
+}
+
+/// Checks whether physical register `p` can hold an `Early` `Def`.
+priv fn can_def_early(st: InstRegState, p: PReg, must_survive: bool) -> bool {
+    let pi = p.index()
+    if st.early_def[pi] || st.late_def[pi] || st.early_use[pi].is_some() || st.late_use[pi].is_some() {
+        return false
+    }
+    if must_survive && st.clobbered[pi] { return false }
+    true
+}
+
+/// Checks whether physical register `p` can hold a `Late` `Def`.
+priv fn can_def_late(st: InstRegState, p: PReg) -> bool {
+    let pi = p.index()
+    !st.late_def[pi] && !st.early_def[pi] && st.late_use[pi].is_none()
+}
+
+/// Checks whether physical register `p` can satisfy a `Reuse(k)` `(v_in, v_def)` pair.
+priv fn can_reuse_pair(st: InstRegState, p: PReg, v_in: VReg) -> bool {
+    can_use_early(st, p, v_in) && can_def_late(st, p)
+}
+
+/// Records `p` as occupied by `op` in `st`.
+priv fn mark_reg(mut st: InstRegState, p: PReg, op: Operand) {
+    let pi = p.index()
+    match op.kind {
+        .Use => match op.pos {
+            .Early => st.early_use.items.set(pi, .Some(op.vreg))
+            .Late => st.late_use.items.set(pi, .Some(op.vreg))
+        }
+        .Def => match op.pos {
+            .Early => st.early_def.items.set(pi, true)
+            .Late => st.late_def.items.set(pi, true)
+        }
+    }
+}
+
+/// Checks if `p` can satisfy `Use` operand `op`.
+priv fn reg_ok_for_use(st: InstRegState, p: PReg, op: Operand) -> bool {
+    match op.pos {
+        .Early => can_use_early(st, p, op.vreg)
+        .Late => can_use_late(st, p, op.vreg)
+    }
+}
+
+/// Checks if `p` can satisfy `Def` operand `op`.
+priv fn reg_ok_for_def(st: InstRegState, p: PReg, op: Operand, live_after_def: bool) -> bool {
+    match op.pos {
+        .Early => can_def_early(st, p, live_after_def)
+        .Late => can_def_late(st, p)
+    }
+}
+
+/// Picks a register for a `Reuse(k)` `(v_in, v_def)` pair.
+priv fn pick_reuse_reg(
+    v_in: VReg,
+    v_def: VReg,
+    env: MachineEnv,
+    home: Vec<Allocation>,
+    live_after: branelift_entity.EntitySet<VReg>,
+    st: InstRegState,
+) -> PReg fails { RegAllocError } {
+    if home[v_in.vreg().to_u64()] is .Reg(p) {
+        if !live_after.contains(v_in) && can_reuse_pair(st, p, v_in) && !st.live_through[p.index()] {
+            return p
+        }
+    }
+    if home[v_def.vreg().to_u64()] is .Reg(p) {
+        if can_reuse_pair(st, p, v_in) && !st.live_through[p.index()] {
+            return p
+        }
+    }
+    let pool = all_class_regs_with_scratch(env, v_def.class())
+    for p in pool {
+        if can_reuse_pair(st, p, v_in) && !st.live_through[p.index()] {
+            return p
+        }
+    }
+    for p in pool {
+        if can_reuse_pair(st, p, v_in) {
+            return p
+        }
+    }
+    fail .TooManyLiveRegs
+}
+
+/// Picks a register for a `Reg` `Use` operand, returning `.None` if no register is available.
+priv fn try_pick_use_reg(
+    op: Operand,
+    env: MachineEnv,
+    home: Vec<Allocation>,
+    st: InstRegState,
+) -> Option<PReg> {
+    if home[op.vreg.vreg().to_u64()] is .Reg(p) {
+        if reg_ok_for_use(st, p, op) {
+            return .Some(p)
+        }
+    }
+    let pool = all_class_regs_with_scratch(env, op.vreg.class())
+    for p in pool {
+        let already_same = match op.pos {
+            .Early => st.early_use[p.index()] == .Some(op.vreg)
+            .Late => st.late_use[p.index()] == .Some(op.vreg)
+        }
+        if already_same && reg_ok_for_use(st, p, op) {
+            return .Some(p)
+        }
+    }
+    for p in pool {
+        if reg_ok_for_use(st, p, op) && !st.live_through[p.index()] {
+            return .Some(p)
+        }
+    }
+    for p in pool {
+        if reg_ok_for_use(st, p, op) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// Picks a register for a `Reg` `Use` operand, failing with `TooManyLiveRegs` if none exist.
+priv fn pick_use_reg(
+    op: Operand,
+    env: MachineEnv,
+    home: Vec<Allocation>,
+    st: InstRegState,
+) -> PReg fails { RegAllocError } {
+    match try_pick_use_reg(op, env, home, st) {
+        .Some(p) => p
+        .None => fail .TooManyLiveRegs
+    }
+}
+
+/// Picks a register for a `Reg` `Def` operand, returning `.None` if no register is available.
+priv fn try_pick_def_reg(
+    op: Operand,
+    env: MachineEnv,
+    home: Vec<Allocation>,
+    live_after_def: bool,
+    st: InstRegState,
+) -> Option<PReg> {
+    if home[op.vreg.vreg().to_u64()] is .Reg(p) {
+        if reg_ok_for_def(st, p, op, live_after_def) && !st.live_through[p.index()] {
+            return .Some(p)
+        }
+    }
+    let pool = all_class_regs_with_scratch(env, op.vreg.class())
+    for p in pool {
+        if reg_ok_for_def(st, p, op, live_after_def) && !st.live_through[p.index()] {
+            return .Some(p)
+        }
+    }
+    for p in pool {
+        if reg_ok_for_def(st, p, op, live_after_def) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// Picks a register for a `Reg` `Def` operand, failing with `TooManyLiveRegs` if none exist.
+priv fn pick_def_reg(
+    op: Operand,
+    env: MachineEnv,
+    home: Vec<Allocation>,
+    live_after_def: bool,
+    st: InstRegState,
+) -> PReg fails { RegAllocError } {
+    match try_pick_def_reg(op, env, home, live_after_def, st) {
+        .Some(p) => p
+        .None => fail .TooManyLiveRegs
+    }
+}
+
+/// Returns all preferred, non-preferred, and optional scratch registers for `class`.
+priv fn all_class_regs_with_scratch(env: MachineEnv, class: RegClass) -> Vec<PReg> {
+    let ci = class.index()
+    let out: Vec<PReg> = Vec.with_capacity<PReg>(
+        env.preferred_regs_by_class[ci].len() + env.non_preferred_regs_by_class[ci].len() + 1u64
+    )
+    for p in env.preferred_regs_by_class[ci] {
+        out.push(p)
+    }
+    for p in env.non_preferred_regs_by_class[ci] {
+        out.push(p)
+    }
+    if env.scratch_by_class[ci] is .Some(s) {
+        out.push(s)
+    }
+    out
+}
+
+/// Checks if another operand at the same `OperandPos` already took stack slot `a`.
+priv fn stack_def_taken(
+    allocs: Vec<Allocation>,
+    inst: RegAllocInst,
+    cur: u64,
+    a: Allocation,
+) -> bool {
+    let pos = inst.operands[cur].pos
+    for j in 0u64..inst.operands.len() {
+        if j != cur && inst.operands[j].pos == pos {
+            if allocs[j] == a { return true }
+        }
+    }
+    false
+}

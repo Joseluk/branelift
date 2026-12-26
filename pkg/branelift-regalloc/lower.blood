@@ -1,0 +1,311 @@
+/// Lowering of home allocations into sorted `ProgPoint` move edits (reload, spill, save-restore,
+/// and CFG block-parameter edge moves), flat operand allocations, and callee-save accounting.
+namespace branelift_regalloc
+
+/// Lowers a `HomeAssignment` into a complete `RegAllocOutput` with exact operand allocations,
+/// sorted pre/post/edge move edits, spill slot count, and used callee-saved registers.
+pub fn lower_allocations(
+    func: RegAllocFunction,
+    env: MachineEnv,
+    liveness: LivenessInfo,
+    move assign: HomeAssignment,
+) -> RegAllocOutput fails { RegAllocError } {
+    let num_blocks = func.blocks.len()
+    let num_insts = func.insts.len()
+    let home = move assign.home
+    let next_spillslot = assign.num_spillslots
+
+    // 1. Precompute CFG block-parameter edge moves (incoming at succ start or outgoing at pred end).
+    let incoming_edits: Vec<Vec<Edit>> = Vec.with_capacity<Vec<Edit>>(num_blocks)
+    let outgoing_edits: Vec<Vec<Edit>> = Vec.with_capacity<Vec<Edit>>(num_blocks)
+    for _ in 0u64..num_blocks {
+        incoming_edits.push(Vec.new<Edit>())
+        outgoing_edits.push(Vec.new<Edit>())
+    }
+
+    for b_idx in 0u64..num_blocks {
+        let blk = func.blocks[b_idx]
+        for s_pos in 0u64..blk.succs.len() {
+            let succ_id = blk.succs[s_pos].to_u64()
+            let succ_blk = func.blocks[succ_id]
+            let moves: Vec<(Allocation, Allocation)> = Vec.new<(Allocation, Allocation)>()
+            for k in 0u64..succ_blk.block_params_in.len() {
+                let arg = blk.branch_args[s_pos][k]
+                let param = succ_blk.block_params_in[k]
+                let from_a = home[arg.vreg().to_u64()]
+                let to_a = home[param.vreg().to_u64()]
+                if from_a != to_a {
+                    moves.push((from_a, to_a))
+                }
+            }
+            if moves.is_empty() { continue }
+
+            let free_edge_regs = compute_free_edge_regs(
+                func,
+                env,
+                liveness,
+                home,
+                b_idx,
+                s_pos,
+                succ_id,
+            )
+            let resolved = resolve_parallel_moves(moves, env, free_edge_regs, mut next_spillslot)
+
+            let last_inst = func.insts[(blk.inst_end - 1u32).to_u64()]
+            let branch_has_ops = last_inst.is_branch && !last_inst.operands.is_empty()
+            if succ_blk.preds.len() == 1u64 && (blk.succs.len() > 1u64 || branch_has_ops) {
+                for ed in resolved {
+                    incoming_edits[succ_id].push(ed)
+                }
+            } else if blk.succs.len() == 1u64 {
+                for ed in resolved {
+                    outgoing_edits[b_idx].push(ed)
+                }
+            } else {
+                fail .InvalidInput("critical edge with non-empty block parameter moves")
+            }
+        }
+    }
+
+    // 2. Map every instruction to its owning block and exact live-after-inst VReg set.
+    let block_of_inst: Vec<u64> = Vec.filled<u64>(num_insts, 0u64)
+    let live_after_inst: Vec<branelift_entity.EntitySet<VReg>> = Vec.with_capacity<branelift_entity.EntitySet<VReg>>(num_insts)
+    for _ in 0u64..num_insts {
+        live_after_inst.push(branelift_entity.EntitySet.new<VReg>())
+    }
+    for b_idx in 0u64..num_blocks {
+        let blk = func.blocks[b_idx]
+        let cur = liveness.live_out[b_idx].clone()
+        let i_u64 = blk.inst_end.to_u64()
+        while i_u64 > blk.inst_start.to_u64() {
+            i_u64 -= 1u64
+            block_of_inst.items.set(i_u64, b_idx)
+            live_after_inst.items.set(i_u64, cur.clone())
+            let inst = func.insts[i_u64]
+            for op in inst.operands {
+                if op.kind is .Def {
+                    cur.remove(op.vreg)
+                }
+            }
+            for op in inst.operands {
+                if op.kind is .Use {
+                    cur.insert(op.vreg)
+                }
+            }
+        }
+    }
+
+    // 3. Lower each instruction in strictly increasing ProgPoint order.
+    let edits: Vec<(ProgPoint, Edit)> = Vec.new<(ProgPoint, Edit)>()
+    let all_allocs: Vec<Allocation> = Vec.new<Allocation>()
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(num_insts + 1u64)
+
+    for inst_idx in 0u64..num_insts {
+        let inst_u32 = inst_idx.to_u32()
+        let b_idx = block_of_inst[inst_idx]
+        let blk = func.blocks[b_idx]
+        let inst = func.insts[inst_idx]
+        offsets.push(all_allocs.len().to_u32())
+
+        // Incoming edge moves run first at Before(block.inst_start).
+        if inst_u32 == blk.inst_start {
+            for ed in incoming_edits[b_idx] {
+                edits.push((ProgPoint.before(inst_u32), ed))
+            }
+        }
+
+        let st = new_inst_reg_state(inst, live_after_inst[inst_idx], home, func)
+        let op_allocs = solve_inst_operands(
+            inst,
+            env,
+            home,
+            live_after_inst[inst_idx],
+            mut st,
+            mut next_spillslot,
+        )?
+
+        // Gather pre-moves (Use operands) and post-moves (Def operands).
+        let pre_moves: Vec<(Allocation, Allocation)> = Vec.new<(Allocation, Allocation)>()
+        let post_moves: Vec<(Allocation, Allocation)> = Vec.new<(Allocation, Allocation)>()
+        let pre_written_reg: Vec<bool> = Vec.filled<bool>(MAX_PREGS, false)
+
+        for k in 0u64..inst.operands.len() {
+            let op = inst.operands[k]
+            let a = op_allocs[k]
+            let h = home[op.vreg.vreg().to_u64()]
+            match op.kind {
+                .Use => {
+                    if a != h {
+                        pre_moves.push((h, a))
+                        if a is .Reg(p) {
+                            pre_written_reg.items.set(p.index(), true)
+                        }
+                    }
+                }
+                .Def => {
+                    if a != h && live_after_inst[inst_idx].contains(op.vreg) {
+                        post_moves.push((a, h))
+                    }
+                }
+            }
+        }
+
+        // Save any live-through register modified by pre-moves, defs, or clobbers.
+        let saved_regs: Vec<(PReg, SpillSlot)> = Vec.new<(PReg, SpillSlot)>()
+        for pi in 0u64..MAX_PREGS {
+            if !st.live_through[pi] { continue }
+            if pre_written_reg[pi] || st.early_def[pi] || st.late_def[pi] || st.clobbered[pi] {
+                let p = PReg.from_index(pi)
+                let slot = alloc_fresh_spillslot(env, mut next_spillslot)
+                saved_regs.push((p, slot))
+            }
+        }
+
+        // Emit Before(inst): saves -> parallel pre-moves -> 1-succ branch outgoing edge moves.
+        for sv in saved_regs {
+            edits.push((ProgPoint.before(inst_u32), .Move { from: .Reg(sv.0), to: .Stack(sv.1) }))
+        }
+        if !pre_moves.is_empty() {
+            let free_pre = compute_free_inst_regs(env, st)
+            let resolved_pre = resolve_parallel_moves(pre_moves, env, free_pre, mut next_spillslot)
+            for ed in resolved_pre {
+                edits.push((ProgPoint.before(inst_u32), ed))
+            }
+        }
+        if inst_u32 + 1u32 == blk.inst_end && blk.succs.len() == 1u64 && inst.is_branch {
+            for ed in outgoing_edits[b_idx] {
+                edits.push((ProgPoint.before(inst_u32), ed))
+            }
+        }
+
+        for a in op_allocs {
+            all_allocs.push(a)
+        }
+
+        // Emit After(inst): parallel post-moves -> restores -> 1-succ non-branch outgoing moves.
+        if !post_moves.is_empty() {
+            let free_post = compute_free_inst_regs(env, st)
+            let resolved_post = resolve_parallel_moves(post_moves, env, free_post, mut next_spillslot)
+            for ed in resolved_post {
+                edits.push((ProgPoint.after(inst_u32), ed))
+            }
+        }
+        for sv in saved_regs {
+            edits.push((ProgPoint.after(inst_u32), .Move { from: .Stack(sv.1), to: .Reg(sv.0) }))
+        }
+        if inst_u32 + 1u32 == blk.inst_end && blk.succs.len() == 1u64 && !inst.is_branch {
+            for ed in outgoing_edits[b_idx] {
+                edits.push((ProgPoint.after(inst_u32), ed))
+            }
+        }
+    }
+    offsets.push(all_allocs.len().to_u32())
+
+    let clobbered_callee_saves = collect_callee_saves(env, all_allocs, edits)
+    RegAllocOutput {
+        edits: move edits,
+        allocs: move all_allocs,
+        inst_alloc_offsets: move offsets,
+        num_spillslots: next_spillslot,
+        clobbered_callee_saves: move clobbered_callee_saves,
+    }
+}
+
+/// Computes registers per class that are free across CFG edge `pred_id -> succ_id` (excluding
+/// all live-through values, incoming block parameters, and outgoing branch arguments).
+priv fn compute_free_edge_regs(
+    func: RegAllocFunction,
+    env: MachineEnv,
+    liveness: LivenessInfo,
+    home: Vec<Allocation>,
+    pred_id: u64,
+    succ_pos: u64,
+    succ_id: u64,
+) -> [Vec<PReg>; 3] {
+    let busy: Vec<bool> = Vec.filled<bool>(MAX_PREGS, false)
+    for vi in 0u64..func.num_vregs.to_u64() {
+        let v = VReg.new(vi.to_u32(), func.vreg_classes[vi])
+        if liveness.live_in[succ_id].contains(v) {
+            if home[vi] is .Reg(p) {
+                busy.items.set(p.index(), true)
+            }
+        }
+    }
+    for param in func.blocks[succ_id].block_params_in {
+        if home[param.vreg().to_u64()] is .Reg(p) {
+            busy.items.set(p.index(), true)
+        }
+    }
+    for arg in func.blocks[pred_id].branch_args[succ_pos] {
+        if home[arg.vreg().to_u64()] is .Reg(p) {
+            busy.items.set(p.index(), true)
+        }
+    }
+    let out: [Vec<PReg>; 3] = [Vec.new<PReg>(), Vec.new<PReg>(), Vec.new<PReg>()]
+    for ci in 0u64..NUM_REG_CLASSES {
+        for p in env.preferred_regs_by_class[ci] {
+            if !busy[p.index()] { out[ci].push(p) }
+        }
+        for p in env.non_preferred_regs_by_class[ci] {
+            if !busy[p.index()] { out[ci].push(p) }
+        }
+    }
+    out
+}
+
+/// Computes registers per class not live-through or occupied by any operand of the instruction.
+priv fn compute_free_inst_regs(env: MachineEnv, st: InstRegState) -> [Vec<PReg>; 3] {
+    let out: [Vec<PReg>; 3] = [Vec.new<PReg>(), Vec.new<PReg>(), Vec.new<PReg>()]
+    for ci in 0u64..NUM_REG_CLASSES {
+        for p in env.preferred_regs_by_class[ci] {
+            let pi = p.index()
+            if !st.live_through[pi] && st.early_use[pi].is_none() && !st.early_def[pi]
+                && st.late_use[pi].is_none() && !st.late_def[pi] {
+                out[ci].push(p)
+            }
+        }
+        for p in env.non_preferred_regs_by_class[ci] {
+            let pi = p.index()
+            if !st.live_through[pi] && st.early_use[pi].is_none() && !st.early_def[pi]
+                && st.late_use[pi].is_none() && !st.late_def[pi] {
+                out[ci].push(p)
+            }
+        }
+    }
+    out
+}
+
+/// Collects every non-preferred (callee-saved) `PReg` used in any operand allocation or edit.
+priv fn collect_callee_saves(
+    env: MachineEnv,
+    allocs: Vec<Allocation>,
+    edits: Vec<(ProgPoint, Edit)>,
+) -> Vec<PReg> {
+    let seen: Vec<bool> = Vec.filled<bool>(MAX_PREGS, false)
+    for a in allocs {
+        if a is .Reg(p) {
+            if env.is_non_preferred(p) {
+                seen.items.set(p.index(), true)
+            }
+        }
+    }
+    for pe in edits {
+        match pe.1 {
+            .Move { from, to } => {
+                if from is .Reg(p) {
+                    if env.is_non_preferred(p) { seen.items.set(p.index(), true) }
+                }
+                if to is .Reg(p) {
+                    if env.is_non_preferred(p) { seen.items.set(p.index(), true) }
+                }
+            }
+        }
+    }
+    let out: Vec<PReg> = Vec.new<PReg>()
+    for pi in 0u64..MAX_PREGS {
+        if seen[pi] {
+            out.push(PReg.from_index(pi))
+        }
+    }
+    out
+}

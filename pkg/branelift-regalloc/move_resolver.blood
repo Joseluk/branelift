@@ -1,0 +1,183 @@
+/// Parallel move resolver using iterative acyclic emission and cycle-breaking via scratch
+/// registers, free registers, or temporary spill slots.
+namespace branelift_regalloc
+
+/// Resolves a simultaneous set of `(from, to)` moves into an ordered sequence of `Edit.Move`
+/// instructions that produces the exact parallel assignment without clobbering unread sources.
+///
+/// - Skips self-moves (`from == to`) and exact duplicates.
+/// - Emits acyclic moves and fan-outs immediately when a destination is no longer read as a source.
+/// - Breaks remaining pure cycles (`R0 <- R1, R1 <- R0`, 3-cycles, mixed reg/stack cycles) using:
+///   1. the target class's scratch register from `env.scratch_by_class` (if unused in pending moves),
+///   2. a free register from `free_regs_by_class` (if unused in pending moves), or
+///   3. a fresh non-fixed temporary `SpillSlot` allocated from `next_spillslot`.
+pub fn resolve_parallel_moves(
+    moves: Vec<(Allocation, Allocation)>,
+    env: MachineEnv,
+    free_regs_by_class: [Vec<PReg>; 3],
+    mut next_spillslot: u32,
+) -> Vec<Edit> {
+    let pending = deduplicate_moves(moves)
+    let out: Vec<Edit> = Vec.with_capacity<Edit>(pending.len() + 2u64)
+
+    while !pending.is_empty() {
+        let ready = find_ready_move(pending)
+        match ready {
+            .Some(idx) => {
+                let mv = pending[idx]
+                out.push(.Move { from: mv.0, to: mv.1 })
+                let last = pending.len() - 1u64
+                if idx != last {
+                    pending.items.set(idx, pending[last])
+                }
+                pending.truncate(last)
+            }
+            .None => {
+                // Every remaining destination is also a remaining source: break a cycle.
+                let victim = pending[0u64].1
+                let tmp = pick_cycle_temp(victim, moves, env, free_regs_by_class, mut next_spillslot)
+                out.push(.Move { from: victim, to: tmp })
+                for k in 0u64..pending.len() {
+                    if pending[k].0 == victim {
+                        pending.items.set(k, (tmp, pending[k].1))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Convenience resolver using a single optional scratch `Allocation` (falling back to a fresh
+/// `SpillSlot` from `next_spillslot` if `scratch` is `None` or already live in `moves`).
+pub fn resolve_moves_with_scratch(
+    moves: Vec<(Allocation, Allocation)>,
+    scratch: Option<Allocation>,
+    mut next_spillslot: u32,
+) -> Vec<Edit> {
+    let pending = deduplicate_moves(moves)
+    let out: Vec<Edit> = Vec.with_capacity<Edit>(pending.len() + 2u64)
+
+    while !pending.is_empty() {
+        let ready = find_ready_move(pending)
+        match ready {
+            .Some(idx) => {
+                let mv = pending[idx]
+                out.push(.Move { from: mv.0, to: mv.1 })
+                let last = pending.len() - 1u64
+                if idx != last {
+                    pending.items.set(idx, pending[last])
+                }
+                pending.truncate(last)
+            }
+            .None => {
+                let victim = pending[0u64].1
+                let tmp = match scratch {
+                    .Some(s) if !alloc_in_moves(s, moves) => s
+                    .Some(_) | .None => {
+                        let slot = SpillSlot.new(next_spillslot)
+                        next_spillslot += 1u32
+                        Allocation.stack(slot)
+                    }
+                }
+                out.push(.Move { from: victim, to: tmp })
+                for k in 0u64..pending.len() {
+                    if pending[k].0 == victim {
+                        pending.items.set(k, (tmp, pending[k].1))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Filters out self-moves (`from == to`) and duplicate `(from, to)` entries.
+priv fn deduplicate_moves(moves: Vec<(Allocation, Allocation)>) -> Vec<(Allocation, Allocation)> {
+    let out: Vec<(Allocation, Allocation)> = Vec.with_capacity<(Allocation, Allocation)>(moves.len())
+    for mv in moves {
+        if mv.0 == mv.1 { continue }
+        let dup = for existing in out {
+            if existing.0 == mv.0 && existing.1 == mv.1 { break true }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(mv)
+        }
+    }
+    out
+}
+
+/// Finds an index `i` in `pending` whose destination `pending[i].1` is not read as a source by
+/// any entry in `pending`.
+priv fn find_ready_move(pending: Vec<(Allocation, Allocation)>) -> Option<u64> {
+    for i in 0u64..pending.len() {
+        let dst = pending[i].1
+        let is_src = for other in pending {
+            if other.0 == dst { break true }
+        } else {
+            false
+        }
+        if !is_src {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `a` appears as either source or destination in `pending`.
+priv fn alloc_in_moves(a: Allocation, pending: Vec<(Allocation, Allocation)>) -> bool {
+    for mv in pending {
+        if mv.0 == a || mv.1 == a { return true }
+    }
+    false
+}
+
+/// Selects a temporary location to save `victim` when breaking a cycle, never touching any
+/// location present in `all_moves` (including destinations already emitted earlier).
+priv fn pick_cycle_temp(
+    victim: Allocation,
+    all_moves: Vec<(Allocation, Allocation)>,
+    env: MachineEnv,
+    free_regs_by_class: [Vec<PReg>; 3],
+    mut next_spillslot: u32,
+) -> Allocation {
+    if victim is .Reg(p) {
+        let ci = p.class().index()
+        if env.scratch_by_class[ci] is .Some(s) {
+            let cand = Allocation.reg(s)
+            let scratch_free = !env.is_allocatable(s) || preg_in_vec(s, free_regs_by_class[ci])
+            if scratch_free && !alloc_in_moves(cand, all_moves) {
+                return cand
+            }
+        }
+        for q in free_regs_by_class[ci] {
+            let cand = Allocation.reg(q)
+            if !alloc_in_moves(cand, all_moves) {
+                return cand
+            }
+        }
+    }
+    // Fall back to a fresh non-fixed spill slot (safe for every register class and stack).
+    let slot = alloc_fresh_spillslot(env, mut next_spillslot)
+    Allocation.stack(slot)
+}
+
+/// Returns `true` if `p` is present in `regs`.
+priv fn preg_in_vec(p: PReg, regs: Vec<PReg>) -> bool {
+    for q in regs {
+        if q == p { return true }
+    }
+    false
+}
+
+/// Allocates the next `SpillSlot` starting at `next_spillslot`, skipping any `fixed_stack_slots`.
+pub fn alloc_fresh_spillslot(env: MachineEnv, mut next_spillslot: u32) -> SpillSlot {
+    while env.is_fixed_stack_slot(SpillSlot.new(next_spillslot)) {
+        next_spillslot += 1u32
+    }
+    let s = SpillSlot.new(next_spillslot)
+    next_spillslot += 1u32
+    s
+}

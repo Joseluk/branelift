@@ -1,0 +1,540 @@
+/// Core register allocator types: register classes, physical/virtual registers, spill slots,
+/// allocations, operand constraints, program points, edits, machine environment, and options.
+namespace branelift_regalloc
+
+/// Number of register classes (`Int`, `Float`, `Vector`).
+pub const NUM_REG_CLASSES: u64 = 3u64
+
+/// Maximum number of distinct physical registers (`3 classes * 64 hw encodings`).
+pub const MAX_PREGS: u64 = 192u64
+
+/// Sentinel raw bit pattern for an invalid `PReg`.
+pub const PREG_INVALID: u8 = 0xFFu8
+
+/// Sentinel raw bit pattern for an invalid `VReg` (matches `branelift_entity.RESERVED_U32`).
+pub const VREG_INVALID: u32 = 0xFFFF_FFFFu32
+
+/// Bit mask for the 30-bit virtual register index inside `VReg.raw`.
+pub const VREG_INDEX_MASK: u32 = 0x3FFF_FFFFu32
+
+/// Sentinel raw value for an invalid `SpillSlot`.
+pub const SPILLSLOT_INVALID: u32 = 0xFFFF_FFFFu32
+
+/// Architectural register class partitioning registers into disjoint allocatable banks.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RegClass {
+    Int,
+    Float,
+    Vector,
+}
+
+/// Returns the dense `0..3` array index of register class `c`.
+@inline
+pub fn RegClass.index(c: RegClass) -> u64 {
+    match c {
+        .Int => 0u64
+        .Float => 1u64
+        .Vector => 2u64
+    }
+}
+
+/// Encodes `RegClass` as a 2-bit tag (`0`, `1`, `2`).
+@inline
+pub fn RegClass.to_u8(c: RegClass) -> u8 {
+    match c {
+        .Int => 0u8
+        .Float => 1u8
+        .Vector => 2u8
+    }
+}
+
+/// Decodes a 2-bit register class tag (`0` = Int, `1` = Float, `2` = Vector).
+@inline
+pub fn RegClass.from_u8(raw: u8) -> RegClass {
+    match raw {
+        0u8 => .Int
+        1u8 => .Float
+        2u8 => .Vector
+        _ => {
+            assert false
+            .Int
+        }
+    }
+}
+
+/// A physical machine register, bit-packed into one byte: bits `6..8` hold `RegClass` and bits
+/// `0..6` hold the 6-bit hardware encoding (`0..64`). `0xFF` is reserved for `PReg.invalid()`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PReg {
+    pub raw: u8
+}
+
+/// Creates a valid `PReg` from a hardware encoding (`0..64`) and register class.
+@inline
+pub fn PReg.new(hw_enc: u8, class: RegClass) -> PReg {
+    assert hw_enc < 64u8
+    PReg { raw: (class.to_u8() << 6u8) | hw_enc }
+}
+
+/// Reconstructs a `PReg` from its dense `0..192` index.
+@inline
+pub fn PReg.from_index(idx: u64) -> PReg {
+    assert idx < MAX_PREGS
+    PReg { raw: idx.to_u8() }
+}
+
+/// Returns the 6-bit hardware encoding (`0..63`) of `p`.
+@inline
+pub fn PReg.hw_enc(p: PReg) -> u8 {
+    p.raw & 0x3Fu8
+}
+
+/// Returns the `RegClass` of `p`. Traps if `p` is invalid.
+@inline
+pub fn PReg.class(p: PReg) -> RegClass {
+    assert p.raw != PREG_INVALID
+    RegClass.from_u8(p.raw >> 6u8)
+}
+
+/// Returns the dense `0..192` index of `p` (`class * 64 + hw_enc`).
+@inline
+pub fn PReg.index(p: PReg) -> u64 {
+    assert p.raw != PREG_INVALID
+    p.raw.to_u64()
+}
+
+/// Returns the invalid sentinel `PReg`.
+@inline
+pub fn PReg.invalid() -> PReg {
+    PReg { raw: PREG_INVALID }
+}
+
+/// Returns `true` if `p` is not the invalid sentinel.
+@inline
+pub fn PReg.is_valid(p: PReg) -> bool {
+    p.raw != PREG_INVALID
+}
+
+/// A virtual register in SSA form, bit-packed into a `u32`: top 2 bits store `RegClass` (`0..2`)
+/// and low 30 bits store the dense virtual register index. `0xFFFF_FFFF` is `VReg.invalid()`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct VReg {
+    pub raw: u32
+}
+
+/// Creates a valid `VReg` from a dense index (`< 2^30 - 1`) and register class.
+@inline
+pub fn VReg.new(vreg: u32, class: RegClass) -> VReg {
+    assert vreg < VREG_INDEX_MASK
+    VReg { raw: (class.to_u8().to_u32() << 30u32) | vreg }
+}
+
+/// Returns the dense virtual register index (`0..num_vregs`).
+@inline
+pub fn VReg.vreg(v: VReg) -> u32 {
+    assert v.raw != VREG_INVALID
+    v.raw & VREG_INDEX_MASK
+}
+
+/// Returns the `RegClass` of `v`.
+@inline
+pub fn VReg.class(v: VReg) -> RegClass {
+    assert v.raw != VREG_INVALID
+    RegClass.from_u8((v.raw >> 30u32).to_u8())
+}
+
+/// Returns the invalid sentinel `VReg`.
+@inline
+pub fn VReg.invalid() -> VReg {
+    VReg { raw: VREG_INVALID }
+}
+
+/// Returns `true` if `v` is not the invalid sentinel.
+@inline
+pub fn VReg.is_valid(v: VReg) -> bool {
+    v.raw != VREG_INVALID
+}
+
+impl branelift_entity.EntityRef for VReg {
+    @inline
+    fn new(index: u64) -> Self {
+        assert index < VREG_INDEX_MASK.to_u64()
+        VReg { raw: index.to_u32() }
+    }
+
+    @inline
+    fn index(x: Self) -> u64 {
+        (x.raw & VREG_INDEX_MASK).to_u64()
+    }
+}
+
+impl branelift_entity.ReservedValue for VReg {
+    @inline
+    fn reserved_value() -> Self {
+        VReg { raw: VREG_INVALID }
+    }
+
+    @inline
+    fn is_reserved_value(x: Self) -> bool {
+        x.raw == VREG_INVALID
+    }
+}
+
+/// An abstract stack spill slot index (`0..num_spillslots`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SpillSlot {
+    pub raw: u32
+}
+
+/// Creates a valid `SpillSlot` from a slot index.
+@inline
+pub fn SpillSlot.new(slot: u32) -> SpillSlot {
+    assert slot < SPILLSLOT_INVALID
+    SpillSlot { raw: slot }
+}
+
+/// Returns the `u64` index of `s`.
+@inline
+pub fn SpillSlot.index(s: SpillSlot) -> u64 {
+    assert s.raw != SPILLSLOT_INVALID
+    s.raw.to_u64()
+}
+
+/// Returns the invalid sentinel `SpillSlot`.
+@inline
+pub fn SpillSlot.invalid() -> SpillSlot {
+    SpillSlot { raw: SPILLSLOT_INVALID }
+}
+
+/// Returns `true` if `s` is not the invalid sentinel.
+@inline
+pub fn SpillSlot.is_valid(s: SpillSlot) -> bool {
+    s.raw != SPILLSLOT_INVALID
+}
+
+/// A concrete register-allocator location assignment: unassigned, a physical register, or a stack
+/// spill slot.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Allocation {
+    None,
+    Reg(PReg),
+    Stack(SpillSlot),
+}
+
+/// Returns `Allocation.None`.
+@inline
+pub fn Allocation.none() -> Allocation {
+    .None
+}
+
+/// Wraps a physical register `p` as `Allocation.Reg(p)`.
+@inline
+pub fn Allocation.reg(p: PReg) -> Allocation {
+    .Reg(p)
+}
+
+/// Wraps a spill slot `s` as `Allocation.Stack(s)`.
+@inline
+pub fn Allocation.stack(s: SpillSlot) -> Allocation {
+    .Stack(s)
+}
+
+/// Returns `true` if `a` is `Allocation.None`.
+@inline
+pub fn Allocation.is_none(a: Allocation) -> bool {
+    a is .None
+}
+
+/// Returns `true` if `a` is a physical register.
+@inline
+pub fn Allocation.is_reg(a: Allocation) -> bool {
+    a is .Reg(_)
+}
+
+/// Returns `true` if `a` is a stack spill slot.
+@inline
+pub fn Allocation.is_stack(a: Allocation) -> bool {
+    a is .Stack(_)
+}
+
+/// Extracts the physical register if `a` is `Allocation.Reg(p)`.
+@inline
+pub fn Allocation.as_reg(a: Allocation) -> Option<PReg> {
+    match a {
+        .Reg(p) => .Some(p)
+        .None | .Stack(_) => .None
+    }
+}
+
+/// Extracts the spill slot if `a` is `Allocation.Stack(s)`.
+@inline
+pub fn Allocation.as_stack(a: Allocation) -> Option<SpillSlot> {
+    match a {
+        .Stack(s) => .Some(s)
+        .None | .Reg(_) => .None
+    }
+}
+
+/// Point within an instruction at which an operand takes effect (`Early` = before, `Late` = after).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OperandPos {
+    Early,
+    Late,
+}
+
+/// Whether an instruction operand reads (`Use`) or writes (`Def`) a virtual register.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OperandKind {
+    Use,
+    Def,
+}
+
+/// Placement constraint imposed by a target instruction on an operand.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OperandConstraint {
+    Any,
+    Reg,
+    FixedReg(PReg),
+    Reuse(u16),
+    Stack,
+}
+
+/// A single instruction operand binding a `VReg` to its direction, timing, and constraint.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Operand {
+    pub vreg: VReg
+    pub kind: OperandKind
+    pub pos: OperandPos
+    pub constraint: OperandConstraint
+}
+
+/// Full constructor for an `Operand`.
+@inline
+pub fn Operand.new(
+    vreg: VReg,
+    kind: OperandKind,
+    pos: OperandPos,
+    constraint: OperandConstraint,
+) -> Operand {
+    Operand { vreg, kind, pos, constraint }
+}
+
+/// Early register `Use` operand (`Reg` constraint).
+@inline
+pub fn Operand.reg_use(vreg: VReg) -> Operand {
+    Operand { vreg, kind: .Use, pos: .Early, constraint: .Reg }
+}
+
+/// Late register `Def` operand (`Reg` constraint).
+@inline
+pub fn Operand.reg_def(vreg: VReg) -> Operand {
+    Operand { vreg, kind: .Def, pos: .Late, constraint: .Reg }
+}
+
+/// Early register `Def` operand (`Reg` constraint; interferes with early uses).
+@inline
+pub fn Operand.reg_early_def(vreg: VReg) -> Operand {
+    Operand { vreg, kind: .Def, pos: .Early, constraint: .Reg }
+}
+
+/// Early `Use` pinned to physical register `preg`.
+@inline
+pub fn Operand.reg_fixed_use(vreg: VReg, preg: PReg) -> Operand {
+    Operand { vreg, kind: .Use, pos: .Early, constraint: .FixedReg(preg) }
+}
+
+/// Late `Def` pinned to physical register `preg`.
+@inline
+pub fn Operand.reg_fixed_def(vreg: VReg, preg: PReg) -> Operand {
+    Operand { vreg, kind: .Def, pos: .Late, constraint: .FixedReg(preg) }
+}
+
+/// Late `Def` that reuses the physical register assigned to input operand `idx` (two-address form).
+@inline
+pub fn Operand.reg_reuse_def(vreg: VReg, idx: u16) -> Operand {
+    Operand { vreg, kind: .Def, pos: .Late, constraint: .Reuse(idx) }
+}
+
+/// Early `Use` accepting either a register or a stack spill slot.
+@inline
+pub fn Operand.any_use(vreg: VReg) -> Operand {
+    Operand { vreg, kind: .Use, pos: .Early, constraint: .Any }
+}
+
+/// Late `Def` accepting either a register or a stack spill slot.
+@inline
+pub fn Operand.any_def(vreg: VReg) -> Operand {
+    Operand { vreg, kind: .Def, pos: .Late, constraint: .Any }
+}
+
+/// Early `Use` requiring a stack spill slot.
+@inline
+pub fn Operand.stack_use(vreg: VReg) -> Operand {
+    Operand { vreg, kind: .Use, pos: .Early, constraint: .Stack }
+}
+
+/// Late `Def` requiring a stack spill slot.
+@inline
+pub fn Operand.stack_def(vreg: VReg) -> Operand {
+    Operand { vreg, kind: .Def, pos: .Late, constraint: .Stack }
+}
+
+/// Sub-instruction position relative to an instruction index (`Before < After`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum InstPosition {
+    Before,
+    After,
+}
+
+/// Program point identifying the exact `Before` or `After` slot of instruction `inst`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ProgPoint {
+    pub inst: u32
+    pub pos: InstPosition
+}
+
+/// Returns the program point immediately before instruction `inst`.
+@inline
+pub fn ProgPoint.before(inst: u32) -> ProgPoint {
+    ProgPoint { inst, pos: .Before }
+}
+
+/// Returns the program point immediately after instruction `inst`.
+@inline
+pub fn ProgPoint.after(inst: u32) -> ProgPoint {
+    ProgPoint { inst, pos: .After }
+}
+
+/// Converts `pp` into its dense linear index `inst * 2 + (0 | 1)`.
+@inline
+pub fn ProgPoint.to_index(pp: ProgPoint) -> u32 {
+    let sub: u32 = match pp.pos {
+        .Before => 0u32
+        .After => 1u32
+    }
+    pp.inst * 2u32 + sub
+}
+
+/// Reconstructs a `ProgPoint` from its dense linear index.
+@inline
+pub fn ProgPoint.from_index(idx: u32) -> ProgPoint {
+    let pos: InstPosition = if (idx & 1u32) == 0u32 { .Before } else { .After }
+    ProgPoint { inst: idx >> 1u32, pos }
+}
+
+/// Returns the immediately following `ProgPoint`.
+@inline
+pub fn ProgPoint.next(pp: ProgPoint) -> ProgPoint {
+    ProgPoint.from_index(pp.to_index() + 1u32)
+}
+
+/// Returns the immediately preceding `ProgPoint` (traps if at `Before(0)`).
+@inline
+pub fn ProgPoint.prev(pp: ProgPoint) -> ProgPoint {
+    let idx = pp.to_index()
+    assert idx > 0u32
+    ProgPoint.from_index(idx - 1u32)
+}
+
+/// Register-allocator edit inserted at a `ProgPoint` to move values between registers and stack.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Edit {
+    Move { from: Allocation, to: Allocation },
+}
+
+/// Target machine description supplying allocatable preferred (caller-saved) registers,
+/// non-preferred (callee-saved) registers, optional scratch registers, and fixed stack slots.
+pub struct MachineEnv {
+    pub preferred_regs_by_class: [Vec<PReg>; 3]
+    pub non_preferred_regs_by_class: [Vec<PReg>; 3]
+    pub scratch_by_class: [Option<PReg>; 3]
+    pub fixed_stack_slots: Vec<SpillSlot>
+}
+
+/// Creates an empty `MachineEnv` with no registers or fixed stack slots configured.
+pub fn MachineEnv.new() -> MachineEnv {
+    MachineEnv {
+        preferred_regs_by_class: [Vec.new<PReg>(), Vec.new<PReg>(), Vec.new<PReg>()],
+        non_preferred_regs_by_class: [Vec.new<PReg>(), Vec.new<PReg>(), Vec.new<PReg>()],
+        scratch_by_class: [.None, .None, .None],
+        fixed_stack_slots: Vec.new<SpillSlot>(),
+    }
+}
+
+/// Returns `true` if `preg` is listed in `env.non_preferred_regs_by_class` (callee-saved).
+pub fn MachineEnv.is_non_preferred(env: MachineEnv, preg: PReg) -> bool {
+    if !preg.is_valid() { return false }
+    let ci = preg.class().index()
+    for p in env.non_preferred_regs_by_class[ci] {
+        if p == preg { return true }
+    }
+    false
+}
+
+/// Returns `true` if `preg` is allocatable (preferred or non-preferred) in `env`.
+pub fn MachineEnv.is_allocatable(env: MachineEnv, preg: PReg) -> bool {
+    if !preg.is_valid() { return false }
+    let ci = preg.class().index()
+    for p in env.preferred_regs_by_class[ci] {
+        if p == preg { return true }
+    }
+    for p in env.non_preferred_regs_by_class[ci] {
+        if p == preg { return true }
+    }
+    false
+}
+
+/// Returns `true` if `slot` is reserved as a fixed stack slot in `env`.
+pub fn MachineEnv.is_fixed_stack_slot(env: MachineEnv, slot: SpillSlot) -> bool {
+    for s in env.fixed_stack_slots {
+        if s == slot { return true }
+    }
+    false
+}
+
+/// Returns the total number of allocatable registers (preferred + non-preferred) for `class`.
+pub fn MachineEnv.allocatable_count(env: MachineEnv, class: RegClass) -> u64 {
+    let ci = class.index()
+    env.preferred_regs_by_class[ci].len() + env.non_preferred_regs_by_class[ci].len()
+}
+
+/// Recoverable register allocation and verification errors.
+@derive(Eq, Show)
+pub enum RegAllocError {
+    TooManyLiveRegs,
+    InvalidInput(str),
+    CheckerError(str),
+}
+
+/// Register allocation algorithm selector.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Algorithm {
+    Ion,
+    FastAlloc,
+}
+
+/// Per-call configuration options for `run`.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub algorithm: Algorithm = .Ion
+    pub verbose_log: bool = false
+    pub validate: bool = false
+}
+
+/// Returns default options (`Algorithm.Ion`, validation disabled).
+@inline
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+/// Returns options selecting `Algorithm.Ion`.
+@inline
+pub fn Options.ion() -> Options {
+    Options { algorithm: .Ion }
+}
+
+/// Returns options selecting `Algorithm.FastAlloc`.
+@inline
+pub fn Options.fastalloc() -> Options {
+    Options { algorithm: .FastAlloc }
+}

@@ -1,0 +1,9 @@
+/// `branelift-regalloc`: SSA register allocator (Ion backtracking + FastAlloc + move resolver + checker) for Branelift.
+/// Pure Blood: no capabilities, no FFI.
+Package {
+    name: "branelift_regalloc"
+    version: "0.1.0"
+    src: "."
+    deps: [Dep { name: "branelift_entity" }]
+    caps: []
+}

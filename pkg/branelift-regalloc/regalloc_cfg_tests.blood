@@ -1,0 +1,567 @@
+/// CFG integration tests: loops with backedges & SSA block parameters, swap-in-loop cycles,
+/// diamond CFGs, mixed Int/Float/Vector register classes, and spill-slot coalescing.
+namespace branelift_regalloc
+
+test "accumulator loop with backedge extends loop-invariant live range across body" {
+    // Only 3 Int regs: loop-invariant `limit` + block params `acc` and `i` + temp `next_acc`.
+    let env = MachineEnv.new()
+    env.preferred_regs_by_class[0u64] = [
+        PReg.new(0u8, .Int),
+        PReg.new(1u8, .Int),
+        PReg.new(2u8, .Int),
+    ]
+
+    // b0: define init_acc(0), init_i(1), limit(2); jmp b1(init_acc, init_i)
+    // b1(acc=3, i=4): cond(5) = cmp(i, limit); br cond ? b2 : b3
+    // b2: next_acc(6) = add(acc, i); next_i(7) = add(i, limit); jmp b1(next_acc, next_i)
+    // b3: out(8) = add(acc, limit); ret out
+    let init_acc = VReg.new(0u32, .Int)
+    let init_i = VReg.new(1u32, .Int)
+    let limit = VReg.new(2u32, .Int)
+    let acc = VReg.new(3u32, .Int)
+    let i_var = VReg.new(4u32, .Int)
+    let cond = VReg.new(5u32, .Int)
+    let next_acc = VReg.new(6u32, .Int)
+    let next_i = VReg.new(7u32, .Int)
+    let out_v = VReg.new(8u32, .Int)
+
+    let insts: Vec<RegAllocInst> = [
+        // b0: 0..4
+        RegAllocInst.new([Operand.reg_def(init_acc)]),
+        RegAllocInst.new([Operand.reg_def(init_i)]),
+        RegAllocInst.new([Operand.reg_def(limit)]),
+        RegAllocInst.branch([]),
+        // b1: 4..6
+        RegAllocInst.new([Operand.reg_use(i_var), Operand.reg_use(limit), Operand.reg_def(cond)]),
+        RegAllocInst.branch([Operand.reg_use(cond)]),
+        // b2: 6..9
+        RegAllocInst.new([Operand.reg_use(acc), Operand.reg_use(i_var), Operand.reg_def(next_acc)]),
+        RegAllocInst.new([Operand.reg_use(i_var), Operand.reg_use(limit), Operand.reg_def(next_i)]),
+        RegAllocInst.branch([]),
+        // b3: 9..11
+        RegAllocInst.new([Operand.reg_use(acc), Operand.reg_use(limit), Operand.reg_def(out_v)]),
+        RegAllocInst.ret([Operand.reg_use(out_v)]),
+    ]
+    let blocks: Vec<RegAllocBlock> = [
+        RegAllocBlock {
+            inst_start: 0u32,
+            inst_end: 4u32,
+            succs: [1u32],
+            preds: [],
+            block_params_in: [],
+            branch_args: [[init_acc, init_i]],
+        },
+        RegAllocBlock {
+            inst_start: 4u32,
+            inst_end: 6u32,
+            succs: [2u32, 3u32],
+            preds: [0u32, 2u32],
+            block_params_in: [acc, i_var],
+            branch_args: [[], []],
+        },
+        RegAllocBlock {
+            inst_start: 6u32,
+            inst_end: 9u32,
+            succs: [1u32],
+            preds: [1u32],
+            block_params_in: [],
+            branch_args: [[next_acc, next_i]],
+        },
+        RegAllocBlock {
+            inst_start: 9u32,
+            inst_end: 11u32,
+            succs: [],
+            preds: [1u32],
+            block_params_in: [],
+            branch_args: [],
+        },
+    ]
+    let func = RegAllocFunction {
+        blocks: move blocks,
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 9u32,
+        vreg_classes: Vec.filled<RegClass>(9u64, .Int),
+    }
+
+    // Verify liveness explicitly sees `limit` live-in and live-out of loop blocks b1 and b2!
+    let liv = compute_liveness(func)
+    assert liv.live_in[1u64].contains(limit)
+    assert liv.live_out[1u64].contains(limit)
+    assert liv.live_in[2u64].contains(limit)
+    assert liv.live_out[2u64].contains(limit)
+    assert liv.block_loop_depth[1u64] >= 1u32
+    assert liv.block_loop_depth[2u64] >= 1u32
+
+    let ion_out = run(func, env, Options { algorithm: .Ion, verbose_log: false, validate: true })?
+    verify(func, env, ion_out)?
+    let fast_out = run(func, env, Options { algorithm: .FastAlloc, verbose_log: false, validate: true })?
+    verify(func, env, fast_out)?
+}
+
+test "swap-in-loop block1(a, b) -> jump block1(b, a) verified with and without scratch reg" {
+    // Test with ONLY 2 Int registers (forces pure 2-cycle swap on the backedge!)
+    let env_no_scratch = MachineEnv.new()
+    env_no_scratch.preferred_regs_by_class[0u64] = [PReg.new(0u8, .Int), PReg.new(1u8, .Int)]
+
+    let env_with_scratch = MachineEnv.new()
+    env_with_scratch.preferred_regs_by_class[0u64] = [PReg.new(0u8, .Int), PReg.new(1u8, .Int)]
+    env_with_scratch.scratch_by_class[0u64] = .Some(PReg.new(2u8, .Int))
+
+    // b0: define x(0), y(1); jmp b1(x, y)
+    // b1(a=2, b=3): cond(4) = test(a); br cond ? b2 : b3
+    // b2: jmp b1(b, a)  <-- exact swap cycle!
+    // b3: res(5) = sub(a, b); ret res
+    let vx = VReg.new(0u32, .Int)
+    let vy = VReg.new(1u32, .Int)
+    let va = VReg.new(2u32, .Int)
+    let vb = VReg.new(3u32, .Int)
+    let vc = VReg.new(4u32, .Int)
+    let vr = VReg.new(5u32, .Int)
+
+    let insts: Vec<RegAllocInst> = [
+        // b0: 0..3
+        RegAllocInst.new([Operand.reg_def(vx)]),
+        RegAllocInst.new([Operand.reg_def(vy)]),
+        RegAllocInst.branch([]),
+        // b1: 3..5
+        RegAllocInst.new([Operand.reg_use(va), Operand.reg_def(vc)]),
+        RegAllocInst.branch([Operand.reg_use(vc)]),
+        // b2: 5..6
+        RegAllocInst.branch([]),
+        // b3: 6..8
+        RegAllocInst.new([Operand.reg_use(va), Operand.reg_use(vb), Operand.reg_def(vr)]),
+        RegAllocInst.ret([Operand.reg_use(vr)]),
+    ]
+    let blocks: Vec<RegAllocBlock> = [
+        RegAllocBlock {
+            inst_start: 0u32,
+            inst_end: 3u32,
+            succs: [1u32],
+            preds: [],
+            block_params_in: [],
+            branch_args: [[vx, vy]],
+        },
+        RegAllocBlock {
+            inst_start: 3u32,
+            inst_end: 5u32,
+            succs: [2u32, 3u32],
+            preds: [0u32, 2u32],
+            block_params_in: [va, vb],
+            branch_args: [[], []],
+        },
+        RegAllocBlock {
+            inst_start: 5u32,
+            inst_end: 6u32,
+            succs: [1u32],
+            preds: [1u32],
+            block_params_in: [],
+            branch_args: [[vb, va]],
+        },
+        RegAllocBlock {
+            inst_start: 6u32,
+            inst_end: 8u32,
+            succs: [],
+            preds: [1u32],
+            block_params_in: [],
+            branch_args: [],
+        },
+    ]
+    let func = RegAllocFunction {
+        blocks: move blocks,
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 6u32,
+        vreg_classes: Vec.filled<RegClass>(6u64, .Int),
+    }
+
+    let out1 = run(func, env_no_scratch, Options { algorithm: .Ion, verbose_log: false, validate: true })?
+    verify(func, env_no_scratch, out1)?
+    let out2 = run(func, env_no_scratch, Options { algorithm: .FastAlloc, verbose_log: false, validate: true })?
+    verify(func, env_no_scratch, out2)?
+    let out3 = run(func, env_with_scratch, Options { algorithm: .Ion, verbose_log: false, validate: true })?
+    verify(func, env_with_scratch, out3)?
+    let out4 = run(func, env_with_scratch, Options { algorithm: .FastAlloc, verbose_log: false, validate: true })?
+    verify(func, env_with_scratch, out4)?
+}
+
+test "diamond CFG merges if/else branches into block parameters with live-through value" {
+    let env = MachineEnv.new()
+    env.preferred_regs_by_class[0u64] = [
+        PReg.new(0u8, .Int),
+        PReg.new(1u8, .Int),
+        PReg.new(2u8, .Int),
+    ]
+
+    // b0: define shared(0), cond(1); br cond ? b1 : b2
+    // b1: t1(2) = op(shared); jmp b3(t1, shared)
+    // b2: t2(3) = op(shared); t3(4) = op(t2); jmp b3(t2, t3)
+    // b3(p0=5, p1=6): sum(7) = add(p0, p1); fin(8) = add(sum, shared); ret fin
+    let shared = VReg.new(0u32, .Int)
+    let cond = VReg.new(1u32, .Int)
+    let t1 = VReg.new(2u32, .Int)
+    let t2 = VReg.new(3u32, .Int)
+    let t3 = VReg.new(4u32, .Int)
+    let p0 = VReg.new(5u32, .Int)
+    let p1 = VReg.new(6u32, .Int)
+    let sum = VReg.new(7u32, .Int)
+    let fin = VReg.new(8u32, .Int)
+
+    let insts: Vec<RegAllocInst> = [
+        // b0: 0..3
+        RegAllocInst.new([Operand.reg_def(shared)]),
+        RegAllocInst.new([Operand.reg_def(cond)]),
+        RegAllocInst.branch([Operand.reg_use(cond)]),
+        // b1: 3..5
+        RegAllocInst.new([Operand.reg_use(shared), Operand.reg_def(t1)]),
+        RegAllocInst.branch([]),
+        // b2: 5..8
+        RegAllocInst.new([Operand.reg_use(shared), Operand.reg_def(t2)]),
+        RegAllocInst.new([Operand.reg_use(t2), Operand.reg_def(t3)]),
+        RegAllocInst.branch([]),
+        // b3: 8..11
+        RegAllocInst.new([Operand.reg_use(p0), Operand.reg_use(p1), Operand.reg_def(sum)]),
+        RegAllocInst.new([Operand.reg_use(sum), Operand.reg_use(shared), Operand.reg_def(fin)]),
+        RegAllocInst.ret([Operand.reg_use(fin)]),
+    ]
+    let blocks: Vec<RegAllocBlock> = [
+        RegAllocBlock {
+            inst_start: 0u32,
+            inst_end: 3u32,
+            succs: [1u32, 2u32],
+            preds: [],
+            block_params_in: [],
+            branch_args: [[], []],
+        },
+        RegAllocBlock {
+            inst_start: 3u32,
+            inst_end: 5u32,
+            succs: [3u32],
+            preds: [0u32],
+            block_params_in: [],
+            branch_args: [[t1, shared]],
+        },
+        RegAllocBlock {
+            inst_start: 5u32,
+            inst_end: 8u32,
+            succs: [3u32],
+            preds: [0u32],
+            block_params_in: [],
+            branch_args: [[t2, t3]],
+        },
+        RegAllocBlock {
+            inst_start: 8u32,
+            inst_end: 11u32,
+            succs: [],
+            preds: [1u32, 2u32],
+            block_params_in: [p0, p1],
+            branch_args: [],
+        },
+    ]
+    let func = RegAllocFunction {
+        blocks: move blocks,
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 9u32,
+        vreg_classes: Vec.filled<RegClass>(9u64, .Int),
+    }
+
+    let ion_out = run(func, env, Options { algorithm: .Ion, verbose_log: false, validate: true })?
+    verify(func, env, ion_out)?
+    let fast_out = run(func, env, Options { algorithm: .FastAlloc, verbose_log: false, validate: true })?
+    verify(func, env, fast_out)?
+}
+
+test "mixed Int, Float, and Vector classes with cross-class ops, spills, and loop params" {
+    let env = MachineEnv.new()
+    env.preferred_regs_by_class[0u64] = [PReg.new(0u8, .Int), PReg.new(1u8, .Int)]
+    env.preferred_regs_by_class[1u64] = [PReg.new(0u8, .Float), PReg.new(1u8, .Float)]
+    env.preferred_regs_by_class[2u64] = [PReg.new(0u8, .Vector)]
+    env.scratch_by_class[1u64] = .Some(PReg.new(2u8, .Float))
+
+    let i0 = VReg.new(0u32, .Int)
+    let i1 = VReg.new(1u32, .Int)
+    let i2 = VReg.new(2u32, .Int)
+    let f0 = VReg.new(3u32, .Float)
+    let f1 = VReg.new(4u32, .Float)
+    let f2 = VReg.new(5u32, .Float)
+    let vec0 = VReg.new(6u32, .Vector)
+    let p_i = VReg.new(7u32, .Int)
+    let p_f = VReg.new(8u32, .Float)
+    let n_i = VReg.new(9u32, .Int)
+    let n_f = VReg.new(10u32, .Float)
+    let cond = VReg.new(11u32, .Int)
+    let out_f = VReg.new(12u32, .Float)
+
+    let classes: Vec<RegClass> = [
+        .Int, .Int, .Int,
+        .Float, .Float, .Float,
+        .Vector,
+        .Int, .Float,
+        .Int, .Float,
+        .Int, .Float,
+    ]
+
+    let insts: Vec<RegAllocInst> = [
+        // b0: 0..8
+        RegAllocInst.new([Operand.reg_def(i0)]),
+        RegAllocInst.new([Operand.reg_def(i1)]),
+        RegAllocInst.new([Operand.reg_def(i2)]),
+        // cvtsi2sd: Int Use -> Float Def
+        RegAllocInst.new([Operand.reg_use(i0), Operand.reg_def(f0)]),
+        RegAllocInst.new([Operand.reg_use(i1), Operand.reg_def(f1)]),
+        RegAllocInst.new([Operand.reg_use(i2), Operand.reg_def(f2)]),
+        RegAllocInst.new([Operand.reg_def(vec0)]),
+        RegAllocInst.branch([]),
+        // b1(p_i, p_f): 8..10
+        RegAllocInst.new([Operand.reg_use(p_i), Operand.reg_use(i2), Operand.reg_def(cond)]),
+        RegAllocInst.branch([Operand.reg_use(cond)]),
+        // b2: 10..13
+        RegAllocInst.new([Operand.reg_use(p_i), Operand.reg_use(i1), Operand.reg_def(n_i)]),
+        RegAllocInst.new([Operand.reg_use(p_f), Operand.reg_use(f1), Operand.reg_use(f2), Operand.reg_def(n_f)]),
+        RegAllocInst.branch([]),
+        // b3: 13..15
+        RegAllocInst.new([Operand.reg_use(p_f), Operand.reg_use(vec0), Operand.reg_use(f0), Operand.reg_def(out_f)]),
+        RegAllocInst.ret([Operand.reg_fixed_use(out_f, PReg.new(0u8, .Float))]),
+    ]
+    let blocks: Vec<RegAllocBlock> = [
+        RegAllocBlock {
+            inst_start: 0u32,
+            inst_end: 8u32,
+            succs: [1u32],
+            preds: [],
+            block_params_in: [],
+            branch_args: [[i0, f0]],
+        },
+        RegAllocBlock {
+            inst_start: 8u32,
+            inst_end: 10u32,
+            succs: [2u32, 3u32],
+            preds: [0u32, 2u32],
+            block_params_in: [p_i, p_f],
+            branch_args: [[], []],
+        },
+        RegAllocBlock {
+            inst_start: 10u32,
+            inst_end: 13u32,
+            succs: [1u32],
+            preds: [1u32],
+            block_params_in: [],
+            branch_args: [[n_i, n_f]],
+        },
+        RegAllocBlock {
+            inst_start: 13u32,
+            inst_end: 15u32,
+            succs: [],
+            preds: [1u32],
+            block_params_in: [],
+            branch_args: [],
+        },
+    ]
+    let func = RegAllocFunction {
+        blocks: move blocks,
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 13u32,
+        vreg_classes: move classes,
+    }
+
+    let ion_out = run(func, env, Options { algorithm: .Ion, verbose_log: false, validate: true })?
+    verify(func, env, ion_out)?
+    // Verify cross-class inst 3 has Int Use and Float Def.
+    let cvt_allocs = ion_out.inst_allocs(3u32)
+    assert cvt_allocs[0u64].as_reg() is .Some(p_in) && p_in.class() == .Int
+    assert cvt_allocs[1u64].as_reg() is .Some(p_out) && p_out.class() == .Float
+    // Verify Vector operand at inst 6 has Vector class.
+    let vec_allocs = ion_out.inst_allocs(6u32)
+    assert vec_allocs[0u64].as_reg() is .Some(p_v) && p_v.class() == .Vector
+
+    let fast_out = run(func, env, Options { algorithm: .FastAlloc, verbose_log: false, validate: true })?
+    verify(func, env, fast_out)?
+}
+
+test "spill-slot coalescing reuses freed spill slots across non-overlapping live ranges" {
+    // 1 Int reg only: sequential spilled ranges should share spill slots rather than growing linearly.
+    let env = MachineEnv.new()
+    env.preferred_regs_by_class[0u64] = [PReg.new(0u8, .Int)]
+
+    let a0 = VReg.new(0u32, .Int)
+    let a1 = VReg.new(1u32, .Int)
+    let b0 = VReg.new(2u32, .Int)
+    let b1 = VReg.new(3u32, .Int)
+    let c0 = VReg.new(4u32, .Int)
+    let c1 = VReg.new(5u32, .Int)
+    let insts: Vec<RegAllocInst> = [
+        RegAllocInst.new([Operand.reg_def(a0)]),
+        RegAllocInst.new([Operand.reg_def(a1)]),
+        RegAllocInst.new([Operand.any_use(a0), Operand.any_use(a1), Operand.reg_def(b0)]),
+        RegAllocInst.new([Operand.reg_def(b1)]),
+        RegAllocInst.new([Operand.any_use(b0), Operand.any_use(b1), Operand.reg_def(c0)]),
+        RegAllocInst.new([Operand.reg_def(c1)]),
+        RegAllocInst.ret([Operand.any_use(c0), Operand.any_use(c1)]),
+    ]
+    let func = RegAllocFunction {
+        blocks: [RegAllocBlock {
+            inst_start: 0u32,
+            inst_end: insts.len().to_u32(),
+            succs: [],
+            preds: [],
+            block_params_in: [],
+            branch_args: [],
+        }],
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 6u32,
+        vreg_classes: Vec.filled<RegClass>(6u64, .Int),
+    }
+
+    let out = run(func, env, Options { algorithm: .Ion, verbose_log: false, validate: true })?
+    verify(func, env, out)?
+    // Only 2 values are live at once (1 in reg, 1 spilled), so coalescing keeps spillslots <= 2.
+    assert out.num_spillslots <= 2u32
+}
+
+test "critical edge with non-empty block parameter moves returns InvalidInput" {
+    let env = MachineEnv.new()
+    env.preferred_regs_by_class[0u64] = [PReg.new(0u8, .Int), PReg.new(1u8, .Int)]
+
+    // b0 -> b1(a, b)
+    // b1(a, b): cond = test(a); br cond ? b1(b, a) : b2  <-- critical backedge b1 -> b1!
+    let x = VReg.new(0u32, .Int)
+    let y = VReg.new(1u32, .Int)
+    let a = VReg.new(2u32, .Int)
+    let b = VReg.new(3u32, .Int)
+    let c = VReg.new(4u32, .Int)
+    let func = RegAllocFunction {
+        blocks: [
+            RegAllocBlock {
+                inst_start: 0u32,
+                inst_end: 3u32,
+                succs: [1u32],
+                preds: [],
+                block_params_in: [],
+                branch_args: [[x, y]],
+            },
+            RegAllocBlock {
+                inst_start: 3u32,
+                inst_end: 5u32,
+                succs: [1u32, 2u32],
+                preds: [0u32, 1u32],
+                block_params_in: [a, b],
+                branch_args: [[b, a], []],
+            },
+            RegAllocBlock {
+                inst_start: 5u32,
+                inst_end: 6u32,
+                succs: [],
+                preds: [1u32],
+                block_params_in: [],
+                branch_args: [],
+            },
+        ],
+        insts: [
+            RegAllocInst.new([Operand.reg_def(x)]),
+            RegAllocInst.new([Operand.reg_def(y)]),
+            RegAllocInst.branch([]),
+            RegAllocInst.new([Operand.reg_use(a), Operand.reg_def(c)]),
+            RegAllocInst.branch([Operand.reg_use(c)]),
+            RegAllocInst.ret([Operand.reg_use(a), Operand.reg_use(b)]),
+        ],
+        entry_block: 0u32,
+        num_vregs: 5u32,
+        vreg_classes: Vec.filled<RegClass>(5u64, .Int),
+    }
+
+    let rejected = try {
+        let _ = run(func, env, Options.default())?
+        false
+    } catch {
+        RegAllocError.InvalidInput(_) => true
+        _ => ?
+    }
+    assert rejected
+}
+
+test "loop with unmoved block param plus 2-cycle swap preserves unmoved param register" {
+    // 3 Int regs and 3 block params (keep, a, b) -> jump header(keep, b, a):
+    // `keep` is unmoved (from == to) while `a <-> b` swaps; `keep`'s reg must NEVER be clobbered!
+    let env = MachineEnv.new()
+    env.preferred_regs_by_class[0u64] = [
+        PReg.new(0u8, .Int),
+        PReg.new(1u8, .Int),
+        PReg.new(2u8, .Int),
+    ]
+
+    let init_k = VReg.new(0u32, .Int)
+    let init_a = VReg.new(1u32, .Int)
+    let init_b = VReg.new(2u32, .Int)
+    let p_k = VReg.new(3u32, .Int)
+    let p_a = VReg.new(4u32, .Int)
+    let p_b = VReg.new(5u32, .Int)
+    let cond = VReg.new(6u32, .Int)
+    let sum1 = VReg.new(7u32, .Int)
+    let out_v = VReg.new(8u32, .Int)
+
+    let insts: Vec<RegAllocInst> = [
+        // b0: 0..4
+        RegAllocInst.new([Operand.reg_def(init_k)]),
+        RegAllocInst.new([Operand.reg_def(init_a)]),
+        RegAllocInst.new([Operand.reg_def(init_b)]),
+        RegAllocInst.branch([]),
+        // b1(p_k, p_a, p_b): 4..6
+        RegAllocInst.new([Operand.reg_use(p_a), Operand.reg_def(cond)]),
+        RegAllocInst.branch([Operand.reg_use(cond)]),
+        // b2: 6..7 -> jmp b1(p_k, p_b, p_a)
+        RegAllocInst.branch([]),
+        // b3: 7..10
+        RegAllocInst.new([Operand.reg_use(p_k), Operand.reg_use(p_a), Operand.reg_def(sum1)]),
+        RegAllocInst.new([Operand.reg_use(sum1), Operand.reg_use(p_b), Operand.reg_def(out_v)]),
+        RegAllocInst.ret([Operand.reg_use(out_v)]),
+    ]
+    let blocks: Vec<RegAllocBlock> = [
+        RegAllocBlock {
+            inst_start: 0u32,
+            inst_end: 4u32,
+            succs: [1u32],
+            preds: [],
+            block_params_in: [],
+            branch_args: [[init_k, init_a, init_b]],
+        },
+        RegAllocBlock {
+            inst_start: 4u32,
+            inst_end: 6u32,
+            succs: [2u32, 3u32],
+            preds: [0u32, 2u32],
+            block_params_in: [p_k, p_a, p_b],
+            branch_args: [[], []],
+        },
+        RegAllocBlock {
+            inst_start: 6u32,
+            inst_end: 7u32,
+            succs: [1u32],
+            preds: [1u32],
+            block_params_in: [],
+            branch_args: [[p_k, p_b, p_a]],
+        },
+        RegAllocBlock {
+            inst_start: 7u32,
+            inst_end: 10u32,
+            succs: [],
+            preds: [1u32],
+            block_params_in: [],
+            branch_args: [],
+        },
+    ]
+    let func = RegAllocFunction {
+        blocks: move blocks,
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 9u32,
+        vreg_classes: Vec.filled<RegClass>(9u64, .Int),
+    }
+
+    let ion_out = run(func, env, Options { algorithm: .Ion, verbose_log: false, validate: true })?
+    verify(func, env, ion_out)?
+    let fast_out = run(func, env, Options { algorithm: .FastAlloc, verbose_log: false, validate: true })?
+    verify(func, env, fast_out)?
+}

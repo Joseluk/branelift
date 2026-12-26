@@ -1,0 +1,501 @@
+/// Exact SSA backward dataflow liveness analysis, per-VReg live intervals with loop-weighted
+/// spill costs, and per-PReg clobber and fixed-constraint interference tracking.
+namespace branelift_regalloc
+
+/// Inclusive `[start, end]` program-point live range (`start <= end`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LiveRange {
+    pub start: ProgPoint
+    pub end: ProgPoint
+}
+
+/// Returns `true` if inclusive ranges `a` and `b` share at least one program point.
+@inline
+pub fn LiveRange.overlaps(a: LiveRange, b: LiveRange) -> bool {
+    a.start.to_index() <= b.end.to_index() && b.start.to_index() <= a.end.to_index()
+}
+
+/// Returns `true` if `r` contains program point `pp`.
+@inline
+pub fn LiveRange.contains(r: LiveRange, pp: ProgPoint) -> bool {
+    let idx = pp.to_index()
+    r.start.to_index() <= idx && idx <= r.end.to_index()
+}
+
+/// A fixed-register constraint pinning `vreg` to a specific `PReg` at `pp`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct FixedConstraint {
+    pub pp: ProgPoint
+    pub vreg: VReg
+}
+
+/// Interference table for a single physical register: instruction indices where it is clobbered
+/// (between `Before(inst)` and `After(inst)`) and exact points where it is pinned by `FixedReg`.
+pub struct PRegInterference {
+    pub clobber_insts: Vec<u32>
+    pub fixed_constraints: Vec<FixedConstraint>
+}
+
+/// Complete live interval for a single virtual register, composed of sorted disjoint `LiveRange`s
+/// plus allocation hints and spill cost.
+pub struct LiveInterval {
+    pub vreg: VReg
+    pub start: ProgPoint
+    pub end: ProgPoint
+    pub ranges: Vec<LiveRange>
+    pub spill_weight: u64
+    pub fixed_hint: Option<PReg>
+    pub reuse_partner: Option<VReg>
+    pub copy_hints: Vec<VReg>
+    pub uses_in_reg: u32
+}
+
+/// Returns `true` if `a` and `b` have no live range points in common (`false` if empty).
+pub fn LiveInterval.overlaps(a: LiveInterval, b: LiveInterval) -> bool {
+    if a.ranges.is_empty() || b.ranges.is_empty() { return false }
+    if a.end.to_index() < b.start.to_index() || b.end.to_index() < a.start.to_index() {
+        return false
+    }
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while ia < a.ranges.len() && ib < b.ranges.len() {
+        let ra = a.ranges[ia]
+        let rb = b.ranges[ib]
+        if ra.overlaps(rb) { return true }
+        if ra.end.to_index() < rb.start.to_index() {
+            ia += 1u64
+        } else {
+            ib += 1u64
+        }
+    }
+    false
+}
+
+/// Full liveness analysis results for a `RegAllocFunction`.
+pub struct LivenessInfo {
+    pub live_in: Vec<branelift_entity.EntitySet<VReg>>
+    pub live_out: Vec<branelift_entity.EntitySet<VReg>>
+    pub intervals: Vec<LiveInterval>
+    pub preg_interference: Vec<PRegInterference>
+    pub block_loop_depth: Vec<u32>
+}
+
+/// Returns `true` if physical register `preg` has a clobber or foreign `FixedReg` conflict with
+/// `interval`.
+pub fn LivenessInfo.preg_conflicts(
+    info: LivenessInfo,
+    preg: PReg,
+    interval: LiveInterval,
+) -> bool {
+    if interval.ranges.is_empty() { return false }
+    let pi = info.preg_interference[preg.index()]
+    for ci in pi.clobber_insts {
+        let bef = ProgPoint.before(ci).to_index()
+        let aft = ProgPoint.after(ci).to_index()
+        for r in interval.ranges {
+            if r.start.to_index() <= bef && r.end.to_index() >= aft {
+                return true
+            }
+        }
+    }
+    for fc in pi.fixed_constraints {
+        if fc.vreg == interval.vreg { continue }
+        for r in interval.ranges {
+            if r.contains(fc.pp) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Computes exact loop depths, backward SSA dataflow `live_in`/`live_out`, per-VReg live
+/// intervals, spill weights, coalescing hints, and per-PReg interference intervals.
+pub fn compute_liveness(func: RegAllocFunction) -> LivenessInfo {
+    let num_blocks = func.blocks.len()
+    let num_vregs = func.num_vregs.to_u64()
+    let block_loop_depth = compute_loop_depths(func)
+
+    // 1. Precompute per-block use/def sets for SSA backward dataflow.
+    //    live_in[b] holds vregs live-through into b (excluding b.block_params_in).
+    //    live_out[b] holds union over succs of (live_in[succ] U branch_args[b -> succ]).
+    let use_sets: Vec<branelift_entity.EntitySet<VReg>> = Vec.with_capacity<branelift_entity.EntitySet<VReg>>(num_blocks)
+    let def_sets: Vec<branelift_entity.EntitySet<VReg>> = Vec.with_capacity<branelift_entity.EntitySet<VReg>>(num_blocks)
+    let live_in: Vec<branelift_entity.EntitySet<VReg>> = Vec.with_capacity<branelift_entity.EntitySet<VReg>>(num_blocks)
+    let live_out: Vec<branelift_entity.EntitySet<VReg>> = Vec.with_capacity<branelift_entity.EntitySet<VReg>>(num_blocks)
+
+    for b_idx in 0u64..num_blocks {
+        let blk = func.blocks[b_idx]
+        let u_set = branelift_entity.EntitySet.with_capacity<VReg>(num_vregs)
+        let d_set = branelift_entity.EntitySet.with_capacity<VReg>(num_vregs)
+        for p in blk.block_params_in {
+            d_set.insert(p)
+        }
+        for i in blk.inst_start.to_u64()..blk.inst_end.to_u64() {
+            let inst = func.insts[i]
+            for op in inst.operands {
+                if op.kind is .Use {
+                    if !d_set.contains(op.vreg) {
+                        u_set.insert(op.vreg)
+                    }
+                }
+            }
+            for op in inst.operands {
+                if op.kind is .Def {
+                    d_set.insert(op.vreg)
+                }
+            }
+        }
+        use_sets.push(move u_set)
+        def_sets.push(move d_set)
+        live_in.push(branelift_entity.EntitySet.with_capacity<VReg>(num_vregs))
+        live_out.push(branelift_entity.EntitySet.with_capacity<VReg>(num_vregs))
+    }
+
+    // 2. Iterative backward fixed-point dataflow.
+    let changed = true
+    while changed {
+        changed = false
+        let rev: u64 = num_blocks
+        while rev > 0u64 {
+            rev -= 1u64
+            let blk = func.blocks[rev]
+            let new_out = branelift_entity.EntitySet.with_capacity<VReg>(num_vregs)
+            for s_pos in 0u64..blk.succs.len() {
+                let succ_id = blk.succs[s_pos].to_u64()
+                for vi in 0u64..num_vregs {
+                    let v = VReg.new(vi.to_u32(), func.vreg_classes[vi])
+                    if live_in[succ_id].contains(v) {
+                        new_out.insert(v)
+                    }
+                }
+                for arg in blk.branch_args[s_pos] {
+                    new_out.insert(arg)
+                }
+            }
+
+            let new_in = branelift_entity.EntitySet.with_capacity<VReg>(num_vregs)
+            for vi in 0u64..num_vregs {
+                let v = VReg.new(vi.to_u32(), func.vreg_classes[vi])
+                if use_sets[rev].contains(v) || (new_out.contains(v) && !def_sets[rev].contains(v)) {
+                    new_in.insert(v)
+                }
+            }
+
+            if new_out != live_out[rev] {
+                live_out.items.set(rev, move new_out)
+                changed = true
+            }
+            if new_in != live_in[rev] {
+                live_in.items.set(rev, move new_in)
+                changed = true
+            }
+        }
+    }
+
+    // 3. Initialize per-VReg intervals and per-PReg interference tables.
+    let intervals: Vec<LiveInterval> = Vec.with_capacity<LiveInterval>(num_vregs)
+    let raw_weight: Vec<u64> = Vec.filled<u64>(num_vregs, 0u64)
+    for vi in 0u64..num_vregs {
+        intervals.push(LiveInterval {
+            vreg: VReg.new(vi.to_u32(), func.vreg_classes[vi]),
+            start: ProgPoint.before(0u32),
+            end: ProgPoint.before(0u32),
+            ranges: Vec.new<LiveRange>(),
+            spill_weight: 0u64,
+            fixed_hint: .None,
+            reuse_partner: .None,
+            copy_hints: Vec.new<VReg>(),
+            uses_in_reg: 0u32,
+        })
+    }
+
+    let preg_interference: Vec<PRegInterference> = Vec.with_capacity<PRegInterference>(MAX_PREGS)
+    for _ in 0u64..MAX_PREGS {
+        preg_interference.push(PRegInterference {
+            clobber_insts: Vec.new<u32>(),
+            fixed_constraints: Vec.new<FixedConstraint>(),
+        })
+    }
+
+    // 4. Walk every block backward to build exact live ranges, hints, and interference.
+    for b_idx in 0u64..num_blocks {
+        let blk = func.blocks[b_idx]
+        let weight_step = loop_weight(block_loop_depth[b_idx])
+        let b_start = ProgPoint.before(blk.inst_start)
+        let b_end = ProgPoint.after(blk.inst_end - 1u32)
+
+        // Track current live end point inside this block for each vreg.
+        let end_in_blk: Vec<Option<ProgPoint>> = Vec.filled<Option<ProgPoint>>(num_vregs, .None)
+        for vi in 0u64..num_vregs {
+            let v = VReg.new(vi.to_u32(), func.vreg_classes[vi])
+            if live_out[b_idx].contains(v) {
+                end_in_blk.items.set(vi, .Some(b_end))
+            }
+        }
+
+        // Record block-param <-> branch-arg coalescing hints and branch-arg weight.
+        for s_pos in 0u64..blk.succs.len() {
+            let succ_blk = func.blocks[blk.succs[s_pos].to_u64()]
+            for k in 0u64..blk.branch_args[s_pos].len() {
+                let arg = blk.branch_args[s_pos][k]
+                let param = succ_blk.block_params_in[k]
+                if arg != param {
+                    push_unique_vreg(mut intervals[param.vreg().to_u64()].copy_hints, arg)
+                    push_unique_vreg(mut intervals[arg.vreg().to_u64()].copy_hints, param)
+                }
+                let ai = arg.vreg().to_u64()
+                raw_weight.items.set(ai, raw_weight[ai] + weight_step)
+            }
+        }
+
+        // Backward walk through block instructions.
+        let i_u64 = blk.inst_end.to_u64()
+        while i_u64 > blk.inst_start.to_u64() {
+            i_u64 -= 1u64
+            let inst_id = i_u64.to_u32()
+            let inst = func.insts[i_u64]
+
+            // Record clobbers on this instruction.
+            for c in inst.clobbers {
+                preg_interference[c.index()].clobber_insts.push(inst_id)
+            }
+
+            // Snapshot which vregs are live strictly AFTER this instruction (before processing ops).
+            // First handle Defs (Late and Early).
+            for op in inst.operands {
+                if !(op.kind is .Def) { continue }
+                let vi = op.vreg.vreg().to_u64()
+                let def_pp = match op.pos {
+                    .Early => ProgPoint.before(inst_id)
+                    .Late => ProgPoint.after(inst_id)
+                }
+
+                // For Reuse(k): if the reused input is still live after this inst, pull def_pp
+                // to Before(inst_id) so the def does not collide with Early uses when copied.
+                let eff_start = def_pp
+                match op.constraint {
+                    .Reuse(k) => {
+                        let in_vreg = inst.operands[k.to_u64()].vreg
+                        let in_live_after = end_in_blk[in_vreg.vreg().to_u64()].is_some()
+                        if in_live_after {
+                            eff_start = ProgPoint.before(inst_id)
+                        } else {
+                            intervals[vi].reuse_partner = .Some(in_vreg)
+                            push_unique_vreg(mut intervals[in_vreg.vreg().to_u64()].copy_hints, op.vreg)
+                        }
+                        intervals[vi].uses_in_reg += 1u32
+                    }
+                    .FixedReg(p) => {
+                        preg_interference[p.index()].fixed_constraints.push(FixedConstraint {
+                            pp: def_pp,
+                            vreg: op.vreg,
+                        })
+                        if intervals[vi].fixed_hint.is_none() {
+                            intervals[vi].fixed_hint = .Some(p)
+                        }
+                        intervals[vi].uses_in_reg += 1u32
+                    }
+                    .Reg => {
+                        intervals[vi].uses_in_reg += 1u32
+                    }
+                    .Any | .Stack => {}
+                }
+
+                let rng_end = match end_in_blk[vi] {
+                    .Some(ep) => if ep.to_index() >= eff_start.to_index() { ep } else { eff_start }
+                    .None => eff_start
+                }
+                intervals[vi].ranges.push(LiveRange { start: eff_start, end: rng_end })
+                end_in_blk.items.set(vi, .None)
+                raw_weight.items.set(vi, raw_weight[vi] + weight_step)
+            }
+
+            // Now handle Uses (Early and Late).
+            for op in inst.operands {
+                if !(op.kind is .Use) { continue }
+                let vi = op.vreg.vreg().to_u64()
+                let use_pp = match op.pos {
+                    .Early => ProgPoint.before(inst_id)
+                    .Late => ProgPoint.after(inst_id)
+                }
+
+                match op.constraint {
+                    .FixedReg(p) => {
+                        preg_interference[p.index()].fixed_constraints.push(FixedConstraint {
+                            pp: use_pp,
+                            vreg: op.vreg,
+                        })
+                        if intervals[vi].fixed_hint.is_none() {
+                            intervals[vi].fixed_hint = .Some(p)
+                        }
+                        intervals[vi].uses_in_reg += 1u32
+                    }
+                    .Reg => {
+                        intervals[vi].uses_in_reg += 1u32
+                    }
+                    .Any | .Stack | .Reuse(_) => {}
+                }
+
+                match end_in_blk[vi] {
+                    .None => end_in_blk.items.set(vi, .Some(use_pp))
+                    .Some(ep) => {
+                        if use_pp.to_index() > ep.to_index() {
+                            end_in_blk.items.set(vi, .Some(use_pp))
+                        }
+                    }
+                }
+                raw_weight.items.set(vi, raw_weight[vi] + weight_step)
+            }
+        }
+
+        // Flush ranges live at block entry (live-through values and block params).
+        for vi in 0u64..num_vregs {
+            if end_in_blk[vi] is .Some(ep) {
+                intervals[vi].ranges.push(LiveRange { start: b_start, end: ep })
+            }
+        }
+        for p in blk.block_params_in {
+            let vi = p.vreg().to_u64()
+            if end_in_blk[vi].is_none() {
+                intervals[vi].ranges.push(LiveRange { start: b_start, end: b_start })
+            }
+            raw_weight.items.set(vi, raw_weight[vi] + weight_step)
+        }
+    }
+
+    // 5. Sort & coalesce per-VReg ranges and finalize spill weights.
+    for vi in 0u64..num_vregs {
+        coalesce_ranges(mut intervals[vi].ranges)
+        if !intervals[vi].ranges.is_empty() {
+            let first = intervals[vi].ranges[0u64].start
+            let last = intervals[vi].ranges[intervals[vi].ranges.len() - 1u64].end
+            intervals[vi].start = first
+            intervals[vi].end = last
+
+            let total_len: u64 = 0u64
+            for r in intervals[vi].ranges {
+                total_len += (r.end.to_index() - r.start.to_index()).to_u64() + 1u64
+            }
+            // Scale by 1024 to preserve precision in integer division; boost short/reg-heavy vregs.
+            let reg_bonus: u64 = intervals[vi].uses_in_reg.to_u64() * 64u64
+            let fixed_bonus: u64 = if intervals[vi].fixed_hint.is_some() { 512u64 } else { 0u64 }
+            let numer = raw_weight[vi] * 1024u64 + reg_bonus + fixed_bonus
+            intervals[vi].spill_weight = numer / total_len + 1u64
+        }
+    }
+
+    LivenessInfo {
+        live_in: move live_in,
+        live_out: move live_out,
+        intervals: move intervals,
+        preg_interference: move preg_interference,
+        block_loop_depth: move block_loop_depth,
+    }
+}
+
+/// Computes approximate loop nesting depth for each block via DFS backedge detection and
+/// natural-loop backward reachability.
+priv fn compute_loop_depths(func: RegAllocFunction) -> Vec<u32> {
+    let n = func.blocks.len()
+    let depths: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    // Iterative DFS tracking active ancestor stack to identify backedges (u -> h where h active).
+    let state: Vec<u8> = Vec.filled<u8>(n, 0u8) // 0 = unvisited, 1 = on stack, 2 = done
+    let stack_blk: Vec<u64> = Vec.new<u64>()
+    let stack_edge: Vec<u64> = Vec.new<u64>()
+    let backedges: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+
+    let entry = func.entry_block.to_u64()
+    state.items.set(entry, 1u8)
+    stack_blk.push(entry)
+    stack_edge.push(0u64)
+
+    while !stack_blk.is_empty() {
+        let top = stack_blk.len() - 1u64
+        let u = stack_blk[top]
+        let e = stack_edge[top]
+        if e < func.blocks[u].succs.len() {
+            stack_edge.items.set(top, e + 1u64)
+            let v = func.blocks[u].succs[e].to_u64()
+            if state[v] == 0u8 {
+                state.items.set(v, 1u8)
+                stack_blk.push(v)
+                stack_edge.push(0u64)
+            } else if state[v] == 1u8 {
+                backedges.push((u, v))
+            }
+        } else {
+            state.items.set(u, 2u8)
+            stack_blk.truncate(top)
+            stack_edge.truncate(top)
+        }
+    }
+
+    for be in backedges {
+        let latch = be.0
+        let header = be.1
+        let in_loop: Vec<bool> = Vec.filled<bool>(n, false)
+        in_loop.items.set(header, true)
+        let work: Vec<u64> = Vec.new<u64>()
+        if !in_loop[latch] {
+            in_loop.items.set(latch, true)
+            work.push(latch)
+        }
+        while !work.is_empty() {
+            let last = work.len() - 1u64
+            let cur = work[last]
+            work.truncate(last)
+            for pr in func.blocks[cur].preds {
+                let p = pr.to_u64()
+                if !in_loop[p] {
+                    in_loop.items.set(p, true)
+                    work.push(p)
+                }
+            }
+        }
+        for b in 0u64..n {
+            if in_loop[b] {
+                depths.items.set(b, depths[b] + 1u32)
+            }
+        }
+    }
+    depths
+}
+
+/// Computes `10^min(depth, 5)` loop weighting factor without overflowing.
+priv fn loop_weight(depth: u32) -> u64 {
+    let capped = if depth > 5u32 { 5u32 } else { depth }
+    let w: u64 = 1u64
+    for _ in 0u32..capped {
+        w *= 10u64
+    }
+    w
+}
+
+/// Sorts and merges overlapping or directly adjacent `LiveRange`s in place.
+priv fn coalesce_ranges(mut ranges: Vec<LiveRange>) {
+    if ranges.len() <= 1u64 { return }
+    ranges.sort()
+    let write_idx: u64 = 0u64
+    for read_idx in 1u64..ranges.len() {
+        let cur = ranges[write_idx]
+        let next = ranges[read_idx]
+        if next.start.to_index() <= cur.end.to_index() + 1u32 {
+            if next.end.to_index() > cur.end.to_index() {
+                ranges.items.set(write_idx, LiveRange { start: cur.start, end: next.end })
+            }
+        } else {
+            write_idx += 1u64
+            ranges.items.set(write_idx, next)
+        }
+    }
+    ranges.truncate(write_idx + 1u64)
+}
+
+/// Appends `v` to `xs` if not already present.
+priv fn push_unique_vreg(mut xs: Vec<VReg>, v: VReg) {
+    for x in xs {
+        if x == v { return }
+    }
+    xs.push(v)
+}

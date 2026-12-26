@@ -1,0 +1,473 @@
+/// Symbolic allocation verifier (ported from `regalloc2`'s `checker`): abstractly interprets
+/// the allocated function and its move edits over the CFG to prove every operand, constraint,
+/// clobber, and SSA block-parameter edge preserves exact `VReg` values.
+namespace branelift_regalloc
+
+/// Abstract register-file and stack-slot valuation at a single program point.
+/// Each location tracks the sorted set of symbolic `VReg`s guaranteed to be equal to its value.
+priv struct CheckerState {
+    pub reg_vals: Vec<Vec<VReg>>
+    pub stack_vals: Vec<Vec<VReg>>
+}
+
+/// Creates an empty `CheckerState` with `num_spillslots` stack locations (all holding `{}`).
+priv fn CheckerState.empty(num_spillslots: u32) -> CheckerState {
+    let reg_vals: Vec<Vec<VReg>> = Vec.with_capacity<Vec<VReg>>(MAX_PREGS)
+    for _ in 0u64..MAX_PREGS {
+        reg_vals.push(Vec.new<VReg>())
+    }
+    let ns = num_spillslots.to_u64()
+    let stack_vals: Vec<Vec<VReg>> = Vec.with_capacity<Vec<VReg>>(ns)
+    for _ in 0u64..ns {
+        stack_vals.push(Vec.new<VReg>())
+    }
+    CheckerState { reg_vals: move reg_vals, stack_vals: move stack_vals }
+}
+
+/// Returns `true` if location `loc` is guaranteed to hold symbolic value `v`.
+priv fn CheckerState.contains(st: CheckerState, loc: Allocation, v: VReg) -> bool {
+    match loc {
+        .None => false
+        .Reg(p) => vec_contains_vreg(st.reg_vals[p.index()], v)
+        .Stack(s) => vec_contains_vreg(st.stack_vals[s.index()], v)
+    }
+}
+
+/// Copies the symbolic value set from `from` into `to` (semantics of `Edit.Move`).
+priv fn CheckerState.apply_move(mut st: CheckerState, from: Allocation, to: Allocation) {
+    if from == to { return }
+    let src_vals = match from {
+        .None => Vec.new<VReg>()
+        .Reg(p) => st.reg_vals[p.index()].clone()
+        .Stack(s) => st.stack_vals[s.index()].clone()
+    }
+    match to {
+        .None => {}
+        .Reg(p) => st.reg_vals.items.set(p.index(), move src_vals)
+        .Stack(s) => st.stack_vals.items.set(s.index(), move src_vals)
+    }
+}
+
+/// Defines `v` in `loc`: strips any stale copies of `v` from all locations (sound for loop
+/// re-definitions in SSA), then sets `loc` to `{v}`.
+priv fn CheckerState.define(mut st: CheckerState, loc: Allocation, v: VReg) {
+    strip_vreg_from_all(mut st, v)
+    let fresh: Vec<VReg> = Vec.with_capacity<VReg>(1u64)
+    fresh.push(v)
+    match loc {
+        .None => {}
+        .Reg(p) => st.reg_vals.items.set(p.index(), move fresh)
+        .Stack(s) => st.stack_vals.items.set(s.index(), move fresh)
+    }
+}
+
+/// Invalidates physical register `p` on a clobber.
+priv fn CheckerState.clobber_reg(mut st: CheckerState, p: PReg) {
+    st.reg_vals[p.index()].clear()
+}
+
+/// Meets `other` into `st` via pointwise set intersection. Returns `true` if `st` shrank.
+priv fn CheckerState.meet_with(mut st: CheckerState, other: CheckerState) -> bool {
+    let changed = false
+    for i in 0u64..MAX_PREGS {
+        if intersect_vreg_vec(mut st.reg_vals[i], other.reg_vals[i]) {
+            changed = true
+        }
+    }
+    for i in 0u64..st.stack_vals.len() {
+        if intersect_vreg_vec(mut st.stack_vals[i], other.stack_vals[i]) {
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Verifies `out` against `func` and `env`, failing with `RegAllocError.CheckerError` on any
+/// constraint violation, clobbered live value, missing move, or CFG edge mismatch.
+pub fn verify(
+    func: RegAllocFunction,
+    env: MachineEnv,
+    out: RegAllocOutput,
+) fails { RegAllocError } {
+    validate_function(func)?
+    verify_output_structure(func, env, out)?
+
+    let num_insts = func.insts.len()
+    let num_blocks = func.blocks.len()
+
+    // Index edits by ProgPoint index `0..(num_insts * 2)` for O(1) lookup.
+    let num_pps = num_insts * 2u64
+    let pp_edit_start: Vec<u64> = Vec.filled<u64>(num_pps, 0u64)
+    let pp_edit_end: Vec<u64> = Vec.filled<u64>(num_pps, 0u64)
+    let ei: u64 = 0u64
+    while ei < out.edits.len() {
+        let ppi = out.edits[ei].0.to_index().to_u64()
+        let start = ei
+        while ei < out.edits.len() && out.edits[ei].0.to_index().to_u64() == ppi {
+            ei += 1u64
+        }
+        pp_edit_start.items.set(ppi, start)
+        pp_edit_end.items.set(ppi, ei)
+    }
+
+    // Fixed-point forward dataflow over the CFG starting from entry_block.
+    let block_in: Vec<Option<CheckerState>> = Vec.with_capacity<Option<CheckerState>>(num_blocks)
+    for _ in 0u64..num_blocks {
+        block_in.push(.None)
+    }
+    let entry = func.entry_block.to_u64()
+    block_in.items.set(entry, .Some(CheckerState.empty(out.num_spillslots)))
+
+    let worklist: Vec<u64> = Vec.new<u64>()
+    let in_worklist: Vec<bool> = Vec.filled<bool>(num_blocks, false)
+    worklist.push(entry)
+    in_worklist.items.set(entry, true)
+
+    while !worklist.is_empty() {
+        let last = worklist.len() - 1u64
+        let b_idx = worklist[last]
+        worklist.truncate(last)
+        in_worklist.items.set(b_idx, false)
+
+        let .Some(init_ref) = block_in[b_idx] else { continue }
+        let state = init_ref.clone()
+        let blk = func.blocks[b_idx]
+
+        for i in blk.inst_start.to_u64()..blk.inst_end.to_u64() {
+            let inst_u32 = i.to_u32()
+            let inst = func.insts[i]
+            let allocs = out.inst_allocs(inst_u32)
+
+            // 1. Apply Before(i) edits.
+            let bef_idx = ProgPoint.before(inst_u32).to_index().to_u64()
+            for e_pos in pp_edit_start[bef_idx]..pp_edit_end[bef_idx] {
+                match out.edits[e_pos].1 {
+                    .Move { from, to } => state.apply_move(from, to)
+                }
+            }
+
+            // 2. Validate constraints on all operands and verify Early Uses.
+            verify_inst_constraints(inst, allocs, i)?
+            for k in 0u64..inst.operands.len() {
+                let op = inst.operands[k]
+                if (op.kind is .Use) && (op.pos is .Early) {
+                    if !state.contains(allocs[k], op.vreg) {
+                        fail .CheckerError("Early Use operand does not hold expected VReg")
+                    }
+                }
+            }
+
+            // 3. Verify Early Defs do not alias Early Uses or other Early Defs, then apply them.
+            for k in 0u64..inst.operands.len() {
+                let op = inst.operands[k]
+                if !((op.kind is .Def) && (op.pos is .Early)) { continue }
+                let a = allocs[k]
+                for j in 0u64..inst.operands.len() {
+                    if j == k { continue }
+                    let other = inst.operands[j]
+                    if (other.pos is .Early) && allocs[j] == a {
+                        fail .CheckerError("Early Def aliases another Early operand allocation")
+                    }
+                }
+            }
+            for k in 0u64..inst.operands.len() {
+                let op = inst.operands[k]
+                if (op.kind is .Def) && (op.pos is .Early) {
+                    state.define(allocs[k], op.vreg)
+                }
+            }
+
+            // 4. Apply clobbers (between Early and Late).
+            for c in inst.clobbers {
+                state.clobber_reg(c)
+            }
+
+            // 5. Verify Late Uses.
+            for k in 0u64..inst.operands.len() {
+                let op = inst.operands[k]
+                if (op.kind is .Use) && (op.pos is .Late) {
+                    if !state.contains(allocs[k], op.vreg) {
+                        fail .CheckerError("Late Use operand does not hold expected VReg")
+                    }
+                }
+            }
+
+            // 6. Verify Late Defs do not alias Late Uses or other Late Defs, then apply them.
+            for k in 0u64..inst.operands.len() {
+                let op = inst.operands[k]
+                if !((op.kind is .Def) && (op.pos is .Late)) { continue }
+                let a = allocs[k]
+                for j in 0u64..inst.operands.len() {
+                    if j == k { continue }
+                    let other = inst.operands[j]
+                    if (other.pos is .Late) && allocs[j] == a {
+                        fail .CheckerError("Late Def aliases another Late operand allocation")
+                    }
+                }
+            }
+            for k in 0u64..inst.operands.len() {
+                let op = inst.operands[k]
+                if (op.kind is .Def) && (op.pos is .Late) {
+                    state.define(allocs[k], op.vreg)
+                }
+            }
+
+            // 7. Apply After(i) edits.
+            let aft_idx = ProgPoint.after(inst_u32).to_index().to_u64()
+            for e_pos in pp_edit_start[aft_idx]..pp_edit_end[aft_idx] {
+                match out.edits[e_pos].1 {
+                    .Move { from, to } => state.apply_move(from, to)
+                }
+            }
+        }
+
+        // 8. Transfer state across every outgoing CFG edge and meet into successor.
+        for s_pos in 0u64..blk.succs.len() {
+            let succ_id = blk.succs[s_pos].to_u64()
+            let succ_blk = func.blocks[succ_id]
+            let edge_state = transfer_cfg_edge(
+                state,
+                blk.branch_args[s_pos],
+                succ_blk.block_params_in,
+            )?
+
+            let enqueue = match block_in[succ_id] {
+                .None => {
+                    block_in.items.set(succ_id, .Some(move edge_state))
+                    true
+                }
+                .Some(existing) => {
+                    let merged = existing.clone()
+                    let shrank = merged.meet_with(edge_state)
+                    if shrank {
+                        block_in.items.set(succ_id, .Some(move merged))
+                    }
+                    shrank
+                }
+            }
+            if enqueue && !in_worklist[succ_id] {
+                worklist.push(succ_id)
+                in_worklist.items.set(succ_id, true)
+            }
+        }
+    }
+}
+
+/// Verifies output array lengths, sorted edits, valid spill slots, and callee-save accounting.
+priv fn verify_output_structure(
+    func: RegAllocFunction,
+    env: MachineEnv,
+    out: RegAllocOutput,
+) fails { RegAllocError } {
+    let num_insts = func.insts.len()
+    if out.inst_alloc_offsets.len() != num_insts + 1u64 {
+        fail .CheckerError("inst_alloc_offsets length must equal num_insts + 1")
+    }
+    for i in 0u64..num_insts {
+        let lo = out.inst_alloc_offsets[i].to_u64()
+        let hi = out.inst_alloc_offsets[i + 1u64].to_u64()
+        if lo > hi || hi > out.allocs.len() {
+            fail .CheckerError("invalid inst_alloc_offsets range")
+        }
+        if hi - lo != func.insts[i].operands.len() {
+            fail .CheckerError("operand allocation count does not match instruction operands")
+        }
+    }
+
+    let max_pp = (num_insts * 2u64).to_u32()
+    for ei in 0u64..out.edits.len() {
+        let pp = out.edits[ei].0
+        if pp.to_index() >= max_pp {
+            fail .CheckerError("edit ProgPoint out of bounds")
+        }
+        if ei > 0u64 && out.edits[ei - 1u64].0.to_index() > pp.to_index() {
+            fail .CheckerError("edits are not sorted by ProgPoint")
+        }
+        match out.edits[ei].1 {
+            .Move { from, to } => {
+                verify_alloc_valid(from, out.num_spillslots, env, out.clobbered_callee_saves)?
+                verify_alloc_valid(to, out.num_spillslots, env, out.clobbered_callee_saves)?
+            }
+        }
+    }
+    for a in out.allocs {
+        verify_alloc_valid(a, out.num_spillslots, env, out.clobbered_callee_saves)?
+    }
+}
+
+/// Checks that `a` is non-None, within spillslot bounds, and reported if callee-saved.
+priv fn verify_alloc_valid(
+    a: Allocation,
+    num_spillslots: u32,
+    env: MachineEnv,
+    callee_saves: Vec<PReg>,
+) fails { RegAllocError } {
+    match a {
+        .None => fail .CheckerError("encountered Allocation.None in output")
+        .Stack(s) => {
+            if !s.is_valid() || s.raw >= num_spillslots {
+                fail .CheckerError("SpillSlot index exceeds num_spillslots")
+            }
+        }
+        .Reg(p) => {
+            if !p.is_valid() {
+                fail .CheckerError("invalid PReg in output")
+            }
+            if env.is_non_preferred(p) {
+                let recorded = for cs in callee_saves {
+                    if cs == p { break true }
+                } else {
+                    false
+                }
+                if !recorded {
+                    fail .CheckerError("used non-preferred PReg missing from clobbered_callee_saves")
+                }
+            }
+        }
+    }
+}
+
+/// Checks every operand's `OperandConstraint` against its assigned allocation.
+priv fn verify_inst_constraints(
+    inst: RegAllocInst,
+    allocs: [Allocation],
+    inst_idx: u64,
+) fails { RegAllocError } {
+    for k in 0u64..inst.operands.len() {
+        let op = inst.operands[k]
+        let a = allocs[k]
+        match op.constraint {
+            .Any => match a {
+                .None => fail .CheckerError("Any operand assigned Allocation.None")
+                .Reg(p) => if p.class() != op.vreg.class() {
+                    fail .CheckerError("Any operand PReg class mismatch")
+                }
+                .Stack(_) => {}
+            }
+            .Reg => match a {
+                .Reg(p) => if p.class() != op.vreg.class() {
+                    fail .CheckerError("Reg operand PReg class mismatch")
+                }
+                .None | .Stack(_) => fail .CheckerError("Reg operand not assigned a register")
+            }
+            .FixedReg(fp) => {
+                if a != .Reg(fp) {
+                    fail .CheckerError("FixedReg operand does not match required PReg")
+                }
+            }
+            .Reuse(in_idx) => {
+                let ki = in_idx.to_u64()
+                match a {
+                    .Reg(p) => if p.class() != op.vreg.class() {
+                        fail .CheckerError("Reuse operand PReg class mismatch")
+                    }
+                    .None | .Stack(_) => fail .CheckerError("Reuse operand not assigned a register")
+                }
+                if a != allocs[ki] {
+                    fail .CheckerError("Reuse Def allocation does not match reused Use allocation")
+                }
+            }
+            .Stack => {
+                if !(a is .Stack(_)) {
+                    fail .CheckerError("Stack operand not assigned a spill slot")
+                }
+            }
+        }
+    }
+    let _ = inst_idx
+}
+
+/// Transfers `pre_state` across a CFG edge, stripping `block_params_in` and binding each
+/// `block_params_in[k]` to every location that held `branch_args[k]` in `pre_state`.
+priv fn transfer_cfg_edge(
+    pre_state: CheckerState,
+    branch_args: Vec<VReg>,
+    block_params_in: Vec<VReg>,
+) -> CheckerState fails { RegAllocError } {
+    let next = pre_state.clone()
+    for p in block_params_in {
+        strip_vreg_from_all(mut next, p)
+    }
+    for k in 0u64..block_params_in.len() {
+        let arg = branch_args[k]
+        let param = block_params_in[k]
+        let found = false
+        for pi in 0u64..MAX_PREGS {
+            if vec_contains_vreg(pre_state.reg_vals[pi], arg) {
+                insert_vreg_sorted(mut next.reg_vals[pi], param)
+                found = true
+            }
+        }
+        for si in 0u64..pre_state.stack_vals.len() {
+            if vec_contains_vreg(pre_state.stack_vals[si], arg) {
+                insert_vreg_sorted(mut next.stack_vals[si], param)
+                found = true
+            }
+        }
+        if !found {
+            fail .CheckerError("branch argument VReg not present in any location on CFG edge")
+        }
+    }
+    next
+}
+
+/// Removes `v` from every register and stack location in `st`.
+priv fn strip_vreg_from_all(mut st: CheckerState, v: VReg) {
+    for rv in mut st.reg_vals {
+        remove_vreg_from_vec(mut rv, v)
+    }
+    for sv in mut st.stack_vals {
+        remove_vreg_from_vec(mut sv, v)
+    }
+}
+
+/// Returns `true` if `xs` contains `v`.
+priv fn vec_contains_vreg(xs: Vec<VReg>, v: VReg) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+/// Inserts `v` into sorted unique `xs`.
+priv fn insert_vreg_sorted(mut xs: Vec<VReg>, v: VReg) {
+    if vec_contains_vreg(xs, v) { return }
+    xs.push(v)
+    xs.sort()
+}
+
+/// Removes `v` from `xs` in place if present.
+priv fn remove_vreg_from_vec(mut xs: Vec<VReg>, v: VReg) {
+    let n = xs.len()
+    for i in 0u64..n {
+        if xs[i] == v {
+            let last = n - 1u64
+            if i != last {
+                xs.items.set(i, xs[last])
+            }
+            xs.truncate(last)
+            return
+        }
+    }
+}
+
+/// Intersects `dst` with `other` in place; returns `true` if `dst` lost at least one element.
+priv fn intersect_vreg_vec(mut dst: Vec<VReg>, other: Vec<VReg>) -> bool {
+    let orig_len = dst.len()
+    let write_idx: u64 = 0u64
+    for read_idx in 0u64..orig_len {
+        let v = dst[read_idx]
+        if vec_contains_vreg(other, v) {
+            if write_idx != read_idx {
+                dst.items.set(write_idx, v)
+            }
+            write_idx += 1u64
+        }
+    }
+    if write_idx < orig_len {
+        dst.truncate(write_idx)
+        true
+    } else {
+        false
+    }
+}

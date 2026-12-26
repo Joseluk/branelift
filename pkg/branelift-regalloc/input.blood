@@ -1,0 +1,252 @@
+/// Register allocator input IR (`RegAllocInst`, `RegAllocBlock`, `RegAllocFunction`), validation,
+/// and allocation output (`RegAllocOutput`).
+namespace branelift_regalloc
+
+/// A single abstract machine instruction with its operands, clobbered physical registers, and
+/// control-flow flags.
+pub struct RegAllocInst {
+    pub operands: Vec<Operand>
+    pub clobbers: Vec<PReg>
+    pub is_ret: bool
+    pub is_branch: bool
+}
+
+/// Constructs a normal (non-branch, non-ret) instruction with `operands` and no clobbers.
+pub fn RegAllocInst.new(move operands: Vec<Operand>) -> RegAllocInst {
+    RegAllocInst {
+        operands: move operands,
+        clobbers: Vec.new<PReg>(),
+        is_ret: false,
+        is_branch: false,
+    }
+}
+
+/// Constructs a normal instruction with explicit `operands` and `clobbers` (e.g., a call).
+pub fn RegAllocInst.with_clobbers(
+    move operands: Vec<Operand>,
+    move clobbers: Vec<PReg>,
+) -> RegAllocInst {
+    RegAllocInst {
+        operands: move operands,
+        clobbers: move clobbers,
+        is_ret: false,
+        is_branch: false,
+    }
+}
+
+/// Constructs a branch terminator instruction.
+pub fn RegAllocInst.branch(move operands: Vec<Operand>) -> RegAllocInst {
+    RegAllocInst {
+        operands: move operands,
+        clobbers: Vec.new<PReg>(),
+        is_ret: false,
+        is_branch: true,
+    }
+}
+
+/// Constructs a return terminator instruction.
+pub fn RegAllocInst.ret(move operands: Vec<Operand>) -> RegAllocInst {
+    RegAllocInst {
+        operands: move operands,
+        clobbers: Vec.new<PReg>(),
+        is_ret: true,
+        is_branch: false,
+    }
+}
+
+/// A basic block covering half-open instruction range `[inst_start, inst_end)`, with CFG edges
+/// and SSA block parameters / outgoing branch arguments.
+pub struct RegAllocBlock {
+    pub inst_start: u32
+    pub inst_end: u32
+    pub succs: Vec<u32>
+    pub preds: Vec<u32>
+    pub block_params_in: Vec<VReg>
+    pub branch_args: Vec<Vec<VReg>>
+}
+
+/// Complete SSA function submitted to the register allocator.
+pub struct RegAllocFunction {
+    pub blocks: Vec<RegAllocBlock>
+    pub insts: Vec<RegAllocInst>
+    pub entry_block: u32
+    pub num_vregs: u32
+    pub vreg_classes: Vec<RegClass>
+}
+
+/// Result produced by the register allocator: sorted move edits, flat operand allocations indexed
+/// per instruction, total spill slot count, and used callee-saved physical registers.
+pub struct RegAllocOutput {
+    pub edits: Vec<(ProgPoint, Edit)>
+    pub allocs: Vec<Allocation>
+    pub inst_alloc_offsets: Vec<u32>
+    pub num_spillslots: u32
+    pub clobbered_callee_saves: Vec<PReg>
+}
+
+/// Returns the borrowed slice of operand `Allocation`s assigned to instruction `inst`.
+pub fn RegAllocOutput.inst_allocs(out: RegAllocOutput, inst: u32) -> [Allocation] from { out } {
+    let i = inst.to_u64()
+    assert i + 1u64 < out.inst_alloc_offsets.len()
+    let lo = out.inst_alloc_offsets[i].to_u64()
+    let hi = out.inst_alloc_offsets[i + 1u64].to_u64()
+    out.allocs.view_of()[lo..hi]
+}
+
+/// Free-function alias for `RegAllocOutput.inst_allocs(out, inst)`.
+pub fn inst_allocs(out: RegAllocOutput, inst: u32) -> [Allocation] from { out } {
+    RegAllocOutput.inst_allocs(out, inst)
+}
+
+/// Validates structural and SSA preconditions on `func`, failing with `RegAllocError.InvalidInput`
+/// on malformed blocks, out-of-range virtual registers, or inconsistent CFG edges.
+pub fn validate_function(func: RegAllocFunction) fails { RegAllocError } {
+    let num_blocks = func.blocks.len()
+    if num_blocks == 0u64 {
+        fail .InvalidInput("function has no blocks")
+    }
+    if func.entry_block.to_u64() >= num_blocks {
+        fail .InvalidInput("entry_block index out of bounds")
+    }
+    if func.vreg_classes.len() != func.num_vregs.to_u64() {
+        fail .InvalidInput("vreg_classes length does not match num_vregs")
+    }
+    let entry_blk = func.blocks[func.entry_block.to_u64()]
+    if !entry_blk.block_params_in.is_empty() {
+        fail .InvalidInput("entry block must not have block_params_in")
+    }
+
+    let num_insts = func.insts.len()
+    let inst_covered: Vec<bool> = Vec.filled<bool>(num_insts, false)
+    let def_seen: Vec<bool> = Vec.filled<bool>(func.num_vregs.to_u64(), false)
+
+    for b_idx in 0u64..num_blocks {
+        let blk = func.blocks[b_idx]
+        if blk.inst_start >= blk.inst_end || blk.inst_end.to_u64() > num_insts {
+            fail .InvalidInput("block instruction range is empty or out of bounds")
+        }
+        for i in blk.inst_start.to_u64()..blk.inst_end.to_u64() {
+            if inst_covered[i] {
+                fail .InvalidInput("instruction belongs to multiple blocks")
+            }
+            inst_covered.items.set(i, true)
+        }
+        for p in blk.block_params_in {
+            validate_vreg(func, p)?
+            let vi = p.vreg().to_u64()
+            if def_seen[vi] {
+                fail .InvalidInput("SSA violation: virtual register defined multiple times")
+            }
+            def_seen.items.set(vi, true)
+        }
+        if blk.branch_args.len() != blk.succs.len() {
+            fail .InvalidInput("branch_args length must match succs length")
+        }
+        for s_pos in 0u64..blk.succs.len() {
+            let succ_id = blk.succs[s_pos].to_u64()
+            if succ_id >= num_blocks {
+                fail .InvalidInput("successor block index out of bounds")
+            }
+            let succ_blk = func.blocks[succ_id]
+            let has_pred = for pr in succ_blk.preds {
+                if pr.to_u64() == b_idx { break true }
+            } else {
+                false
+            }
+            if !has_pred {
+                fail .InvalidInput("successor preds list missing predecessor")
+            }
+            if blk.branch_args[s_pos].len() != succ_blk.block_params_in.len() {
+                fail .InvalidInput("branch_args arity does not match successor block_params_in")
+            }
+            for k in 0u64..blk.branch_args[s_pos].len() {
+                let arg = blk.branch_args[s_pos][k]
+                let param = succ_blk.block_params_in[k]
+                validate_vreg(func, arg)?
+                if arg.class() != param.class() {
+                    fail .InvalidInput("branch argument class differs from block parameter class")
+                }
+            }
+        }
+        for pr in blk.preds {
+            if pr.to_u64() >= num_blocks {
+                fail .InvalidInput("predecessor block index out of bounds")
+            }
+        }
+    }
+
+    for i in 0u64..num_insts {
+        if !inst_covered[i] {
+            fail .InvalidInput("instruction is not covered by any block")
+        }
+    }
+
+    for i in 0u64..num_insts {
+        let inst = func.insts[i]
+        let reused_used: Vec<bool> = Vec.filled<bool>(inst.operands.len(), false)
+        for op_idx in 0u64..inst.operands.len() {
+            let op = inst.operands[op_idx]
+            validate_vreg(func, op.vreg)?
+            match op.constraint {
+                .FixedReg(p) => {
+                    if !p.is_valid() {
+                        fail .InvalidInput("FixedReg constraint uses invalid PReg")
+                    }
+                    if p.class() != op.vreg.class() {
+                        fail .InvalidInput("FixedReg class differs from operand vreg class")
+                    }
+                }
+                .Reuse(k) => {
+                    if !(op.kind is .Def) || !(op.pos is .Late) {
+                        fail .InvalidInput("Reuse constraint is only valid on Late Def operands")
+                    }
+                    let ki = k.to_u64()
+                    if ki >= inst.operands.len() {
+                        fail .InvalidInput("Reuse input index out of bounds")
+                    }
+                    let target = inst.operands[ki]
+                    if !(target.kind is .Use) || !(target.pos is .Early) {
+                        fail .InvalidInput("Reuse target operand must be an Early Use")
+                    }
+                    if target.constraint is .Stack {
+                        fail .InvalidInput("Reuse target operand cannot have Stack constraint")
+                    }
+                    if target.vreg.class() != op.vreg.class() {
+                        fail .InvalidInput("Reuse target class differs from Def vreg class")
+                    }
+                    if reused_used[ki] {
+                        fail .InvalidInput("multiple Defs reuse the same input operand")
+                    }
+                    reused_used.items.set(ki, true)
+                }
+                .Any | .Reg | .Stack => {}
+            }
+            if op.kind is .Def {
+                let vi = op.vreg.vreg().to_u64()
+                if def_seen[vi] {
+                    fail .InvalidInput("SSA violation: virtual register defined multiple times")
+                }
+                def_seen.items.set(vi, true)
+            }
+        }
+        for c in inst.clobbers {
+            if !c.is_valid() {
+                fail .InvalidInput("clobber list contains invalid PReg")
+            }
+        }
+    }
+}
+
+/// Validates that `v` is valid, in range `0..func.num_vregs`, and matches `func.vreg_classes`.
+priv fn validate_vreg(func: RegAllocFunction, v: VReg) fails { RegAllocError } {
+    if !v.is_valid() {
+        fail .InvalidInput("invalid VReg encountered in function")
+    }
+    let idx = v.vreg().to_u64()
+    if idx >= func.num_vregs.to_u64() {
+        fail .InvalidInput("VReg index out of bounds for num_vregs")
+    }
+    if func.vreg_classes[idx] != v.class() {
+        fail .InvalidInput("VReg class does not match func.vreg_classes")
+    }
+}

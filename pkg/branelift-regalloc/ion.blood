@@ -1,0 +1,382 @@
+/// Top-level register allocator entry point (`run`) implementing `Algorithm.Ion` (backtracking
+/// priority-queue live-interval allocator with spill-slot coalescing) and `Algorithm.FastAlloc`
+/// (single-pass linear-scan allocator).
+namespace branelift_regalloc
+
+/// Home allocation assignment produced by the register allocator core before instruction and edge
+/// lowering.
+pub struct HomeAssignment {
+    pub home: Vec<Allocation>
+    pub num_spillslots: u32
+}
+
+/// Runs register allocation on `func` for target `env` under `options`, producing `RegAllocOutput`.
+/// When `options.validate` is `true`, automatically verifies the result with `verify`.
+pub fn run(
+    func: RegAllocFunction,
+    env: MachineEnv,
+    options: Options,
+) -> RegAllocOutput fails { RegAllocError } {
+    validate_function(func)?
+    let liveness = compute_liveness(func)
+    let assign = match options.algorithm {
+        .Ion => allocate_ion(func, env, liveness)
+        .FastAlloc => allocate_fastalloc(func, env, liveness)
+    }
+    let out = lower_allocations(func, env, liveness, move assign)?
+    if options.validate {
+        verify(func, env, out)?
+    }
+    out
+}
+
+/// Backtracking priority-queue live-interval allocator (`Algorithm.Ion`).
+/// Assigns higher-spill-weight intervals first, honors fixed/reuse/copy hints, evicts strictly
+/// lower-weight overlapping intervals back to the worklist, and coalesces non-overlapping spills.
+priv fn allocate_ion(
+    func: RegAllocFunction,
+    env: MachineEnv,
+    liveness: LivenessInfo,
+) -> HomeAssignment {
+    let num_vregs = func.num_vregs.to_u64()
+    let home: Vec<Allocation> = Vec.filled<Allocation>(num_vregs, .None)
+    let preg_assigned = make_preg_table()
+    let slot_assigned: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let next_spillslot: u32 = 0u32
+    let evict_budget: Vec<u32> = Vec.filled<u32>(num_vregs, 16u32)
+
+    let worklist: Vec<u64> = Vec.with_capacity<u64>(num_vregs)
+    for vi in 0u64..num_vregs {
+        if !liveness.intervals[vi].ranges.is_empty() {
+            worklist.push(vi)
+        }
+    }
+
+    while !worklist.is_empty() {
+        let best_pos = pick_highest_priority(worklist, liveness)
+        let vi = worklist[best_pos]
+        let last = worklist.len() - 1u64
+        if best_pos != last {
+            worklist.items.set(best_pos, worklist[last])
+        }
+        worklist.truncate(last)
+
+        let iv = liveness.intervals[vi]
+        let candidates = build_candidate_regs(iv, env, home)
+
+        // 1. Try to find a completely free register (hints -> preferred -> non-preferred).
+        let free_reg = find_free_preg(candidates, iv, liveness, preg_assigned)
+        if free_reg is .Some(p) {
+            home.items.set(vi, .Reg(p))
+            preg_assigned[p.index()].push(vi)
+            continue
+        }
+
+        // 2. Backtracking: try to evict strictly lower-weight overlapping intervals.
+        let evict_reg = find_evictable_preg(candidates, iv, liveness, preg_assigned, evict_budget)
+        if evict_reg is .Some(p) {
+            let pi = p.index()
+            let kept: Vec<u64> = Vec.new<u64>()
+            for other in preg_assigned[pi] {
+                if liveness.intervals[other].overlaps(iv) {
+                    home.items.set(other, .None)
+                    evict_budget.items.set(other, evict_budget[other] - 1u32)
+                    worklist.push(other)
+                } else {
+                    kept.push(other)
+                }
+            }
+            kept.push(vi)
+            preg_assigned.items.set(pi, move kept)
+            home.items.set(vi, .Reg(p))
+            continue
+        }
+
+        // 3. Spill with spill-slot coalescing.
+        let slot = assign_spill_slot(vi, iv, liveness, env, mut slot_assigned, mut next_spillslot)
+        home.items.set(vi, .Stack(slot))
+    }
+
+    HomeAssignment { home: move home, num_spillslots: next_spillslot }
+}
+
+/// Single-pass linear-scan allocator (`Algorithm.FastAlloc`) with farthest-end spill heuristic
+/// and spill-slot coalescing.
+priv fn allocate_fastalloc(
+    func: RegAllocFunction,
+    env: MachineEnv,
+    liveness: LivenessInfo,
+) -> HomeAssignment {
+    let num_vregs = func.num_vregs.to_u64()
+    let home: Vec<Allocation> = Vec.filled<Allocation>(num_vregs, .None)
+    let preg_assigned = make_preg_table()
+    let slot_assigned: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let next_spillslot: u32 = 0u32
+
+    // Sort active intervals by (start, end, vreg_idx) ascending.
+    let order: Vec<u64> = Vec.with_capacity<u64>(num_vregs)
+    for vi in 0u64..num_vregs {
+        if !liveness.intervals[vi].ranges.is_empty() {
+            order.push(vi)
+        }
+    }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering =>
+        let ia = liveness.intervals[a]
+        let ib = liveness.intervals[b]
+        let c1 = ia.start.to_index().cmp(ib.start.to_index())
+        if !(c1 is .Equal) { c1 }
+        else {
+            let c2 = ia.end.to_index().cmp(ib.end.to_index())
+            if !(c2 is .Equal) { c2 } else { a.cmp(b) }
+        }
+    }
+
+    for vi in order {
+        let iv = liveness.intervals[vi]
+        let candidates = build_candidate_regs(iv, env, home)
+
+        // 1. Try first free register.
+        let free_reg = find_free_preg(candidates, iv, liveness, preg_assigned)
+        if free_reg is .Some(p) {
+            home.items.set(vi, .Reg(p))
+            preg_assigned[p.index()].push(vi)
+            continue
+        }
+
+        // 2. Farthest-end heuristic: if a register has a single overlapping interval ending
+        //    strictly later than `iv`, spill that interval and take its register.
+        let best_preg: Option<PReg> = .None
+        let best_victim: u64 = 0u64
+        let best_end: u32 = iv.end.to_index()
+
+        for p in candidates {
+            if liveness.preg_conflicts(p, iv) { continue }
+            let pi = p.index()
+            let overlap_count: u64 = 0u64
+            let only_overlap: u64 = 0u64
+            for other in preg_assigned[pi] {
+                if liveness.intervals[other].overlaps(iv) {
+                    overlap_count += 1u64
+                    only_overlap = other
+                }
+            }
+            if overlap_count == 1u64 {
+                let o_end = liveness.intervals[only_overlap].end.to_index()
+                if o_end > best_end {
+                    best_end = o_end
+                    best_victim = only_overlap
+                    best_preg = .Some(p)
+                }
+            }
+        }
+
+        if best_preg is .Some(p) {
+            let pi = p.index()
+            let kept: Vec<u64> = Vec.new<u64>()
+            for other in preg_assigned[pi] {
+                if other != best_victim {
+                    kept.push(other)
+                }
+            }
+            kept.push(vi)
+            preg_assigned.items.set(pi, move kept)
+            home.items.set(vi, .Reg(p))
+
+            let v_iv = liveness.intervals[best_victim]
+            let slot = assign_spill_slot(
+                best_victim,
+                v_iv,
+                liveness,
+                env,
+                mut slot_assigned,
+                mut next_spillslot,
+            )
+            home.items.set(best_victim, .Stack(slot))
+            continue
+        }
+
+        // 3. Spill current interval.
+        let slot = assign_spill_slot(vi, iv, liveness, env, mut slot_assigned, mut next_spillslot)
+        home.items.set(vi, .Stack(slot))
+    }
+
+    HomeAssignment { home: move home, num_spillslots: next_spillslot }
+}
+
+/// Allocates the `MAX_PREGS` table mapping each physical register index to its assigned vregs.
+priv fn make_preg_table() -> Vec<Vec<u64>> {
+    let tbl: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(MAX_PREGS)
+    for _ in 0u64..MAX_PREGS {
+        tbl.push(Vec.new<u64>())
+    }
+    tbl
+}
+
+/// Picks the index inside `worklist` with highest allocation priority (spill weight, then earlier
+/// start, then lower vreg index for determinism).
+priv fn pick_highest_priority(worklist: Vec<u64>, liveness: LivenessInfo) -> u64 {
+    let best_pos: u64 = 0u64
+    let best_vi = worklist[0u64]
+    let best_w = liveness.intervals[best_vi].spill_weight
+    let best_s = liveness.intervals[best_vi].start.to_index()
+
+    for pos in 1u64..worklist.len() {
+        let vi = worklist[pos]
+        let iv = liveness.intervals[vi]
+        let better = if iv.spill_weight != best_w {
+            iv.spill_weight > best_w
+        } else if iv.start.to_index() != best_s {
+            iv.start.to_index() < best_s
+        } else {
+            vi < best_vi
+        }
+        if better {
+            best_pos = pos
+            best_vi = vi
+            best_w = iv.spill_weight
+            best_s = iv.start.to_index()
+        }
+    }
+    best_pos
+}
+
+/// Builds the ordered, deduplicated candidate `PReg` list for `iv`:
+/// fixed hint -> reuse partner's reg -> copy-hint partner's reg -> preferred -> non-preferred.
+priv fn build_candidate_regs(
+    iv: LiveInterval,
+    env: MachineEnv,
+    home: Vec<Allocation>,
+) -> Vec<PReg> {
+    let ci = iv.vreg.class().index()
+    let cap = env.preferred_regs_by_class[ci].len() + env.non_preferred_regs_by_class[ci].len()
+    let out: Vec<PReg> = Vec.with_capacity<PReg>(cap)
+
+    if iv.fixed_hint is .Some(fp) {
+        if env.is_allocatable(fp) && fp.class() == iv.vreg.class() {
+            push_unique_preg(mut out, fp)
+        }
+    }
+    if iv.reuse_partner is .Some(partner) {
+        if home[partner.vreg().to_u64()] is .Reg(rp) {
+            if env.is_allocatable(rp) && rp.class() == iv.vreg.class() {
+                push_unique_preg(mut out, rp)
+            }
+        }
+    }
+    for hint_v in iv.copy_hints {
+        if home[hint_v.vreg().to_u64()] is .Reg(hp) {
+            if env.is_allocatable(hp) && hp.class() == iv.vreg.class() {
+                push_unique_preg(mut out, hp)
+            }
+        }
+    }
+    for p in env.preferred_regs_by_class[ci] {
+        push_unique_preg(mut out, p)
+    }
+    for p in env.non_preferred_regs_by_class[ci] {
+        push_unique_preg(mut out, p)
+    }
+    out
+}
+
+/// Returns the first `PReg` in `candidates` that has neither clobber/fixed conflicts nor any
+/// overlapping already-assigned interval.
+priv fn find_free_preg(
+    candidates: Vec<PReg>,
+    iv: LiveInterval,
+    liveness: LivenessInfo,
+    preg_assigned: Vec<Vec<u64>>,
+) -> Option<PReg> {
+    for p in candidates {
+        if liveness.preg_conflicts(p, iv) { continue }
+        let busy = for other in preg_assigned[p.index()] {
+            if liveness.intervals[other].overlaps(iv) { break true }
+        } else {
+            false
+        }
+        if !busy {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// Finds the best `PReg` in `candidates` where every overlapping assigned interval has strictly
+/// lower `spill_weight` than `iv` and remaining eviction budget.
+priv fn find_evictable_preg(
+    candidates: Vec<PReg>,
+    iv: LiveInterval,
+    liveness: LivenessInfo,
+    preg_assigned: Vec<Vec<u64>>,
+    evict_budget: Vec<u32>,
+) -> Option<PReg> {
+    let best: Option<PReg> = .None
+    let best_max_w: u64 = 0u64
+
+    for p in candidates {
+        if liveness.preg_conflicts(p, iv) { continue }
+        let ok = true
+        let max_w: u64 = 0u64
+        for other in preg_assigned[p.index()] {
+            let o_iv = liveness.intervals[other]
+            if o_iv.overlaps(iv) {
+                if o_iv.spill_weight >= iv.spill_weight || evict_budget[other] == 0u32 {
+                    ok = false
+                    break
+                }
+                if o_iv.spill_weight > max_w {
+                    max_w = o_iv.spill_weight
+                }
+            }
+        }
+        if ok {
+            let take = match best {
+                .None => true
+                .Some(_) => max_w < best_max_w
+            }
+            if take {
+                best = .Some(p)
+                best_max_w = max_w
+            }
+        }
+    }
+    best
+}
+
+/// Assigns `vi` to an existing non-overlapping spill slot, or allocates a new non-fixed slot.
+priv fn assign_spill_slot(
+    vi: u64,
+    iv: LiveInterval,
+    liveness: LivenessInfo,
+    env: MachineEnv,
+    mut slot_assigned: Vec<Vec<u64>>,
+    mut next_spillslot: u32,
+) -> SpillSlot {
+    for s_idx in 0u64..slot_assigned.len() {
+        let slot = SpillSlot.new(s_idx.to_u32())
+        if env.is_fixed_stack_slot(slot) { continue }
+        let busy = for other in slot_assigned[s_idx] {
+            if liveness.intervals[other].overlaps(iv) { break true }
+        } else {
+            false
+        }
+        if !busy {
+            slot_assigned[s_idx].push(vi)
+            return slot
+        }
+    }
+    let fresh = alloc_fresh_spillslot(env, mut next_spillslot)
+    while slot_assigned.len() <= fresh.index() {
+        slot_assigned.push(Vec.new<u64>())
+    }
+    slot_assigned[fresh.index()].push(vi)
+    fresh
+}
+
+/// Appends `p` to `xs` if not already present.
+priv fn push_unique_preg(mut xs: Vec<PReg>, p: PReg) {
+    for x in xs {
+        if x == p { return }
+    }
+    xs.push(p)
+}

@@ -1,0 +1,586 @@
+/// Unit tests for core types, parallel move resolution, register pressure/spilling,
+/// fixed-register constraints, call clobbers, two-address `Reuse`, and negative checker tests.
+namespace branelift_regalloc
+
+/// Builds a small test `MachineEnv` with `n_pref_i` preferred Int regs, `n_callee_i` callee-saved
+/// Int regs, optional Int scratch reg, and `n_pref_f` preferred Float regs.
+priv fn make_test_env(
+    n_pref_i: u8,
+    n_callee_i: u8,
+    has_scratch_i: bool,
+    n_pref_f: u8,
+) -> MachineEnv {
+    let env = MachineEnv.new()
+    for i in 0u8..n_pref_i {
+        env.preferred_regs_by_class[0u64].push(PReg.new(i, .Int))
+    }
+    for i in 0u8..n_callee_i {
+        env.non_preferred_regs_by_class[0u64].push(PReg.new(n_pref_i + i, .Int))
+    }
+    if has_scratch_i {
+        env.scratch_by_class[0u64] = .Some(PReg.new(n_pref_i + n_callee_i, .Int))
+    }
+    for i in 0u8..n_pref_f {
+        env.preferred_regs_by_class[1u64].push(PReg.new(i, .Float))
+    }
+    env
+}
+
+/// Runs both `Ion` and `FastAlloc` with `validate: true` on `func` and `env`, returning the Ion
+/// output after verifying both pass the symbolic checker.
+priv fn run_and_verify_both(
+    func: RegAllocFunction,
+    env: MachineEnv,
+) -> RegAllocOutput fails { RegAllocError } {
+    let ion_out = run(func, env, Options { algorithm: .Ion, verbose_log: false, validate: true })?
+    verify(func, env, ion_out)?
+    let fast_out = run(func, env, Options { algorithm: .FastAlloc, verbose_log: false, validate: true })?
+    verify(func, env, fast_out)?
+    ion_out
+}
+
+/// Simulates a concrete parallel move sequence on a map of `Allocation -> u32` tags and checks
+/// that every destination holds the exact initial value of its source.
+priv fn check_move_simulation(
+    moves: Vec<(Allocation, Allocation)>,
+    edits: Vec<Edit>,
+) {
+    let init = Map.new<Allocation, u32>()
+    let next_val: u32 = 100u32
+    for mv in moves {
+        if !init.contains(mv.0) {
+            init.insert(mv.0, next_val)
+            next_val += 1u32
+        }
+        if !init.contains(mv.1) {
+            init.insert(mv.1, next_val)
+            next_val += 1u32
+        }
+    }
+    let state = init.clone()
+    for ed in edits {
+        match ed {
+            .Move { from, to } => {
+                let v = state.lookup(from) ?? 0u32
+                assert v != 0u32
+                state.insert(to, v)
+            }
+        }
+    }
+    for mv in moves {
+        let expected = init.lookup(mv.0) ?? 0u32
+        let actual = state.lookup(mv.1) ?? 0u32
+        assert actual == expected
+    }
+}
+
+test "core types bit-packing, entity traits, and ProgPoint ordering" {
+    let p_int = PReg.new(7u8, .Int)
+    assert p_int.is_valid()
+    assert p_int.hw_enc() == 7u8
+    assert p_int.class() == .Int
+    assert PReg.from_index(p_int.index()) == p_int
+
+    let p_flt = PReg.new(12u8, .Float)
+    assert p_flt.hw_enc() == 12u8
+    assert p_flt.class() == .Float
+    assert p_flt.index() == 64u64 + 12u64
+
+    let p_vec = PReg.new(3u8, .Vector)
+    assert p_vec.hw_enc() == 3u8
+    assert p_vec.class() == .Vector
+    assert !PReg.invalid().is_valid()
+
+    let v0 = VReg.new(0u32, .Int)
+    let v1 = VReg.new(1u32, .Float)
+    let v2 = VReg.new(2u32, .Vector)
+    assert v0.vreg() == 0u32 && v0.class() == .Int
+    assert v1.vreg() == 1u32 && v1.class() == .Float
+    assert v2.vreg() == 2u32 && v2.class() == .Vector
+    assert !VReg.invalid().is_valid()
+
+    // EntityRef + ReservedValue + PackedOption integration with branelift_entity.
+    let set = branelift_entity.EntitySet.new<VReg>()
+    assert set.insert(v0)
+    assert set.insert(v1)
+    assert set.contains(v0) && set.contains(v1) && !set.contains(v2)
+
+    let opt_none = branelift_entity.PackedOption.none<VReg>()
+    let opt_some = branelift_entity.PackedOption.from<VReg>(v1)
+    assert opt_none.is_none()
+    assert opt_some.is_some()
+    assert opt_some.unwrap() == v1
+
+    let a_reg = Allocation.reg(p_int)
+    let a_stk = Allocation.stack(SpillSlot.new(4u32))
+    assert a_reg.is_reg() && !a_reg.is_stack() && a_reg.as_reg() == .Some(p_int)
+    assert a_stk.is_stack() && !a_stk.is_reg() && a_stk.as_stack() == .Some(SpillSlot.new(4u32))
+
+    let b0 = ProgPoint.before(0u32)
+    let a0 = ProgPoint.after(0u32)
+    let b1 = ProgPoint.before(1u32)
+    assert b0 < a0 && a0 < b1
+    assert b0.next() == a0 && a0.next() == b1 && b1.prev() == a0
+}
+
+test "parallel move resolver handles 2-cycle, 3-cycle, chains, fan-out, self-moves, and reg-stack swap" {
+    let r0 = Allocation.reg(PReg.new(0u8, .Int))
+    let r1 = Allocation.reg(PReg.new(1u8, .Int))
+    let r2 = Allocation.reg(PReg.new(2u8, .Int))
+    let r3 = Allocation.reg(PReg.new(3u8, .Int))
+    let scr = Allocation.reg(PReg.new(15u8, .Int))
+    let s0 = Allocation.stack(SpillSlot.new(0u32))
+
+    // Self-move is eliminated completely.
+    let next_s: u32 = 1u32
+    let self_edits = resolve_moves_with_scratch([(r0, r0)], .Some(scr), mut next_s)
+    assert self_edits.is_empty()
+
+    // 2-cycle with scratch register.
+    let m2: Vec<(Allocation, Allocation)> = [(r1, r0), (r0, r1)]
+    let e2 = resolve_moves_with_scratch(m2, .Some(scr), mut next_s)
+    assert e2.len() == 3u64
+    check_move_simulation(m2, e2)
+
+    // 2-cycle without scratch register falls back to spill slot.
+    let next_fb: u32 = 5u32
+    let e2_fb = resolve_moves_with_scratch(m2, .None, mut next_fb)
+    assert e2_fb.len() == 3u64
+    assert next_fb == 6u32
+    check_move_simulation(m2, e2_fb)
+
+    // 3-cycle: R0 <- R1, R1 <- R2, R2 <- R0.
+    let m3: Vec<(Allocation, Allocation)> = [(r1, r0), (r2, r1), (r0, r2)]
+    let e3 = resolve_moves_with_scratch(m3, .Some(scr), mut next_s)
+    assert e3.len() == 4u64
+    check_move_simulation(m3, e3)
+
+    // Chain: R1 <- R0, R2 <- R1, R3 <- R2 (must emit back-to-front without temp).
+    let m_chain: Vec<(Allocation, Allocation)> = [(r0, r1), (r1, r2), (r2, r3)]
+    let e_chain = resolve_moves_with_scratch(m_chain, .None, mut next_s)
+    assert e_chain.len() == 3u64
+    check_move_simulation(m_chain, e_chain)
+
+    // Fan-out + cycle combined: R0 <- R1, R1 <- R0, R2 <- R0, R3 <- R0.
+    let m_fan: Vec<(Allocation, Allocation)> = [(r1, r0), (r0, r1), (r0, r2), (r0, r3)]
+    let e_fan = resolve_moves_with_scratch(m_fan, .Some(scr), mut next_s)
+    check_move_simulation(m_fan, e_fan)
+
+    // Mixed register + stack swap: R0 <- Stack(0), Stack(0) <- R0.
+    let m_mix: Vec<(Allocation, Allocation)> = [(s0, r0), (r0, s0)]
+    let e_mix = resolve_moves_with_scratch(m_mix, .Some(scr), mut next_s)
+    check_move_simulation(m_mix, e_mix)
+
+    // Acyclic write into scratch reg followed by 2-cycle MUST NOT reuse scratch as cycle temp!
+    let m_scr_dst: Vec<(Allocation, Allocation)> = [(r0, scr), (r1, r2), (r2, r1)]
+    let next_scr: u32 = 2u32
+    let e_scr_dst = resolve_moves_with_scratch(m_scr_dst, .Some(scr), mut next_scr)
+    check_move_simulation(m_scr_dst, e_scr_dst)
+}
+
+test "register pressure forces spills, reloads, and save-restore with only 2 int regs" {
+    // Only 2 allocatable Int regs (R0, R1), no scratch reg, 6 simultaneously live vregs!
+    let env = make_test_env(2u8, 0u8, false, 0u8)
+    let v0 = VReg.new(0u32, .Int)
+    let v1 = VReg.new(1u32, .Int)
+    let v2 = VReg.new(2u32, .Int)
+    let v3 = VReg.new(3u32, .Int)
+    let v4 = VReg.new(4u32, .Int)
+    let v5 = VReg.new(5u32, .Int)
+    let s1 = VReg.new(6u32, .Int)
+    let s2 = VReg.new(7u32, .Int)
+    let s3 = VReg.new(8u32, .Int)
+    let s4 = VReg.new(9u32, .Int)
+    let s5 = VReg.new(10u32, .Int)
+
+    let insts: Vec<RegAllocInst> = [
+        RegAllocInst.new([Operand.reg_def(v0)]),
+        RegAllocInst.new([Operand.reg_def(v1)]),
+        RegAllocInst.new([Operand.reg_def(v2)]),
+        RegAllocInst.new([Operand.reg_def(v3)]),
+        RegAllocInst.new([Operand.reg_def(v4)]),
+        RegAllocInst.new([Operand.reg_def(v5)]),
+        // Combine spilled and live-through values under extreme 2-register pressure.
+        RegAllocInst.new([Operand.reg_use(v2), Operand.reg_use(v3), Operand.reg_def(s1)]),
+        RegAllocInst.new([Operand.reg_use(v4), Operand.reg_use(v5), Operand.reg_def(s2)]),
+        RegAllocInst.new([Operand.reg_use(s1), Operand.reg_use(s2), Operand.reg_def(s3)]),
+        RegAllocInst.new([Operand.reg_use(v0), Operand.reg_use(v1), Operand.reg_def(s4)]),
+        RegAllocInst.new([Operand.reg_use(s3), Operand.reg_use(s4), Operand.reg_def(s5)]),
+        RegAllocInst.ret([Operand.reg_use(s5)]),
+    ]
+    let blk = RegAllocBlock {
+        inst_start: 0u32,
+        inst_end: insts.len().to_u32(),
+        succs: [],
+        preds: [],
+        block_params_in: [],
+        branch_args: [],
+    }
+    let func = RegAllocFunction {
+        blocks: [move blk],
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 11u32,
+        vreg_classes: Vec.filled<RegClass>(11u64, .Int),
+    }
+
+    let out = run_and_verify_both(func, env)?
+    assert out.num_spillslots >= 4u32
+    assert !out.edits.is_empty()
+}
+
+test "fixed registers for x86-64 idiv, variable shift, and call with caller-saved clobbers" {
+    // RAX=0, RCX=1, RDX=2, RDI=3, RSI=4 (preferred/caller-saved); RBX=5, R12=6 (callee-saved).
+    let rax = PReg.new(0u8, .Int)
+    let rcx = PReg.new(1u8, .Int)
+    let rdx = PReg.new(2u8, .Int)
+    let rdi = PReg.new(3u8, .Int)
+    let rsi = PReg.new(4u8, .Int)
+    let rbx = PReg.new(5u8, .Int)
+    let r12 = PReg.new(6u8, .Int)
+
+    let env = MachineEnv.new()
+    env.preferred_regs_by_class[0u64] = [rax, rcx, rdx, rdi, rsi]
+    env.non_preferred_regs_by_class[0u64] = [rbx, r12]
+
+    let v_lo = VReg.new(0u32, .Int)
+    let v_hi = VReg.new(1u32, .Int)
+    let v_div = VReg.new(2u32, .Int)
+    let v_keep = VReg.new(3u32, .Int)
+    let v_quot = VReg.new(4u32, .Int)
+    let v_rem = VReg.new(5u32, .Int)
+    let v_sh = VReg.new(6u32, .Int)
+    let v_ret = VReg.new(7u32, .Int)
+    let v_fin = VReg.new(8u32, .Int)
+
+    let insts: Vec<RegAllocInst> = [
+        RegAllocInst.new([Operand.reg_def(v_lo)]),
+        RegAllocInst.new([Operand.reg_def(v_hi)]),
+        RegAllocInst.new([Operand.reg_def(v_div)]),
+        RegAllocInst.new([Operand.reg_def(v_keep)]),
+        // idiv: RAX:RDX / v_div -> quot=RAX, rem=RDX (v_lo stays live after idiv!).
+        RegAllocInst.new([
+            Operand.reg_fixed_use(v_lo, rax),
+            Operand.reg_fixed_use(v_hi, rdx),
+            Operand.reg_use(v_div),
+            Operand.reg_fixed_def(v_quot, rax),
+            Operand.reg_fixed_def(v_rem, rdx),
+        ]),
+        // shl v_sh(Reuse(0)), v_quot, v_rem(FixedReg(RCX)).
+        RegAllocInst.new([
+            Operand.reg_use(v_quot),
+            Operand.reg_fixed_use(v_rem, rcx),
+            Operand.reg_reuse_def(v_sh, 0u16),
+        ]),
+        // call(rdi=v_sh, rsi=v_lo) -> rax=v_ret, clobbering all caller-saved regs!
+        // v_keep MUST survive the call in a callee-saved register (or stack).
+        RegAllocInst.with_clobbers(
+            [
+                Operand.reg_fixed_use(v_sh, rdi),
+                Operand.reg_fixed_use(v_lo, rsi),
+                Operand.reg_fixed_def(v_ret, rax),
+            ],
+            [rax, rcx, rdx, rdi, rsi],
+        ),
+        // Combine call result with v_keep and return in RAX.
+        RegAllocInst.new([Operand.reg_use(v_ret), Operand.reg_use(v_keep), Operand.reg_def(v_fin)]),
+        RegAllocInst.ret([Operand.reg_fixed_use(v_fin, rax)]),
+    ]
+    let blk = RegAllocBlock {
+        inst_start: 0u32,
+        inst_end: insts.len().to_u32(),
+        succs: [],
+        preds: [],
+        block_params_in: [],
+        branch_args: [],
+    }
+    let func = RegAllocFunction {
+        blocks: [move blk],
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 9u32,
+        vreg_classes: Vec.filled<RegClass>(9u64, .Int),
+    }
+
+    let out = run_and_verify_both(func, env)?
+    // Verify fixed constraints on idiv (inst 4) and call (inst 6).
+    let idiv_allocs = out.inst_allocs(4u32)
+    assert idiv_allocs[0u64] == .Reg(rax)
+    assert idiv_allocs[1u64] == .Reg(rdx)
+    assert idiv_allocs[3u64] == .Reg(rax)
+    assert idiv_allocs[4u64] == .Reg(rdx)
+    let call_allocs = out.inst_allocs(6u32)
+    assert call_allocs[0u64] == .Reg(rdi)
+    assert call_allocs[1u64] == .Reg(rsi)
+    assert call_allocs[2u64] == .Reg(rax)
+    // v_keep lived across the call, so at least one callee-saved register should be used & tracked.
+    assert !out.clobbered_callee_saves.is_empty()
+}
+
+test "two-address Reuse(0) coalesces when input dies and copies when input stays live" {
+    let env = make_test_env(4u8, 0u8, false, 0u8)
+    let v0 = VReg.new(0u32, .Int)
+    let v1 = VReg.new(1u32, .Int)
+    let v2 = VReg.new(2u32, .Int)
+    let v3 = VReg.new(3u32, .Int)
+    let v4 = VReg.new(4u32, .Int)
+
+    let insts: Vec<RegAllocInst> = [
+        RegAllocInst.new([Operand.reg_def(v0)]),
+        RegAllocInst.new([Operand.reg_def(v1)]),
+        // Case A: v0 STAYS LIVE after inst 2, so Reuse(0) must copy v0 before overwriting!
+        RegAllocInst.new([Operand.reg_use(v0), Operand.reg_use(v1), Operand.reg_reuse_def(v2, 0u16)]),
+        // Case B: v2 DIES at inst 3, so Ion coalesces v3 directly into v2's register!
+        RegAllocInst.new([Operand.reg_use(v2), Operand.reg_use(v0), Operand.reg_reuse_def(v3, 0u16)]),
+        // Final use of v3 and v0.
+        RegAllocInst.new([Operand.reg_use(v3), Operand.reg_use(v0), Operand.reg_def(v4)]),
+        RegAllocInst.ret([Operand.reg_use(v4)]),
+    ]
+    let blk = RegAllocBlock {
+        inst_start: 0u32,
+        inst_end: insts.len().to_u32(),
+        succs: [],
+        preds: [],
+        block_params_in: [],
+        branch_args: [],
+    }
+    let func = RegAllocFunction {
+        blocks: [move blk],
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 5u32,
+        vreg_classes: Vec.filled<RegClass>(5u64, .Int),
+    }
+
+    let out = run_and_verify_both(func, env)?
+    let a2 = out.inst_allocs(2u32)
+    assert a2[2u64] == a2[0u64] && a2[2u64].is_reg()
+    let a3 = out.inst_allocs(3u32)
+    assert a3[2u64] == a3[0u64] && a3[2u64].is_reg()
+}
+
+test "fixed-register swap before instruction uses parallel move cycle breaking" {
+    let r0 = PReg.new(0u8, .Int)
+    let r1 = PReg.new(1u8, .Int)
+    let env = MachineEnv.new()
+    env.preferred_regs_by_class[0u64] = [r0, r1]
+
+    let v0 = VReg.new(0u32, .Int)
+    let v1 = VReg.new(1u32, .Int)
+    let v2 = VReg.new(2u32, .Int)
+    let insts: Vec<RegAllocInst> = [
+        RegAllocInst.new([Operand.reg_fixed_def(v0, r0)]),
+        RegAllocInst.new([Operand.reg_fixed_def(v1, r1)]),
+        // Force exact swap: v0 in R1, v1 in R0, while both remain live after!
+        RegAllocInst.new([
+            Operand.reg_fixed_use(v0, r1),
+            Operand.reg_fixed_use(v1, r0),
+            Operand.reg_def(v2),
+        ]),
+        RegAllocInst.ret([Operand.reg_use(v0), Operand.reg_use(v1), Operand.any_use(v2)]),
+    ]
+    let blk = RegAllocBlock {
+        inst_start: 0u32,
+        inst_end: insts.len().to_u32(),
+        succs: [],
+        preds: [],
+        block_params_in: [],
+        branch_args: [],
+    }
+    let func = RegAllocFunction {
+        blocks: [move blk],
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 3u32,
+        vreg_classes: Vec.filled<RegClass>(3u64, .Int),
+    }
+    let _ = run_and_verify_both(func, env)?
+}
+
+test "checker catches corrupted operand, clobber survival, missing callee-save, and invalid input" {
+    let env = make_test_env(2u8, 1u8, false, 0u8)
+    let r0 = PReg.new(0u8, .Int)
+    let r1 = PReg.new(1u8, .Int)
+    let r2 = PReg.new(2u8, .Int)
+
+    let v0 = VReg.new(0u32, .Int)
+    let v1 = VReg.new(1u32, .Int)
+    let insts: Vec<RegAllocInst> = [
+        RegAllocInst.new([Operand.reg_fixed_def(v0, r0)]),
+        RegAllocInst.with_clobbers([Operand.reg_def(v1)], [r0]),
+        RegAllocInst.ret([Operand.reg_use(v0), Operand.reg_use(v1)]),
+    ]
+    let blk = RegAllocBlock {
+        inst_start: 0u32,
+        inst_end: 3u32,
+        succs: [],
+        preds: [],
+        block_params_in: [],
+        branch_args: [],
+    }
+    let func = RegAllocFunction {
+        blocks: [move blk],
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 2u32,
+        vreg_classes: [.Int, .Int],
+    }
+
+    let good = run(func, env, Options { algorithm: .Ion, verbose_log: false, validate: true })?
+    verify(func, env, good)?
+
+    // 1. Corrupt output so v0 stays in clobbered r0 across inst 1 with no edits.
+    let bad_clobber = RegAllocOutput {
+        edits: [],
+        allocs: [.Reg(r0), .Reg(r1), .Reg(r0), .Reg(r1)],
+        inst_alloc_offsets: [0u32, 1u32, 2u32, 4u32],
+        num_spillslots: 0u32,
+        clobbered_callee_saves: [],
+    }
+    let clobber_caught = try {
+        verify(func, env, bad_clobber)?
+        false
+    } catch {
+        RegAllocError.CheckerError(_) => true
+        _ => ?
+    }
+    assert clobber_caught
+
+    // 2. Omit used callee-saved register r2 from clobbered_callee_saves.
+    let bad_callee = RegAllocOutput {
+        edits: [(ProgPoint.after(0u32), .Move { from: .Reg(r0), to: .Reg(r2) })],
+        allocs: [.Reg(r0), .Reg(r1), .Reg(r2), .Reg(r1)],
+        inst_alloc_offsets: [0u32, 1u32, 2u32, 4u32],
+        num_spillslots: 0u32,
+        clobbered_callee_saves: [],
+    }
+    let callee_caught = try {
+        verify(func, env, bad_callee)?
+        false
+    } catch {
+        RegAllocError.CheckerError(_) => true
+        _ => ?
+    }
+    assert callee_caught
+
+    // 3. Invalid input: SSA double definition rejected by validate_function.
+    let bad_func = RegAllocFunction {
+        blocks: [RegAllocBlock {
+            inst_start: 0u32,
+            inst_end: 2u32,
+            succs: [],
+            preds: [],
+            block_params_in: [],
+            branch_args: [],
+        }],
+        insts: [
+            RegAllocInst.new([Operand.reg_def(v0)]),
+            RegAllocInst.new([Operand.reg_def(v0)]),
+        ],
+        entry_block: 0u32,
+        num_vregs: 1u32,
+        vreg_classes: [.Int],
+    }
+    let ssa_caught = try {
+        let _ = run(bad_func, env, Options.default())?
+        false
+    } catch {
+        RegAllocError.InvalidInput(_) => true
+        _ => ?
+    }
+    assert ssa_caught
+}
+
+test "Early Def and Late Use timing constraints avoid aliasing and clobbers" {
+    let r0 = PReg.new(0u8, .Int)
+    let r1 = PReg.new(1u8, .Int)
+    let r2 = PReg.new(2u8, .Int)
+    let env = MachineEnv.new()
+    env.preferred_regs_by_class[0u64] = [r0, r1, r2]
+
+    let v0 = VReg.new(0u32, .Int)
+    let v1 = VReg.new(1u32, .Int)
+    let v_early_tmp = VReg.new(2u32, .Int)
+    let v_late_def = VReg.new(3u32, .Int)
+    let v_out = VReg.new(4u32, .Int)
+
+    let insts: Vec<RegAllocInst> = [
+        RegAllocInst.new([Operand.reg_def(v0)]),
+        RegAllocInst.new([Operand.reg_def(v1)]),
+        // Inst 2 has Early Use (v0), Late Use (v1), Early Def (v_early_tmp), Late Def (v_late_def),
+        // and clobbers r0. v1 (Late Use) cannot share with v_early_tmp, v_late_def, or r0!
+        RegAllocInst.with_clobbers(
+            [
+                Operand.reg_use(v0),
+                Operand.new(v1, .Use, .Late, .Reg),
+                Operand.reg_early_def(v_early_tmp),
+                Operand.reg_def(v_late_def),
+            ],
+            [r0],
+        ),
+        RegAllocInst.new([Operand.reg_use(v_late_def), Operand.reg_use(v1), Operand.reg_def(v_out)]),
+        RegAllocInst.ret([Operand.reg_use(v_out)]),
+    ]
+    let func = RegAllocFunction {
+        blocks: [RegAllocBlock {
+            inst_start: 0u32,
+            inst_end: insts.len().to_u32(),
+            succs: [],
+            preds: [],
+            block_params_in: [],
+            branch_args: [],
+        }],
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 5u32,
+        vreg_classes: Vec.filled<RegClass>(5u64, .Int),
+    }
+
+    let out = run_and_verify_both(func, env)?
+    let a2 = out.inst_allocs(2u32)
+    // Early Def cannot alias Early Use or Late Use; Late Def cannot alias Late Use or Early Def.
+    assert a2[2u64] != a2[0u64]
+    assert a2[2u64] != a2[1u64]
+    assert a2[3u64] != a2[1u64]
+    assert a2[3u64] != a2[2u64]
+    assert a2[1u64] != .Reg(r0)
+}
+
+test "live Early Def and Late Def on same instruction never alias under tight reg pressure" {
+    // Only 2 Int regs: Early Def (live after!) and Late Def (live after!) must get distinct regs.
+    let env = make_test_env(2u8, 0u8, false, 0u8)
+    let v_in = VReg.new(0u32, .Int)
+    let v_ed = VReg.new(1u32, .Int)
+    let v_ld = VReg.new(2u32, .Int)
+    let v_sum = VReg.new(3u32, .Int)
+
+    let insts: Vec<RegAllocInst> = [
+        RegAllocInst.new([Operand.reg_def(v_in)]),
+        RegAllocInst.new([
+            Operand.reg_use(v_in),
+            Operand.reg_early_def(v_ed),
+            Operand.reg_def(v_ld),
+        ]),
+        RegAllocInst.new([Operand.reg_use(v_ed), Operand.reg_use(v_ld), Operand.reg_def(v_sum)]),
+        RegAllocInst.ret([Operand.reg_use(v_sum)]),
+    ]
+    let func = RegAllocFunction {
+        blocks: [RegAllocBlock {
+            inst_start: 0u32,
+            inst_end: insts.len().to_u32(),
+            succs: [],
+            preds: [],
+            block_params_in: [],
+            branch_args: [],
+        }],
+        insts: move insts,
+        entry_block: 0u32,
+        num_vregs: 4u32,
+        vreg_classes: Vec.filled<RegClass>(4u64, .Int),
+    }
+
+    let out = run_and_verify_both(func, env)?
+    let a1 = out.inst_allocs(1u32)
+    assert a1[1u64] != a1[0u64]
+    assert a1[1u64] != a1[2u64]
+}
