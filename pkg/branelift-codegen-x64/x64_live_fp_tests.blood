@@ -1,0 +1,389 @@
+/// Live native x86-64 CPU execution tests for stack slots, memory load/store,
+/// scalar `f64`/`f32` floating-point ops, register-spilling stress, and indirect calls.
+namespace branelift_codegen_x64
+
+priv fn run_jit_1_f64(code: [u8], a0: f64) -> f64 needs { branelift_jit_mem.JitSys } {
+    let reg = try { branelift_jit_mem.CodeRegion.from_code(code)? } catch { _ => { assert false; return 0.0 } }
+    defer branelift_jit_mem.CodeRegion.free(move reg)
+    try { reg.call_1_f64(0u64, a0)? } catch { _ => { assert false; 0.0 } }
+}
+
+priv fn run_jit_2_f64(code: [u8], a0: f64, a1: f64) -> f64 needs { branelift_jit_mem.JitSys } {
+    let reg = try { branelift_jit_mem.CodeRegion.from_code(code)? } catch { _ => { assert false; return 0.0 } }
+    defer branelift_jit_mem.CodeRegion.free(move reg)
+    try { reg.call_2_f64(0u64, a0, a1)? } catch { _ => { assert false; 0.0 } }
+}
+
+priv fn run_jit_1_f32(code: [u8], a0: f32) -> f32 needs { branelift_jit_mem.JitSys } {
+    let reg = try { branelift_jit_mem.CodeRegion.from_code(code)? } catch { _ => { assert false; return 0.0f32 } }
+    defer branelift_jit_mem.CodeRegion.free(move reg)
+    try { reg.call_1_f32(0u64, a0)? } catch { _ => { assert false; 0.0f32 } }
+}
+
+priv fn run_jit_2_f32(code: [u8], a0: f32, a1: f32) -> f32 needs { branelift_jit_mem.JitSys } {
+    let reg = try { branelift_jit_mem.CodeRegion.from_code(code)? } catch { _ => { assert false; return 0.0f32 } }
+    defer branelift_jit_mem.CodeRegion.free(move reg)
+    try { reg.call_2_f32(0u64, a0, a1)? } catch { _ => { assert false; 0.0f32 } }
+}
+
+test "live x64 stack_slot stack_store stack_load stack_addr and memory load store" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+
+    // 1. Stack slot roundtrip via stack_store, stack_load, and pointer store/load via stack_addr.
+    let ss_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("stack_mem"),
+        live_sig([branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let b = branelift_frontend.FunctionBuilder.new(move ss_fn)
+    let slot = b.create_sized_stack_slot(branelift_ir.StackSlotData.new(.ExplicitSlot, 16u32, 3u8))
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let ps = b.block_params(entry).to_vec()
+    let _ = b.ins_stack_store(ps[0], slot, 0i32)
+    let addr = b.ins_stack_addr(branelift_ir.I64, slot, 0i32)
+    let _ = b.ins_store(branelift_ir.MemFlags.trusted(), ps[1], addr, 8i32)
+    let v0 = b.ins_stack_load(branelift_ir.I64, slot, 8i32)
+    let v1 = b.ins_load(branelift_ir.I64, branelift_ir.MemFlags.trusted(), addr, 0i32)
+    let sum = b.ins_iadd(v0, v1)
+    let _ = b.ins_return([sum])
+
+    let c_ss = compile_for_jit(b.finalize())?
+    assert run_jit_2_i64(c_ss.bytes.view_of(), 1234i64, 5678i64) == 6912i64
+
+    // 2. External DataRegion memory store + load via pointer argument.
+    let mem_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("heap_rw"),
+        live_sig([branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let mb = branelift_frontend.FunctionBuilder.new(move mem_fn)
+    let me = mb.create_block()
+    mb.append_block_params_for_function_params(me)
+    mb.switch_to_block(me)
+    mb.seal_block(me)
+    let ptr = mb.block_params(me)[0]
+    let old = mb.ins_load(branelift_ir.I64, branelift_ir.MemFlags.trusted(), ptr, 0i32)
+    let updated = mb.ins_iadd_imm(old, 100i64)
+    let _ = mb.ins_store(branelift_ir.MemFlags.trusted(), updated, ptr, 8i32)
+    let readback = mb.ins_load(branelift_ir.I64, branelift_ir.MemFlags.trusted(), ptr, 8i32)
+    let _ = mb.ins_return([readback])
+
+    let c_mem = compile_for_jit(mb.finalize())?
+    let code_reg = branelift_jit_mem.CodeRegion.from_code(c_mem.bytes.view_of())?
+    defer branelift_jit_mem.CodeRegion.free(move code_reg)
+    let data = branelift_jit_mem.DataRegion.alloc(32u64)?
+    defer branelift_jit_mem.DataRegion.free(move data)
+    // Store 42 (little-endian) at offset 0.
+    data.write(0u64, [42u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+    let got = code_reg.call_1_ptr_i64(0u64, data.addr())?
+    assert got == 142i64
+    }
+    }
+}
+
+test "live x64 floating-point f64 and f32 arithmetic sqrt neg abs fcmp and conversions" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+
+    // f64: ((a + b) * (a - b)) / 2.0
+    let f64_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("f64_ops"),
+        live_sig([branelift_ir.F64, branelift_ir.F64], [branelift_ir.F64]),
+    )
+    let b = branelift_frontend.FunctionBuilder.new(move f64_fn)
+    let e = b.create_block()
+    b.append_block_params_for_function_params(e)
+    b.switch_to_block(e)
+    b.seal_block(e)
+    let ps = b.block_params(e).to_vec()
+    let add = b.ins_fadd(ps[0], ps[1])
+    let sub = b.ins_fsub(ps[0], ps[1])
+    let mul = b.ins_fmul(add, sub)
+    let two = b.ins_f64const(2.0)
+    let div = b.ins_fdiv(mul, two)
+    let _ = b.ins_return([div])
+    let c_f64 = compile_for_jit(b.finalize())?
+    // ((5 + 3) * (5 - 3)) / 2 = 8.0
+    assert run_jit_2_f64(c_f64.bytes.view_of(), 5.0, 3.0) == 8.0
+
+    // f64: sqrt(fabs(fneg(x)))
+    let sqrt_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("f64_sqrt_neg_abs"),
+        live_sig([branelift_ir.F64], [branelift_ir.F64]),
+    )
+    let sb = branelift_frontend.FunctionBuilder.new(move sqrt_fn)
+    let se = sb.create_block()
+    sb.append_block_params_for_function_params(se)
+    sb.switch_to_block(se)
+    sb.seal_block(se)
+    let x = sb.block_params(se)[0]
+    let neg_x = sb.ins_fneg(x)
+    let abs_x = sb.ins_fabs(neg_x)
+    let r = sb.ins_fsqrt(abs_x)
+    let _ = sb.ins_return([r])
+    let c_sqrt = compile_for_jit(sb.finalize())?
+    assert run_jit_1_f64(c_sqrt.bytes.view_of(), 81.0) == 9.0
+    assert run_jit_1_f64(c_sqrt.bytes.view_of(), -16.0) == 4.0
+
+    // f32: fadd, fpromote -> f64 -> fdemote -> f32
+    let f32_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("f32_ops"),
+        live_sig([branelift_ir.F32, branelift_ir.F32], [branelift_ir.F32]),
+    )
+    let fb = branelift_frontend.FunctionBuilder.new(move f32_fn)
+    let fe = fb.create_block()
+    fb.append_block_params_for_function_params(fe)
+    fb.switch_to_block(fe)
+    fb.seal_block(fe)
+    let fps = fb.block_params(fe).to_vec()
+    let sum32 = fb.ins_fadd(fps[0], fps[1])
+    let prom = fb.ins_fpromote(branelift_ir.F64, sum32)
+    let half = fb.ins_f64const(0.5)
+    let scaled = fb.ins_fmul(prom, half)
+    let dem = fb.ins_fdemote(branelift_ir.F32, scaled)
+    let _ = fb.ins_return([dem])
+    let c_f32 = compile_for_jit(fb.finalize())?
+    assert run_jit_2_f32(c_f32.bytes.view_of(), 3.0f32, 7.0f32) == 5.0f32
+
+    // f32 sqrt & fneg
+    let f32u_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("f32_neg_sqrt"),
+        live_sig([branelift_ir.F32], [branelift_ir.F32]),
+    )
+    let fub = branelift_frontend.FunctionBuilder.new(move f32u_fn)
+    let fue = fub.create_block()
+    fub.append_block_params_for_function_params(fue)
+    fub.switch_to_block(fue)
+    fub.seal_block(fue)
+    let fx = fub.block_params(fue)[0]
+    let fsq = fub.ins_fsqrt(fx)
+    let fng = fub.ins_fneg(fsq)
+    let _ = fub.ins_return([fng])
+    let c_f32u = compile_for_jit(fub.finalize())?
+    assert run_jit_1_f32(c_f32u.bytes.view_of(), 25.0f32) == -5.0f32
+
+    // fcvt_from_sint -> fadd(0.75) -> fcmp(GreaterThan, a_as_f64) -> fcvt_to_sint + bitcast roundtrip
+    let cvt_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("fcvt_fcmp"),
+        live_sig([branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let cb = branelift_frontend.FunctionBuilder.new(move cvt_fn)
+    let ce = cb.create_block()
+    cb.append_block_params_for_function_params(ce)
+    cb.switch_to_block(ce)
+    cb.seal_block(ce)
+    let cps = cb.block_params(ce).to_vec()
+    let fa = cb.ins_fcvt_from_sint(branelift_ir.F64, cps[0])
+    let fb_v = cb.ins_fcvt_from_sint(branelift_ir.F64, cps[1])
+    let fsum = cb.ins_fadd(fa, fb_v)
+    let bits = cb.ins_bitcast(branelift_ir.I64, branelift_ir.MemFlags.new(), fsum)
+    let fsum2 = cb.ins_bitcast(branelift_ir.F64, branelift_ir.MemFlags.new(), bits)
+    let cmp_gt = cb.ins_fcmp(.GreaterThan, fa, fb_v)
+    let cmp_i64 = cb.ins_uextend(branelift_ir.I64, cmp_gt)
+    let trunc = cb.ins_fcvt_to_sint(branelift_ir.I64, fsum2)
+    let out = cb.ins_iadd(trunc, cmp_i64)
+    let _ = cb.ins_return([out])
+    let c_cvt = compile_for_jit(cb.finalize())?
+    // 10 + 3 + (10 > 3 ? 1 : 0) = 14
+    assert run_jit_2_i64(c_cvt.bytes.view_of(), 10i64, 3i64) == 14i64
+    // -5 + 2 + (-5 > 2 ? 1 : 0) = -3
+    assert run_jit_2_i64(c_cvt.bytes.view_of(), -5i64, 2i64) == -3i64
+    }
+    }
+}
+
+test "live x64 register-spilling stress test with 20 simultaneously live i64 values" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+
+    // Build 20 distinct live i64 values derived from `x`: v_k = (x + k) * (k + 1) for k = 1..20.
+    // All 20 values are materialized BEFORE any of them are summed, forcing heavy spilling
+    // across our 13 allocatable GPRs (and exercising callee-saved GP save/restore + reloads).
+    let spill_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("spill20"),
+        live_sig([branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let b = branelift_frontend.FunctionBuilder.new(move spill_fn)
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let x = b.block_params(entry)[0]
+
+    let vals: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(20u64)
+    for k in 1i64..=20i64 {
+        let t = b.ins_iadd_imm(x, k)
+        let v = b.ins_imul_imm(t, k + 1i64)
+        vals.push(v)
+    }
+
+    // Combine all 20 values in reverse order so earliest-defined values stay live longest!
+    let acc = vals[0]
+    let idx: u64 = 20u64
+    while idx > 1u64 {
+        idx -= 1u64
+        acc = b.ins_iadd(acc, vals[idx])
+    }
+    let _ = b.ins_return([acc])
+
+    let compiled = compile_for_jit(b.finalize())?
+    assert compiled.num_spillslots > 0u32
+    assert (compiled.stack_frame_size & 15u32) == 0u32
+
+    // Expected sum for x: sum_{k=1..20} (x + k)*(k + 1)
+    // = x * sum_{k=1..20}(k+1) + sum_{k=1..20}(k^2 + k)
+    // = x * 230 + (2870 + 210) = 230*x + 3080.
+    assert run_jit_1_i64(compiled.bytes.view_of(), 0i64) == 3080i64
+    assert run_jit_1_i64(compiled.bytes.view_of(), 1i64) == 3310i64
+    assert run_jit_1_i64(compiled.bytes.view_of(), 10i64) == 5380i64
+    assert run_jit_1_i64(compiled.bytes.view_of(), -5i64) == 1930i64
+    }
+    }
+}
+
+test "live x64 call_indirect across two JIT-compiled functions" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+
+    // Callee: f(a, b) = a * 3 + b
+    let callee_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("callee_mul3_add"),
+        live_sig([branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let cb = branelift_frontend.FunctionBuilder.new(move callee_fn)
+    let ce = cb.create_block()
+    cb.append_block_params_for_function_params(ce)
+    cb.switch_to_block(ce)
+    cb.seal_block(ce)
+    let cps = cb.block_params(ce).to_vec()
+    let t = cb.ins_imul_imm(cps[0], 3i64)
+    let s = cb.ins_iadd(t, cps[1])
+    let _ = cb.ins_return([s])
+    let c_callee = compile_for_jit(cb.finalize())?
+
+    // Caller: g(fn_ptr, a, b) = fn_ptr(a, b) + a + b (tests live values surviving across call!).
+    let caller_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("caller_indirect"),
+        live_sig([branelift_ir.I64, branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let gb = branelift_frontend.FunctionBuilder.new(move caller_fn)
+    let sig_ref = gb.import_signature(live_sig([branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]))
+    let ge = gb.create_block()
+    gb.append_block_params_for_function_params(ge)
+    gb.switch_to_block(ge)
+    gb.seal_block(ge)
+    let gps = gb.block_params(ge).to_vec()
+    let call_inst = gb.ins_call_indirect(sig_ref, gps[0], [gps[1], gps[2]])
+    let cres = gb.inst_results(call_inst)[0]
+    let t1 = gb.ins_iadd(cres, gps[1])
+    let t2 = gb.ins_iadd(t1, gps[2])
+    let _ = gb.ins_return([t2])
+    let c_caller = compile_for_jit(gb.finalize())?
+
+    let callee_reg = branelift_jit_mem.CodeRegion.from_code(c_callee.bytes.view_of())?
+    defer branelift_jit_mem.CodeRegion.free(move callee_reg)
+    let caller_reg = branelift_jit_mem.CodeRegion.from_code(c_caller.bytes.view_of())?
+    defer branelift_jit_mem.CodeRegion.free(move caller_reg)
+    let fn_addr = callee_reg.entry_addr(0u64)?.to_i64()
+    // (7 * 3 + 5) + 7 + 5 = 38
+    let got = caller_reg.call_3_i64(0u64, fn_addr, 7i64, 5i64)?
+    assert got == 38i64
+    }
+    }
+}
+
+test "live x64 bitrev fcvt_uint fmin fmax and critical-edge spill across branch" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+        // 1. bitrev(0x8000_0000_0000_0001) == 0x8000_0000_0000_0001; bitrev(1) == 1 << 63
+        let c_bitrev = build_unary_i64("bitrev", .Bitrev)?
+        assert run_jit_1_i64(c_bitrev.bytes.view_of(), 1i64) == (-9223372036854775807i64 - 1i64)
+        assert run_jit_1_i64(c_bitrev.bytes.view_of(), 0x0000_0000_0000_000Fu64.to_i64()) == 0xF000_0000_0000_0000u64.to_i64()
+
+        // 2. fcvt_from_uint (including high bit >= 2^63) and fcvt_to_uint roundtrip
+        let ucvt_fn = branelift_ir.Function.with_name_signature(
+            branelift_ir.ExternalName.testcase("fcvt_uint"),
+            live_sig([branelift_ir.I64], [branelift_ir.I64]),
+        )
+        let ub = branelift_frontend.FunctionBuilder.new(move ucvt_fn)
+        let ue = ub.create_block()
+        ub.append_block_params_for_function_params(ue)
+        ub.switch_to_block(ue)
+        ub.seal_block(ue)
+        let ux = ub.block_params(ue)[0]
+        let uf = ub.ins_fcvt_from_uint(branelift_ir.F64, ux)
+        let back = ub.ins_fcvt_to_uint(branelift_ir.I64, uf)
+        let _ = ub.ins_return([back])
+        let c_ucvt = compile_for_jit(ub.finalize())?
+        assert run_jit_1_i64(c_ucvt.bytes.view_of(), 123456i64) == 123456i64
+        // 2^63 = 0x8000_0000_0000_0000 is exactly representable in IEEE-754 f64!
+        let two63 = -9223372036854775807i64 - 1i64
+        assert run_jit_1_i64(c_ucvt.bytes.view_of(), two63) == two63
+
+        // 3. fmin / fmax on f64
+        let fmm_fn = branelift_ir.Function.with_name_signature(
+            branelift_ir.ExternalName.testcase("fmin_fmax"),
+            live_sig([branelift_ir.F64, branelift_ir.F64], [branelift_ir.F64]),
+        )
+        let fmb = branelift_frontend.FunctionBuilder.new(move fmm_fn)
+        let fme = fmb.create_block()
+        fmb.append_block_params_for_function_params(fme)
+        fmb.switch_to_block(fme)
+        fmb.seal_block(fme)
+        let fmps = fmb.block_params(fme).to_vec()
+        let lo = fmb.ins_fmin(fmps[0], fmps[1])
+        let hi = fmb.ins_fmax(fmps[0], fmps[1])
+        let diff = fmb.ins_fsub(hi, lo)
+        let _ = fmb.ins_return([diff])
+        let c_fmm = compile_for_jit(fmb.finalize())?
+        assert run_jit_2_f64(c_fmm.bytes.view_of(), 3.5, 10.0) == 6.5
+        assert run_jit_2_f64(c_fmm.bytes.view_of(), 10.0, 3.5) == 6.5
+
+        // 4. 18 simultaneously live values surviving across a conditional branch + critical edge
+        let sb_fn = branelift_ir.Function.with_name_signature(
+            branelift_ir.ExternalName.testcase("spill_branch"),
+            live_sig([branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+        )
+        let sbb = branelift_frontend.FunctionBuilder.new(move sb_fn)
+        let sb0 = sbb.create_block()
+        let sb_alt = sbb.create_block()
+        let sb_end = sbb.create_block()
+        sbb.append_block_params_for_function_params(sb0)
+        let bonus = sbb.append_block_param(sb_end, branelift_ir.I64)
+
+        sbb.switch_to_block(sb0)
+        let sbps = sbb.block_params(sb0).to_vec()
+        let live_vs: Vec<branelift_ir.Value> = Vec.with_capacity<branelift_ir.Value>(18u64)
+        for k in 1i64..=18i64 {
+            live_vs.push(sbb.ins_iadd_imm(sbps[0], k))
+        }
+        let cond = sbb.ins_icmp_imm(.SignedGreaterThan, sbps[1], 0i64)
+        let _ = sbb.ins_brif(cond, sb_end, [sbps[1]], sb_alt, [])
+
+        sbb.switch_to_block(sb_alt)
+        let neg_b = sbb.ins_ineg(sbps[1])
+        let _ = sbb.ins_jump(sb_end, [neg_b])
+
+        sbb.switch_to_block(sb_end)
+        let total = bonus
+        for k in 0u64..18u64 {
+            total = sbb.ins_iadd(total, live_vs[k])
+        }
+        let _ = sbb.ins_return([total])
+        sbb.seal_all_blocks()
+
+        let c_sb = compile_for_jit(sbb.finalize())?
+        assert c_sb.num_spillslots > 0u32
+        // sum_{k=1..18}(x + k) + |y| = 18*x + 171 + |y|
+        assert run_jit_2_i64(c_sb.bytes.view_of(), 10i64, 5i64) == 356i64
+        assert run_jit_2_i64(c_sb.bytes.view_of(), 10i64, -7i64) == 358i64
+    }
+    }
+}

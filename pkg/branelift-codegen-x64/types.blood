@@ -1,0 +1,113 @@
+/// Public output, relocation, trap, error types, and host calling convention detection for `branelift_codegen_x64`.
+namespace branelift_codegen_x64
+
+/// Kind of symbolic relocation emitted inside compiled x86-64 machine code.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CodeRelocKind {
+    CallRel32,
+    PcRel32,
+    Abs64,
+}
+
+/// A relocation record mapping a byte offset in `CompiledCode.bytes` to a symbolic target.
+@derive(Eq, Hash, Show)
+pub struct CodeReloc {
+    pub offset: u32
+    pub kind: CodeRelocKind
+    pub target: branelift_ir.ExternalName
+    pub addend: i64
+}
+
+/// A trap-site record mapping a byte offset in `CompiledCode.bytes` to its Cranelift `TrapCode`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CodeTrap {
+    pub offset: u32
+    pub code: branelift_ir.TrapCode
+}
+
+/// Final compiled native x86-64 function artifact produced by `compile_function`.
+@derive(Eq)
+pub struct CompiledCode {
+    pub bytes: Vec<u8>
+    pub relocs: Vec<CodeReloc>
+    pub traps: Vec<CodeTrap>
+    pub stack_frame_size: u32
+    pub num_spillslots: u32
+    pub clobbered_callee_saves: Vec<u8>
+}
+
+/// Recoverable code-generation failure produced while lowering, allocating, or emitting a function.
+@derive(Eq, Show)
+pub enum CodegenError {
+    UnsupportedOpcode(branelift_ir.Opcode),
+    UnsupportedType(branelift_ir.Type),
+    RegAllocFailed(str),
+    AsmFailed(str),
+    MissingEntryBlock,
+    InvalidIr(str),
+}
+
+/// Returns the native x86-64 calling convention for the current host operating system:
+/// `WindowsFastcall` on Windows, `SystemV` on Linux and macOS.
+pub fn host_call_conv() -> branelift_ir.CallConv {
+    if std.os.target() is std.os.Os.Windows {
+        branelift_ir.CallConv.WindowsFastcall
+    } else {
+        branelift_ir.CallConv.SystemV
+    }
+}
+
+/// Maps a `branelift_ir.Type` to its x86-64 `branelift_regalloc.RegClass`.
+pub fn reg_class_for_type(ty: branelift_ir.Type) -> branelift_regalloc.RegClass fails { CodegenError } {
+    if ty == branelift_ir.I8 || ty == branelift_ir.I16 || ty == branelift_ir.I32 || ty == branelift_ir.I64 {
+        branelift_regalloc.RegClass.Int
+    } else if ty == branelift_ir.F32 || ty == branelift_ir.F64 {
+        branelift_regalloc.RegClass.Float
+    } else {
+        fail CodegenError.UnsupportedType(ty)
+    }
+}
+
+/// Maps a scalar integer `branelift_ir.Type` to its x86-64 `branelift_x64_asm.Size`.
+pub fn size_for_int_type(ty: branelift_ir.Type) -> branelift_x64_asm.Size fails { CodegenError } {
+    if ty == branelift_ir.I8 {
+        branelift_x64_asm.Size.B8
+    } else if ty == branelift_ir.I16 {
+        branelift_x64_asm.Size.W16
+    } else if ty == branelift_ir.I32 {
+        branelift_x64_asm.Size.L32
+    } else if ty == branelift_ir.I64 {
+        branelift_x64_asm.Size.Q64
+    } else {
+        fail CodegenError.UnsupportedType(ty)
+    }
+}
+
+/// Maps a Cranelift `TrapCode` into a compact `u16` tag for `CodeBuffer.add_trap`.
+pub fn trap_code_to_u16(code: branelift_ir.TrapCode) -> u16 {
+    match code {
+        .StackOverflow => 1u16
+        .HeapOutOfBounds => 2u16
+        .IntegerOverflow => 3u16
+        .IntegerDivisionByZero => 4u16
+        .BadConversionToInteger => 5u16
+        .UnreachableCodeReached => 6u16
+        .User(tag) => 0x8000u16 | tag.to_u16()
+    }
+}
+
+/// Recovers a Cranelift `TrapCode` from the `u16` tag stored in `CodeBuffer`.
+pub fn trap_code_from_u16(raw: u16) -> branelift_ir.TrapCode {
+    if (raw & 0x8000u16) != 0u16 {
+        branelift_ir.TrapCode.User((raw & 0x00FFu16).to_u8())
+    } else {
+        match raw {
+            1u16 => branelift_ir.TrapCode.StackOverflow
+            2u16 => branelift_ir.TrapCode.HeapOutOfBounds
+            3u16 => branelift_ir.TrapCode.IntegerOverflow
+            4u16 => branelift_ir.TrapCode.IntegerDivisionByZero
+            5u16 => branelift_ir.TrapCode.BadConversionToInteger
+            _ => branelift_ir.TrapCode.UnreachableCodeReached
+        }
+    }
+}

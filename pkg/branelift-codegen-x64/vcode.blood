@@ -1,0 +1,316 @@
+/// x86-64 virtual-register machine IR (`X64Inst`, `VBlock`, `VCode`) bridging IR lowering,
+/// `branelift_regalloc`, and `branelift_x64_asm` emission.
+namespace branelift_codegen_x64
+
+/// Binary integer ALU operation kind for `AluRR` / `AluRI`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum X64AluOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+}
+
+/// Shift/rotate operation kind for `ShiftRCl` / `ShiftRI`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum X64ShiftOp {
+    Shl,
+    Shr,
+    Sar,
+    Rol,
+    Ror,
+}
+
+/// Integer division / remainder operation kind for `DivMod`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum X64DivModOp {
+    Sdiv,
+    Udiv,
+    Srem,
+    Urem,
+}
+
+/// Unary integer bit-manipulation / abs operation kind.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum X64BitOp {
+    Clz,
+    Ctz,
+    Popcnt,
+    Bswap,
+    Bitrev,
+    Iabs,
+}
+
+/// Integer extension / truncation kind for `ExtR`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum X64ExtOp {
+    Uextend,
+    Sextend,
+    Ireduce,
+}
+
+/// Integer min / max operation kind.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum X64MinMaxOp {
+    Smin,
+    Smax,
+    Umin,
+    Umax,
+}
+
+/// Binary scalar floating-point operation kind.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum X64FpBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Min,
+    Max,
+}
+
+/// Scalar floating-point rounding mode (`roundss` / `roundsd`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum X64FpRoundOp {
+    Nearest,
+    Floor,
+    Ceil,
+    Trunc,
+}
+
+/// Scalar floating-point conversion / bitcast kind.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum X64FpCvtOp {
+    Fpromote,
+    Fdemote,
+    FcvtFromSint,
+    FcvtFromUint,
+    FcvtToSint,
+    FcvtToUint,
+    BitcastIntToFp,
+    BitcastFpToInt,
+}
+
+/// Virtual-register x86-64 machine instruction (`MachInst`).
+///
+/// Operand indices in `RegAllocOutput.inst_allocs(i)` match the exact operand order pushed
+/// during lowering in `lower.blood` / `lower_inst.blood`.
+pub enum X64Inst {
+    /// Entry marker defining ABI register arguments (emits no bytes).
+    Args { reg_count: u32 },
+    /// Loads a stack-passed incoming ABI argument from `[rbp + rbp_offset]`.
+    LoadIncomingArg { rbp_offset: i32, is_fp: bool, size: branelift_x64_asm.Size },
+    /// Stores a stack-passed outgoing call argument into `[rsp + rsp_offset]`.
+    StoreOutgoingArg { rsp_offset: i32, is_fp: bool, size: branelift_x64_asm.Size },
+    /// Returns from the function (ABI return values already pinned in return regs).
+    Ret,
+    /// Register-to-register move (`Int` or `Float`).
+    MovRR { is_fp: bool, is_f64: bool },
+    /// Loads a 64-bit integer immediate into a GP register.
+    MovImm64 { imm: u64, size: branelift_x64_asm.Size },
+    /// Loads a 32-bit float constant bit pattern into an XMM register.
+    MovF32Bits { bits: u32 },
+    /// Loads a 64-bit float constant bit pattern into an XMM register.
+    MovF64Bits { bits: u64 },
+    /// Loads the address of a symbolic target (`FuncAddr` / `SymbolValue`).
+    LoadSymAddr { sym_idx: u32, addend: i64 },
+    /// Two-address register-register ALU op (`dst = dst op rhs`).
+    AluRR { op: X64AluOp, size: branelift_x64_asm.Size },
+    /// Register-immediate ALU op (`dst = dst op imm32`).
+    AluRI { op: X64AluOp, size: branelift_x64_asm.Size, imm: i32 },
+    /// Two-address integer multiply (`dst = dst * rhs`).
+    ImulRR { size: branelift_x64_asm.Size },
+    /// Three-operand integer multiply by signed 32-bit immediate (`dst = src * imm32`).
+    ImulRI { size: branelift_x64_asm.Size, imm: i32 },
+    /// Two's complement negation (`dst = -dst`).
+    NegR { size: branelift_x64_asm.Size },
+    /// Bitwise NOT (`dst = ~dst`).
+    NotR { size: branelift_x64_asm.Size },
+    /// Shift/rotate by `CL` (`dst = dst shift cl`).
+    ShiftRCl { op: X64ShiftOp, size: branelift_x64_asm.Size },
+    /// Shift/rotate by immediate count (`dst = dst shift imm`).
+    ShiftRI { op: X64ShiftOp, size: branelift_x64_asm.Size, imm: u8 },
+    /// Signed or unsigned division/remainder using fixed `RAX`/`RDX` with trap checks.
+    DivMod { op: X64DivModOp, size: branelift_x64_asm.Size },
+    /// Bit count, byte swap, bit reverse, or integer abs.
+    BitOp { op: X64BitOp, size: branelift_x64_asm.Size },
+    /// Integer min or max (`dst = min/max(lhs, rhs)`).
+    IntMinMax { op: X64MinMaxOp, size: branelift_x64_asm.Size },
+    /// Integer compare producing `0` or `1` in `dst` (`cmp lhs, rhs; setcc`).
+    CmpSetRR { cc: branelift_ir.IntCC, size: branelift_x64_asm.Size },
+    /// Integer compare against `imm32` producing `0` or `1` in `dst`.
+    CmpSetRI { cc: branelift_ir.IntCC, size: branelift_x64_asm.Size, imm: i32 },
+    /// Integer conditional select (`dst = cond != 0 ? if_true : if_false`).
+    SelectInt { size: branelift_x64_asm.Size, cond_size: branelift_x64_asm.Size },
+    /// Floating-point conditional select (`dst = cond != 0 ? if_true : if_false`).
+    SelectFp { is_f64: bool, cond_size: branelift_x64_asm.Size },
+    /// Integer zero-extend, sign-extend, or reduce.
+    ExtR { op: X64ExtOp, src_size: branelift_x64_asm.Size, dst_size: branelift_x64_asm.Size },
+    /// Computes the address of `stack_slot + offset` into `dst`.
+    StackAddr { slot: branelift_ir.StackSlot, offset: i32 },
+    /// Loads a value from `stack_slot + offset` into `dst`.
+    StackLoad {
+        slot: branelift_ir.StackSlot,
+        offset: i32,
+        mem_size: branelift_x64_asm.Size,
+        dst_size: branelift_x64_asm.Size,
+        signed: bool,
+        is_fp: bool,
+    },
+    /// Stores a value into `stack_slot + offset`.
+    StackStore {
+        slot: branelift_ir.StackSlot,
+        offset: i32,
+        mem_size: branelift_x64_asm.Size,
+        is_fp: bool,
+    },
+    /// Loads from `[addr + offset]` into `dst`.
+    Load {
+        offset: i32,
+        mem_size: branelift_x64_asm.Size,
+        dst_size: branelift_x64_asm.Size,
+        signed: bool,
+        is_fp: bool,
+        notrap: bool,
+    },
+    /// Stores `val` into `[addr + offset]`.
+    Store {
+        offset: i32,
+        mem_size: branelift_x64_asm.Size,
+        is_fp: bool,
+        notrap: bool,
+    },
+    /// Binary scalar floating-point op (`dst = dst op rhs`).
+    FpBin { op: X64FpBinOp, is_f64: bool },
+    /// Scalar floating-point square root (`dst = sqrt(src)`).
+    FpSqrt { is_f64: bool },
+    /// Scalar floating-point negation (`dst = -dst`).
+    FpNeg { is_f64: bool },
+    /// Scalar floating-point absolute value (`dst = |dst|`).
+    FpAbs { is_f64: bool },
+    /// Scalar floating-point copysign (`dst = copysign(dst, sgn)`).
+    FpCopysign { is_f64: bool },
+    /// Scalar floating-point compare producing `0` or `1` in GP `dst`.
+    FpCmp { cc: branelift_ir.FloatCC, is_f64: bool },
+    /// Scalar floating-point rounding (`ceil`, `floor`, `trunc`, `nearest`).
+    FpRound { op: X64FpRoundOp, is_f64: bool },
+    /// Scalar floating-point conversion or integer/float bitcast.
+    FpCvt {
+        op: X64FpCvtOp,
+        int_size: branelift_x64_asm.Size,
+        is_f64: bool,
+    },
+    /// Direct symbolic call (`call sym_idx`).
+    CallDirect { sym_idx: u32 },
+    /// Indirect call through a GP register (`call callee_reg` at `callee_op_idx`).
+    CallIndirect { callee_op_idx: u32 },
+    /// Unconditional branch to `target` VBlock.
+    Jmp { target: u32 },
+    /// Conditional branch testing `cond != 0`.
+    JmpIf { cond_size: branelift_x64_asm.Size, taken: u32, not_taken: u32 },
+    /// Fused integer compare-and-branch (`cmp lhs, rhs; jcc taken; jmp not_taken`).
+    JmpIfCmpRR { cc: branelift_ir.IntCC, size: branelift_x64_asm.Size, taken: u32, not_taken: u32 },
+    /// Fused integer compare-immediate-and-branch (`cmp lhs, imm; jcc taken; jmp not_taken`).
+    JmpIfCmpRI {
+        cc: branelift_ir.IntCC,
+        size: branelift_x64_asm.Size,
+        imm: i32,
+        taken: u32,
+        not_taken: u32,
+    },
+    /// Indexed jump table branch (`br_table`).
+    BrTable { idx_size: branelift_x64_asm.Size, default_target: u32, targets: Vec<u32> },
+    /// Unconditional trap (`ud2` + trap metadata).
+    Trap { code: branelift_ir.TrapCode },
+    /// Conditional trap (`trapz` when `trap_on_zero` is true, `trapnz` when false).
+    TrapIf { cond_size: branelift_x64_asm.Size, trap_on_zero: bool, code: branelift_ir.TrapCode },
+    /// No-operation.
+    Nop,
+}
+
+/// A basic block inside `VCode`, owning a contiguous slice of `X64Inst`s and CFG metadata.
+pub struct VBlock {
+    pub inst_start: u32
+    pub inst_end: u32
+    pub succs: Vec<u32>
+    pub preds: Vec<u32>
+    pub block_params_in: Vec<branelift_regalloc.VReg>
+    pub branch_args: Vec<Vec<branelift_regalloc.VReg>>
+}
+
+/// Complete lowered virtual-register machine function ready for `branelift_regalloc.run`
+/// and `branelift_x64_asm` emission.
+pub struct VCode {
+    pub abi: X64Abi
+    pub blocks: Vec<VBlock>
+    pub insts: Vec<X64Inst>
+    pub ra_insts: Vec<branelift_regalloc.RegAllocInst>
+    pub entry_block: u32
+    pub num_vregs: u32
+    pub vreg_classes: Vec<branelift_regalloc.RegClass>
+    pub symbols: Vec<branelift_ir.ExternalName>
+    pub stack_slot_sizes: Vec<u32>
+    pub stack_slot_aligns: Vec<u32>
+    pub has_calls: bool
+    pub max_outgoing_arg_bytes: u32
+    pub uses_float: bool
+}
+
+/// Builds a `branelift_regalloc.RegAllocFunction` view of `vcode` for register allocation.
+pub fn VCode.to_regalloc_function(vcode: VCode) -> branelift_regalloc.RegAllocFunction {
+    let ra_blocks: Vec<branelift_regalloc.RegAllocBlock> =
+        Vec.with_capacity<branelift_regalloc.RegAllocBlock>(vcode.blocks.len())
+    for i in 0u64..vcode.blocks.len() {
+        let b = vcode.blocks[i]
+        let bargs: Vec<Vec<branelift_regalloc.VReg>> =
+            Vec.with_capacity<Vec<branelift_regalloc.VReg>>(b.branch_args.len())
+        for j in 0u64..b.branch_args.len() {
+            bargs.push(b.branch_args[j].clone())
+        }
+        ra_blocks.push(branelift_regalloc.RegAllocBlock {
+            inst_start: b.inst_start,
+            inst_end: b.inst_end,
+            succs: b.succs.clone(),
+            preds: b.preds.clone(),
+            block_params_in: b.block_params_in.clone(),
+            branch_args: move bargs,
+        })
+    }
+
+    let ra_insts: Vec<branelift_regalloc.RegAllocInst> =
+        Vec.with_capacity<branelift_regalloc.RegAllocInst>(vcode.ra_insts.len())
+    for i in 0u64..vcode.ra_insts.len() {
+        let ri = vcode.ra_insts[i]
+        ra_insts.push(branelift_regalloc.RegAllocInst {
+            operands: ri.operands.clone(),
+            clobbers: ri.clobbers.clone(),
+            is_ret: ri.is_ret,
+            is_branch: ri.is_branch,
+        })
+    }
+
+    branelift_regalloc.RegAllocFunction {
+        blocks: move ra_blocks,
+        insts: move ra_insts,
+        entry_block: vcode.entry_block,
+        num_vregs: vcode.num_vregs,
+        vreg_classes: vcode.vreg_classes.clone(),
+    }
+}
+
+/// Maps a Cranelift `IntCC` to the corresponding x86-64 `branelift_x64_asm.Cc`.
+pub fn int_cc_to_x64(cc: branelift_ir.IntCC) -> branelift_x64_asm.Cc {
+    match cc {
+        .Equal => branelift_x64_asm.Cc.Z
+        .NotEqual => branelift_x64_asm.Cc.NZ
+        .SignedLessThan => branelift_x64_asm.Cc.L
+        .SignedGreaterThanOrEqual => branelift_x64_asm.Cc.NL
+        .SignedGreaterThan => branelift_x64_asm.Cc.NLE
+        .SignedLessThanOrEqual => branelift_x64_asm.Cc.LE
+        .UnsignedLessThan => branelift_x64_asm.Cc.B
+        .UnsignedGreaterThanOrEqual => branelift_x64_asm.Cc.NB
+        .UnsignedGreaterThan => branelift_x64_asm.Cc.NBE
+        .UnsignedLessThanOrEqual => branelift_x64_asm.Cc.BE
+    }
+}

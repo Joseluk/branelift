@@ -1,0 +1,513 @@
+/// Top-level IR-to-`VCode` lowering driver: SSA value mapping, alias resolution,
+/// `icmp`+`brif` fusion analysis, ABI entry parameter setup, and critical-edge splitting.
+namespace branelift_codegen_x64
+
+/// Mutable lowering state translating a `branelift_ir.Function` into `VCode`.
+priv struct LowerContext {
+    pub abi: X64Abi
+    pub value_to_vreg: Map<u32, branelift_regalloc.VReg>
+    pub block_to_vblock: Map<u32, u32>
+    pub vreg_classes: Vec<branelift_regalloc.RegClass>
+    pub insts: Vec<X64Inst>
+    pub ra_insts: Vec<branelift_regalloc.RegAllocInst>
+    pub blocks: Vec<VBlock>
+    pub symbols: Vec<branelift_ir.ExternalName>
+    pub has_calls: bool
+    pub max_outgoing_arg_bytes: u32
+    pub uses_float: bool
+    pub fused_skip_insts: Map<u32, bool>
+}
+
+/// Allocates a fresh virtual register of `class` in `ctx`.
+priv fn ctx_alloc_vreg(
+    mut ctx: LowerContext,
+    class: branelift_regalloc.RegClass,
+) -> branelift_regalloc.VReg {
+    let idx = ctx.vreg_classes.len().to_u32()
+    ctx.vreg_classes.push(class)
+    if class is .Float {
+        ctx.uses_float = true
+    }
+    branelift_regalloc.VReg.new(idx, class)
+}
+
+/// Returns the `VReg` mapped to canonical IR value `val` (resolving alias chains first),
+/// allocating one if not yet assigned.
+priv fn ctx_get_or_alloc_vreg(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    val: branelift_ir.Value,
+) -> branelift_regalloc.VReg fails { CodegenError } {
+    let canon = func.dfg.resolve_aliases(val)
+    let key = canon.as_u32()
+    if ctx.value_to_vreg.get_view(key) is .Some(v) {
+        return v.to_owned()
+    }
+    let ty = func.dfg.value_type(canon)
+    let cls = reg_class_for_type(ty)?
+    let vreg = ctx_alloc_vreg(mut ctx, cls)
+    ctx.value_to_vreg.insert(key, vreg)
+    vreg
+}
+
+/// Maps an IR `Block` to its lowered `VBlock` index.
+priv fn ctx_vblock_of(
+    ctx: LowerContext,
+    block: branelift_ir.Block,
+) -> u32 fails { CodegenError } {
+    let .Some(idx) = ctx.block_to_vblock.get_view(block.as_u32()) else {
+        fail CodegenError.InvalidIr("branch target block is not in function layout")
+    }
+    idx.to_owned()
+}
+
+/// Interns an external symbol name into `ctx.symbols`, returning its dense `u32` index.
+priv fn ctx_intern_symbol(
+    mut ctx: LowerContext,
+    move name: branelift_ir.ExternalName,
+) -> u32 {
+    for i in 0u64..ctx.symbols.len() {
+        if ctx.symbols[i] == name {
+            return i.to_u32()
+        }
+    }
+    let idx = ctx.symbols.len().to_u32()
+    ctx.symbols.push(move name)
+    idx
+}
+
+/// Appends one machine instruction and its matching `RegAllocInst` in lockstep.
+priv fn ctx_push_inst(
+    mut ctx: LowerContext,
+    move inst: X64Inst,
+    move ra: branelift_regalloc.RegAllocInst,
+) {
+    ctx.insts.push(move inst)
+    ctx.ra_insts.push(move ra)
+}
+
+/// Resolves a `BlockCall`'s argument values into a `Vec<VReg>`.
+priv fn ctx_lower_block_call_args(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    bc: branelift_ir.BlockCall,
+) -> Vec<branelift_regalloc.VReg> fails { CodegenError } {
+    let args = func.dfg.block_call_args(bc)
+    let out: Vec<branelift_regalloc.VReg> = Vec.with_capacity<branelift_regalloc.VReg>(args.len)
+    for i in 0u64..args.len {
+        let v = ctx_get_or_alloc_vreg(mut ctx, func, args[i])?
+        out.push(v)
+    }
+    out
+}
+
+/// Lowers `func` under `abi` into a validated `VCode` ready for register allocation.
+pub fn lower_function(
+    func: branelift_ir.Function,
+    move abi: X64Abi,
+) -> VCode fails { CodegenError } {
+    let .Some(entry_ir) = func.layout.entry_block() else {
+        fail CodegenError.MissingEntryBlock
+    }
+
+    let ir_blocks = func.layout.blocks_vec()
+    if ir_blocks.is_empty() {
+        fail CodegenError.MissingEntryBlock
+    }
+
+    // Check whether any block branches back to `entry_ir`. If so, prepend a synthetic
+    // prologue block so `entry_block` never has `block_params_in` (regalloc invariant).
+    let entry_has_preds = block_has_incoming_edges(func, ir_blocks, entry_ir)
+    let base_offset: u32 = if entry_has_preds { 1u32 } else { 0u32 }
+
+    let block_to_vblock: Map<u32, u32> = Map.new<u32, u32>()
+    for i in 0u64..ir_blocks.len() {
+        block_to_vblock.insert(ir_blocks[i].as_u32(), i.to_u32() + base_offset)
+    }
+
+    let fused_skip_insts = find_fusable_icmp_insts(func, ir_blocks)
+
+    let ctx = LowerContext {
+        abi: move abi,
+        value_to_vreg: Map.new<u32, branelift_regalloc.VReg>(),
+        block_to_vblock: move block_to_vblock,
+        vreg_classes: Vec.new<branelift_regalloc.RegClass>(),
+        insts: Vec.new<X64Inst>(),
+        ra_insts: Vec.new<branelift_regalloc.RegAllocInst>(),
+        blocks: Vec.new<VBlock>(),
+        symbols: Vec.new<branelift_ir.ExternalName>(),
+        has_calls: false,
+        max_outgoing_arg_bytes: 0u32,
+        uses_float: false,
+        fused_skip_insts: move fused_skip_insts,
+    }
+
+    let entry_sig_layout = ctx.abi.compute_call_layout(func.signature, true)?
+    let entry_params = func.dfg.block_params(entry_ir)
+    if entry_params.len() > entry_sig_layout.arg_locs.len() {
+        fail CodegenError.InvalidIr("entry block has more parameters than function signature")
+    }
+
+    // If `entry_ir` has incoming predecessors, emit synthetic VBlock 0 for ABI args -> jump.
+    if entry_has_preds {
+        let start = ctx.insts.len().to_u32()
+        let arg_vregs: Vec<branelift_regalloc.VReg> = Vec.with_capacity<branelift_regalloc.VReg>(entry_params.len())
+        for i in 0u64..entry_params.len() {
+            let ty = func.dfg.value_type(entry_params[i])
+            let cls = reg_class_for_type(ty)?
+            arg_vregs.push(ctx_alloc_vreg(mut ctx, cls))
+        }
+        emit_entry_arg_defs(mut ctx, func, arg_vregs.view_of(), entry_sig_layout)?
+        let target_vb = ctx_vblock_of(ctx, entry_ir)?
+        ctx_push_inst(mut ctx, .Jmp { target: target_vb }, branelift_regalloc.RegAllocInst.branch(Vec.new<branelift_regalloc.Operand>()))
+        let end = ctx.insts.len().to_u32()
+        ctx.blocks.push(VBlock {
+            inst_start: start,
+            inst_end: end,
+            succs: [target_vb],
+            preds: Vec.new<u32>(),
+            block_params_in: Vec.new<branelift_regalloc.VReg>(),
+            branch_args: [move arg_vregs],
+        })
+    }
+
+    // Lower every IR block in layout order.
+    for bi in 0u64..ir_blocks.len() {
+        let ir_blk = ir_blocks[bi]
+        let is_direct_entry = !entry_has_preds && ir_blk == entry_ir
+        let params = func.dfg.block_params(ir_blk)
+        let param_vregs: Vec<branelift_regalloc.VReg> = Vec.with_capacity<branelift_regalloc.VReg>(params.len())
+        for p_idx in 0u64..params.len() {
+            let v = ctx_get_or_alloc_vreg(mut ctx, func, params[p_idx])?
+            param_vregs.push(v)
+        }
+
+        let inst_start = ctx.insts.len().to_u32()
+        if is_direct_entry {
+            emit_entry_arg_defs(mut ctx, func, param_vregs.view_of(), entry_sig_layout)?
+        }
+
+        let succs: Vec<u32> = Vec.new<u32>()
+        let branch_args: Vec<Vec<branelift_regalloc.VReg>> = Vec.new<Vec<branelift_regalloc.VReg>>()
+
+        let ir_insts = func.layout.block_insts_vec(ir_blk)
+        for ii in 0u64..ir_insts.len() {
+            let ir_inst = ir_insts[ii]
+            if ctx.fused_skip_insts.contains(ir_inst.as_u32()) {
+                continue
+            }
+            lower_instruction(mut ctx, func, ir_blk, ir_inst, mut succs, mut branch_args)?
+        }
+
+        // Every VBlock must contain at least one instruction for regalloc.
+        if ctx.insts.len().to_u32() == inst_start {
+            ctx_push_inst(
+                mut ctx,
+                .Trap { code: branelift_ir.TRAP_UNREACHABLE_CODE_REACHED },
+                branelift_regalloc.RegAllocInst.new(Vec.new<branelift_regalloc.Operand>()),
+            )
+        }
+        let inst_end = ctx.insts.len().to_u32()
+
+        let block_params_in = if is_direct_entry {
+            Vec.new<branelift_regalloc.VReg>()
+        } else {
+            move param_vregs
+        }
+
+        ctx.blocks.push(VBlock {
+            inst_start,
+            inst_end,
+            succs: move succs,
+            preds: Vec.new<u32>(),
+            block_params_in: move block_params_in,
+            branch_args: move branch_args,
+        })
+    }
+
+    // Build CFG predecessors and split any critical edges that carry block parameters.
+    rebuild_preds(mut ctx.blocks)
+    split_critical_edges(mut ctx)
+    rebuild_preds(mut ctx.blocks)
+
+    // Collect explicit stack slot sizes and alignments.
+    let num_slots = func.stack_slots.len()
+    let slot_sizes: Vec<u32> = Vec.with_capacity<u32>(num_slots)
+    let slot_aligns: Vec<u32> = Vec.with_capacity<u32>(num_slots)
+    for si in 0u64..num_slots {
+        let sdata = func.stack_slots.at(branelift_ir.StackSlot.from_u32(si.to_u32()))
+        slot_sizes.push(sdata.size)
+        let shift = if sdata.align_shift > 12u8 { 12u8 } else { sdata.align_shift }
+        slot_aligns.push(1u32 << shift.to_u32())
+    }
+
+    VCode {
+        abi: move ctx.abi,
+        blocks: move ctx.blocks,
+        insts: move ctx.insts,
+        ra_insts: move ctx.ra_insts,
+        entry_block: 0u32,
+        num_vregs: ctx.vreg_classes.len().to_u32(),
+        vreg_classes: move ctx.vreg_classes,
+        symbols: move ctx.symbols,
+        stack_slot_sizes: move slot_sizes,
+        stack_slot_aligns: move slot_aligns,
+        has_calls: ctx.has_calls,
+        max_outgoing_arg_bytes: ctx.max_outgoing_arg_bytes,
+        uses_float: ctx.uses_float,
+    }
+}
+
+/// Emits entry `Args` (defining register-passed incoming parameters) and `LoadIncomingArg`
+/// instructions (loading stack-passed incoming parameters from `[rbp + offset]`).
+priv fn emit_entry_arg_defs(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    arg_vregs: [branelift_regalloc.VReg],
+    sig_layout: AbiCallLayout,
+) fails { CodegenError } {
+    let reg_ops: Vec<branelift_regalloc.Operand> = Vec.new<branelift_regalloc.Operand>()
+    for i in 0u64..arg_vregs.len {
+        if sig_layout.arg_locs[i] is .Reg(preg) {
+            reg_ops.push(branelift_regalloc.Operand.reg_fixed_def(arg_vregs[i], preg))
+        }
+    }
+    if !reg_ops.is_empty() {
+        let cnt = reg_ops.len().to_u32()
+        ctx_push_inst(mut ctx, .Args { reg_count: cnt }, branelift_regalloc.RegAllocInst.new(move reg_ops))
+    }
+
+    for i in 0u64..arg_vregs.len {
+        if sig_layout.arg_locs[i] is .Stack(rbp_off) {
+            let ty = func.signature.params[i].value_type
+            let is_fp = ty.is_float()
+            let sz = if is_fp {
+                if ty == branelift_ir.F64 { branelift_x64_asm.Size.Q64 } else { branelift_x64_asm.Size.L32 }
+            } else {
+                size_for_int_type(ty)?
+            }
+            ctx_push_inst(
+                mut ctx,
+                .LoadIncomingArg { rbp_offset: rbp_off, is_fp, size: sz },
+                branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_def(arg_vregs[i])]),
+            )
+        }
+    }
+}
+
+/// Returns `true` if any terminator in `func` branches to `target_block`.
+priv fn block_has_incoming_edges(
+    func: branelift_ir.Function,
+    ir_blocks: Vec<branelift_ir.Block>,
+    target_block: branelift_ir.Block,
+) -> bool {
+    for bi in 0u64..ir_blocks.len() {
+        let insts = func.layout.block_insts_vec(ir_blocks[bi])
+        for ii in 0u64..insts.len() {
+            let data = func.dfg.insts.at(insts[ii])
+            match data {
+                .Jump { destination, .. } => {
+                    if func.dfg.block_call_target(destination) == target_block {
+                        return true
+                    }
+                }
+                .Brif { blocks, .. } => {
+                    if func.dfg.block_call_target(blocks[0]) == target_block
+                        || func.dfg.block_call_target(blocks[1]) == target_block {
+                        return true
+                    }
+                }
+                .BranchTable { table, .. } => {
+                    let jt = func.jump_tables.at(table)
+                    if func.dfg.block_call_target(jt.default_block) == target_block {
+                        return true
+                    }
+                    for ti in 0u64..jt.targets.len() {
+                        if func.dfg.block_call_target(jt.targets[ti]) == target_block {
+                            return true
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Identifies single-use `Icmp`/`IcmpImm` instructions consumed solely by a `Brif` in the
+/// same block so they can be fused directly into `JmpIfCmpRR` / `JmpIfCmpRI`.
+priv fn find_fusable_icmp_insts(
+    func: branelift_ir.Function,
+    ir_blocks: Vec<branelift_ir.Block>,
+) -> Map<u32, bool> {
+    let use_counts: Map<u32, u32> = Map.new<u32, u32>()
+    for bi in 0u64..ir_blocks.len() {
+        let insts = func.layout.block_insts_vec(ir_blocks[bi])
+        for ii in 0u64..insts.len() {
+            let data = func.dfg.insts.at(insts[ii])
+            data.for_each_value(func.dfg.value_lists) { v =>
+                let key = func.dfg.resolve_aliases(v).as_u32()
+                let cur = use_counts.get_cloned(key) ?? 0u32
+                use_counts.insert(key, cur + 1u32)
+            }
+            // Count block call argument uses too.
+            match data {
+                .Jump { destination, .. } => count_bc_uses(func, destination, mut use_counts)
+                .Brif { blocks, .. } => {
+                    count_bc_uses(func, blocks[0], mut use_counts)
+                    count_bc_uses(func, blocks[1], mut use_counts)
+                }
+                .BranchTable { table, .. } => {
+                    let jt = func.jump_tables.at(table)
+                    count_bc_uses(func, jt.default_block, mut use_counts)
+                    for ti in 0u64..jt.targets.len() {
+                        count_bc_uses(func, jt.targets[ti], mut use_counts)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fused: Map<u32, bool> = Map.new<u32, bool>()
+    for bi in 0u64..ir_blocks.len() {
+        let blk = ir_blocks[bi]
+        let insts = func.layout.block_insts_vec(blk)
+        if insts.is_empty() { continue }
+        let last = insts[insts.len() - 1u64]
+        if func.dfg.insts.at(last) is .Brif { arg, .. } {
+            let cond = func.dfg.resolve_aliases(arg)
+            if (use_counts.get_cloned(cond.as_u32()) ?? 0u32) == 1u32 {
+                if func.dfg.value_def(cond) is .Inst { inst: cmp_inst, .. } {
+                    if func.layout.inst_block(cmp_inst) == .Some(blk) {
+                        match func.dfg.insts.at(cmp_inst) {
+                            .IntCompare { .. } => fused.insert(cmp_inst.as_u32(), true)
+                            .IntCompareImm { imm, .. } => {
+                                let v = imm.as_i64()
+                                if v >= -2147483648i64 && v <= 2147483647i64 {
+                                    fused.insert(cmp_inst.as_u32(), true)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fused
+}
+
+priv fn count_bc_uses(
+    func: branelift_ir.Function,
+    bc: branelift_ir.BlockCall,
+    mut use_counts: Map<u32, u32>,
+) {
+    let args = func.dfg.block_call_args(bc)
+    for i in 0u64..args.len {
+        let key = func.dfg.resolve_aliases(args[i]).as_u32()
+        let cur = use_counts.get_cloned(key) ?? 0u32
+        use_counts.insert(key, cur + 1u32)
+    }
+}
+
+/// Recomputes `preds` for every `VBlock` from `succs` (deduplicated per predecessor edge).
+priv fn rebuild_preds(mut blocks: Vec<VBlock>) {
+    for blk in mut blocks {
+        blk.preds.clear()
+    }
+    for bi in 0u64..blocks.len() {
+        let b_u32 = bi.to_u32()
+        let num_succs = blocks[bi].succs.len()
+        for si in 0u64..num_succs {
+            let succ_id = blocks[bi].succs[si].to_u64()
+            blocks[succ_id].preds.push(b_u32)
+        }
+    }
+}
+
+/// Inserts trampoline `Jmp` blocks on critical edges that pass block-parameter arguments
+/// so `branelift_regalloc` can place parallel edge moves exclusively on the taken edge.
+priv fn split_critical_edges(mut ctx: LowerContext) {
+    let orig_num_blocks = ctx.blocks.len()
+    for bi in 0u64..orig_num_blocks {
+        let num_succs = ctx.blocks[bi].succs.len()
+        if num_succs <= 1u64 { continue }
+
+        for si in 0u64..num_succs {
+            let target_id = ctx.blocks[bi].succs[si]
+            let target_u64 = target_id.to_u64()
+            let has_params = !ctx.blocks[target_u64].block_params_in.is_empty()
+            let multi_pred = ctx.blocks[target_u64].preds.len() > 1u64
+            if !has_params || !multi_pred { continue }
+
+            // Create trampoline block executing `Jmp { target: target_id }` with the edge args.
+            let tramp_id = ctx.blocks.len().to_u32()
+            let tramp_start = ctx.insts.len().to_u32()
+            ctx_push_inst(
+                mut ctx,
+                .Jmp { target: target_id },
+                branelift_regalloc.RegAllocInst.branch(Vec.new<branelift_regalloc.Operand>()),
+            )
+            let tramp_end = ctx.insts.len().to_u32()
+
+            let moved_args = ctx.blocks[bi].branch_args[si].clone()
+            ctx.blocks[bi].branch_args[si].clear()
+            ctx.blocks[bi].succs.items.set(si, tramp_id)
+
+            // Retarget the terminator X64Inst in `bi` at successor slot `si`.
+            let term_idx = (ctx.blocks[bi].inst_end - 1u32).to_u64()
+            retarget_terminator(mut ctx.insts, term_idx, si, tramp_id)
+
+            ctx.blocks.push(VBlock {
+                inst_start: tramp_start,
+                inst_end: tramp_end,
+                succs: [target_id],
+                preds: [bi.to_u32()],
+                block_params_in: Vec.new<branelift_regalloc.VReg>(),
+                branch_args: [move moved_args],
+            })
+        }
+    }
+}
+
+/// Updates the `X64Inst` branch target at successor slot `succ_slot` to `new_target`.
+priv fn retarget_terminator(
+    mut insts: Vec<X64Inst>,
+    term_idx: u64,
+    succ_slot: u64,
+    new_target: u32,
+) {
+    match insts[term_idx] {
+        .JmpIf { cond_size, taken, not_taken } => {
+            let next_taken = if succ_slot == 0u64 { new_target } else { taken }
+            let next_not = if succ_slot == 1u64 { new_target } else { not_taken }
+            insts.items.set(term_idx, .JmpIf { cond_size, taken: next_taken, not_taken: next_not })
+        }
+        .JmpIfCmpRR { cc, size, taken, not_taken } => {
+            let next_taken = if succ_slot == 0u64 { new_target } else { taken }
+            let next_not = if succ_slot == 1u64 { new_target } else { not_taken }
+            insts.items.set(term_idx, .JmpIfCmpRR { cc, size, taken: next_taken, not_taken: next_not })
+        }
+        .JmpIfCmpRI { cc, size, imm, taken, not_taken } => {
+            let next_taken = if succ_slot == 0u64 { new_target } else { taken }
+            let next_not = if succ_slot == 1u64 { new_target } else { not_taken }
+            insts.items.set(
+                term_idx,
+                .JmpIfCmpRI { cc, size, imm, taken: next_taken, not_taken: next_not },
+            )
+        }
+        .BrTable { idx_size, default_target, targets } => {
+            let nt = targets.clone()
+            let nd = default_target
+            if succ_slot < nt.len() {
+                nt.items.set(succ_slot, new_target)
+            } else {
+                nd = new_target
+            }
+            insts.items.set(term_idx, .BrTable { idx_size, default_target: nd, targets: move nt })
+        }
+        _ => {}
+    }
+}

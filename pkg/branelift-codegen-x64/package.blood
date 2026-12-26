@@ -1,0 +1,19 @@
+/// `branelift-codegen-x64`: Cranelift x86-64 native code generator (ABI, VCode lowering, regalloc integration, and emission).
+/// Pure Blood library (`caps: []`, zero C symbols); empty `ffi: Ffi {}` enables `provide { std.Unsafe }` in live JIT tests.
+Package {
+    name: "branelift_codegen_x64"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "branelift_entity" }
+        Dep { name: "branelift_ir" }
+        Dep { name: "branelift_regalloc" }
+        Dep { name: "branelift_x64_asm" }
+    ]
+    test_deps: [
+        Dep { name: "branelift_frontend" }
+        Dep { name: "branelift_jit_mem", allow_ffi: true }
+    ]
+    caps: []
+    ffi: Ffi {}
+}

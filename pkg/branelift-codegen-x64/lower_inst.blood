@@ -1,0 +1,464 @@
+/// Per-instruction lowering dispatcher: constants, comparisons, selects, stack slots,
+/// memory loads/stores, and traps.
+namespace branelift_codegen_x64
+
+/// Returns `true` if `v` fits in a signed 32-bit immediate.
+@inline
+priv fn fits_i32(v: i64) -> bool {
+    v >= -2147483648i64 && v <= 2147483647i64
+}
+
+/// Materializes an integer constant `imm` of width `size` into a fresh GP `VReg`.
+priv fn emit_const_vreg(
+    mut ctx: LowerContext,
+    imm: u64,
+    size: branelift_x64_asm.Size,
+) -> branelift_regalloc.VReg {
+    let dst = ctx_alloc_vreg(mut ctx, .Int)
+    ctx_push_inst(
+        mut ctx,
+        .MovImm64 { imm, size },
+        branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_def(dst)]),
+    )
+    dst
+}
+
+/// Lowers one `branelift_ir.Inst` in `ir_blk`, appending its `X64Inst`s and CFG successors.
+priv fn lower_instruction(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    ir_blk: branelift_ir.Block,
+    ir_inst: branelift_ir.Inst,
+    mut succs: Vec<u32>,
+    mut branch_args: Vec<Vec<branelift_regalloc.VReg>>,
+) fails { CodegenError } {
+    let data = func.dfg.insts.at(ir_inst)
+    let op = data.opcode()
+
+    match data {
+        .Nullary { opcode } => match opcode {
+            .Nop => ctx_push_inst(
+                mut ctx,
+                .Nop,
+                branelift_regalloc.RegAllocInst.new(Vec.new<branelift_regalloc.Operand>()),
+            )
+            .Null => {
+                let res = func.dfg.first_result(ir_inst)
+                let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+                let sz = size_for_int_type(func.dfg.value_type(res))?
+                ctx_push_inst(
+                    mut ctx,
+                    .MovImm64 { imm: 0u64, size: sz },
+                    branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_def(dst)]),
+                )
+            }
+            .Debugtrap => ctx_push_inst(
+                mut ctx,
+                .Trap { code: branelift_ir.TRAP_UNREACHABLE_CODE_REACHED },
+                branelift_regalloc.RegAllocInst.new(Vec.new<branelift_regalloc.Operand>()),
+            )
+            _ => fail CodegenError.UnsupportedOpcode(opcode)
+        }
+        .UnaryImm { opcode, imm } => match opcode {
+            .Iconst => {
+                let res = func.dfg.first_result(ir_inst)
+                let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+                let sz = size_for_int_type(func.dfg.value_type(res))?
+                ctx_push_inst(
+                    mut ctx,
+                    .MovImm64 { imm: imm.as_u64(), size: sz },
+                    branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_def(dst)]),
+                )
+            }
+            _ => fail CodegenError.UnsupportedOpcode(opcode)
+        }
+        .UnaryIeee32 { opcode, imm } => match opcode {
+            .F32const => {
+                let res = func.dfg.first_result(ir_inst)
+                let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+                ctx_push_inst(
+                    mut ctx,
+                    .MovF32Bits { bits: imm.bits() },
+                    branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_def(dst)]),
+                )
+            }
+            _ => fail CodegenError.UnsupportedOpcode(opcode)
+        }
+        .UnaryIeee64 { opcode, imm } => match opcode {
+            .F64const => {
+                let res = func.dfg.first_result(ir_inst)
+                let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+                ctx_push_inst(
+                    mut ctx,
+                    .MovF64Bits { bits: imm.bits() },
+                    branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_def(dst)]),
+                )
+            }
+            _ => fail CodegenError.UnsupportedOpcode(opcode)
+        }
+        .FuncAddr { func_ref, .. } => {
+            let res = func.dfg.first_result(ir_inst)
+            let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+            let sym_name = func.dfg.ext_funcs.at(func_ref).name.clone()
+            let sym_idx = ctx_intern_symbol(mut ctx, move sym_name)
+            ctx_push_inst(
+                mut ctx,
+                .LoadSymAddr { sym_idx, addend: 0i64 },
+                branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_def(dst)]),
+            )
+        }
+        .UnaryGlobalValue { opcode, global_value } => match opcode {
+            .SymbolValue | .GlobalValue => {
+                let res = func.dfg.first_result(ir_inst)
+                let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+                match func.global_values.at(global_value) {
+                    .Symbol { name, offset, .. } => {
+                        let sym_idx = ctx_intern_symbol(mut ctx, name.clone())
+                        ctx_push_inst(
+                            mut ctx,
+                            .LoadSymAddr { sym_idx, addend: offset.as_i64() },
+                            branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_def(dst)]),
+                        )
+                    }
+                    _ => fail CodegenError.UnsupportedOpcode(opcode)
+                }
+            }
+            _ => fail CodegenError.UnsupportedOpcode(opcode)
+        }
+        .Unary { opcode, arg } => lower_unary(mut ctx, func, ir_inst, opcode, arg)?
+        .Binary { opcode, args } => lower_binary(mut ctx, func, ir_inst, opcode, args[0], args[1])?
+        .BinaryImm64 { opcode, arg, imm } => lower_binary_imm(mut ctx, func, ir_inst, opcode, arg, imm.as_i64())?
+        .Ternary { opcode, args } => lower_ternary(mut ctx, func, ir_inst, opcode, args[0], args[1], args[2])?
+        .IntCompare { cond, args, .. } => {
+            let res = func.dfg.first_result(ir_inst)
+            let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+            let lhs = ctx_get_or_alloc_vreg(mut ctx, func, args[0])?
+            let rhs = ctx_get_or_alloc_vreg(mut ctx, func, args[1])?
+            let sz = size_for_int_type(func.dfg.value_type(args[0]))?
+            ctx_push_inst(
+                mut ctx,
+                .CmpSetRR { cc: cond, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(lhs),
+                    branelift_regalloc.Operand.reg_use(rhs),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .IntCompareImm { cond, arg, imm, .. } => {
+            let res = func.dfg.first_result(ir_inst)
+            let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+            let lhs = ctx_get_or_alloc_vreg(mut ctx, func, arg)?
+            let sz = size_for_int_type(func.dfg.value_type(arg))?
+            let imm_val = imm.as_i64()
+            if fits_i32(imm_val) {
+                ctx_push_inst(
+                    mut ctx,
+                    .CmpSetRI { cc: cond, size: sz, imm: imm_val.to_i32() },
+                    branelift_regalloc.RegAllocInst.new([
+                        branelift_regalloc.Operand.reg_use(lhs),
+                        branelift_regalloc.Operand.reg_def(dst),
+                    ]),
+                )
+            } else {
+                let rhs = emit_const_vreg(mut ctx, imm.as_u64(), sz)
+                ctx_push_inst(
+                    mut ctx,
+                    .CmpSetRR { cc: cond, size: sz },
+                    branelift_regalloc.RegAllocInst.new([
+                        branelift_regalloc.Operand.reg_use(lhs),
+                        branelift_regalloc.Operand.reg_use(rhs),
+                        branelift_regalloc.Operand.reg_def(dst),
+                    ]),
+                )
+            }
+        }
+        .FloatCompare { cond, args, .. } => {
+            let res = func.dfg.first_result(ir_inst)
+            let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+            let lhs = ctx_get_or_alloc_vreg(mut ctx, func, args[0])?
+            let rhs = ctx_get_or_alloc_vreg(mut ctx, func, args[1])?
+            let arg_ty = func.dfg.value_type(args[0])
+            let is_f64 = arg_ty == branelift_ir.F64
+            if arg_ty != branelift_ir.F32 && !is_f64 {
+                fail CodegenError.UnsupportedType(arg_ty)
+            }
+            ctx_push_inst(
+                mut ctx,
+                .FpCmp { cc: cond, is_f64 },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(lhs),
+                    branelift_regalloc.Operand.reg_use(rhs),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .StackLoad { opcode, stack_slot, offset } => {
+            let res = func.dfg.first_result(ir_inst)
+            let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+            let res_ty = func.dfg.value_type(res)
+            if opcode == branelift_ir.Opcode.StackAddr {
+                ctx_push_inst(
+                    mut ctx,
+                    .StackAddr { slot: stack_slot, offset: offset.as_i32() },
+                    branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_def(dst)]),
+                )
+            } else {
+                let is_fp = res_ty.is_float()
+                let sz = if is_fp {
+                    if res_ty == branelift_ir.F64 { branelift_x64_asm.Size.Q64 } else { branelift_x64_asm.Size.L32 }
+                } else {
+                    size_for_int_type(res_ty)?
+                }
+                ctx_push_inst(
+                    mut ctx,
+                    .StackLoad {
+                        slot: stack_slot,
+                        offset: offset.as_i32(),
+                        mem_size: sz,
+                        dst_size: sz,
+                        signed: false,
+                        is_fp,
+                    },
+                    branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_def(dst)]),
+                )
+            }
+        }
+        .StackStore { arg, stack_slot, offset, .. } => {
+            let src = ctx_get_or_alloc_vreg(mut ctx, func, arg)?
+            let val_ty = func.dfg.value_type(arg)
+            let is_fp = val_ty.is_float()
+            let sz = if is_fp {
+                if val_ty == branelift_ir.F64 { branelift_x64_asm.Size.Q64 } else { branelift_x64_asm.Size.L32 }
+            } else {
+                size_for_int_type(val_ty)?
+            }
+            ctx_push_inst(
+                mut ctx,
+                .StackStore { slot: stack_slot, offset: offset.as_i32(), mem_size: sz, is_fp },
+                branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_use(src)]),
+            )
+        }
+        .Load { opcode, flags, arg, offset } => lower_load(mut ctx, func, ir_inst, opcode, flags, arg, offset.as_i32())?
+        .LoadNoOffset { opcode, flags, arg } => {
+            if opcode == branelift_ir.Opcode.Bitcast {
+                lower_unary(mut ctx, func, ir_inst, opcode, arg)?
+            } else {
+                lower_load(mut ctx, func, ir_inst, opcode, flags, arg, 0i32)?
+            }
+        }
+        .Store { opcode, flags, args, offset } => lower_store(mut ctx, func, opcode, flags, args[0], args[1], offset.as_i32())?
+        .StoreNoOffset { opcode, flags, args } => lower_store(mut ctx, func, opcode, flags, args[0], args[1], 0i32)?
+        .Call { func_ref, args, .. } => lower_call_direct(mut ctx, func, ir_inst, func_ref, args)?
+        .CallIndirect { sig_ref, args, .. } => lower_call_indirect(mut ctx, func, ir_inst, sig_ref, args)?
+        .Jump { destination, .. } => {
+            let target_vb = ctx_vblock_of(ctx, func.dfg.block_call_target(destination))?
+            let bargs = ctx_lower_block_call_args(mut ctx, func, destination)?
+            succs.push(target_vb)
+            branch_args.push(move bargs)
+            ctx_push_inst(
+                mut ctx,
+                .Jmp { target: target_vb },
+                branelift_regalloc.RegAllocInst.branch(Vec.new<branelift_regalloc.Operand>()),
+            )
+        }
+        .Brif { arg, blocks, .. } => lower_brif(mut ctx, func, ir_blk, arg, blocks[0], blocks[1], mut succs, mut branch_args)?
+        .BranchTable { arg, table, .. } => lower_br_table(mut ctx, func, arg, table, mut succs, mut branch_args)?
+        .MultiAry { opcode, args } => match opcode {
+            .Return => lower_return(mut ctx, func, args)?
+            _ => fail CodegenError.UnsupportedOpcode(opcode)
+        }
+        .Trap { code, .. } => {
+            ctx_push_inst(
+                mut ctx,
+                .Trap { code },
+                branelift_regalloc.RegAllocInst.new(Vec.new<branelift_regalloc.Operand>()),
+            )
+        }
+        .CondTrap { opcode, arg, code } => {
+            let cond = ctx_get_or_alloc_vreg(mut ctx, func, arg)?
+            let cond_size = size_for_int_type(func.dfg.value_type(arg))?
+            let trap_on_zero = opcode == branelift_ir.Opcode.Trapz
+            ctx_push_inst(
+                mut ctx,
+                .TrapIf { cond_size, trap_on_zero, code },
+                branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_use(cond)]),
+            )
+        }
+        _ => fail CodegenError.UnsupportedOpcode(op)
+    }
+}
+
+/// Lowers `Select`, `SelectSpectreGuard`, and `Bitselect`.
+priv fn lower_ternary(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    ir_inst: branelift_ir.Inst,
+    opcode: branelift_ir.Opcode,
+    a0: branelift_ir.Value,
+    a1: branelift_ir.Value,
+    a2: branelift_ir.Value,
+) fails { CodegenError } {
+    let res = func.dfg.first_result(ir_inst)
+    let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+    let res_ty = func.dfg.value_type(res)
+
+    match opcode {
+        .Select | .SelectSpectreGuard => {
+            let cond = ctx_get_or_alloc_vreg(mut ctx, func, a0)?
+            let if_true = ctx_get_or_alloc_vreg(mut ctx, func, a1)?
+            let if_false = ctx_get_or_alloc_vreg(mut ctx, func, a2)?
+            let cond_size = size_for_int_type(func.dfg.value_type(a0))?
+            if res_ty.is_float() {
+                let is_f64 = res_ty == branelift_ir.F64
+                ctx_push_inst(
+                    mut ctx,
+                    .SelectFp { is_f64, cond_size },
+                    branelift_regalloc.RegAllocInst.new([
+                        branelift_regalloc.Operand.reg_use(if_false),
+                        branelift_regalloc.Operand.reg_use(if_true),
+                        branelift_regalloc.Operand.reg_use(cond),
+                        branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                    ]),
+                )
+            } else {
+                let sz = size_for_int_type(res_ty)?
+                ctx_push_inst(
+                    mut ctx,
+                    .SelectInt { size: sz, cond_size },
+                    branelift_regalloc.RegAllocInst.new([
+                        branelift_regalloc.Operand.reg_use(if_false),
+                        branelift_regalloc.Operand.reg_use(if_true),
+                        branelift_regalloc.Operand.reg_use(cond),
+                        branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                    ]),
+                )
+            }
+        }
+        .Bitselect => {
+            let sz = size_for_int_type(res_ty)?
+            let c = ctx_get_or_alloc_vreg(mut ctx, func, a0)?
+            let x = ctx_get_or_alloc_vreg(mut ctx, func, a1)?
+            let y = ctx_get_or_alloc_vreg(mut ctx, func, a2)?
+            let cx = ctx_alloc_vreg(mut ctx, .Int)
+            let nc = ctx_alloc_vreg(mut ctx, .Int)
+            let ncy = ctx_alloc_vreg(mut ctx, .Int)
+            ctx_push_inst(
+                mut ctx,
+                .AluRR { op: .And, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(c),
+                    branelift_regalloc.Operand.reg_use(x),
+                    branelift_regalloc.Operand.reg_reuse_def(cx, 0u16),
+                ]),
+            )
+            ctx_push_inst(
+                mut ctx,
+                .NotR { size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(c),
+                    branelift_regalloc.Operand.reg_reuse_def(nc, 0u16),
+                ]),
+            )
+            ctx_push_inst(
+                mut ctx,
+                .AluRR { op: .And, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(nc),
+                    branelift_regalloc.Operand.reg_use(y),
+                    branelift_regalloc.Operand.reg_reuse_def(ncy, 0u16),
+                ]),
+            )
+            ctx_push_inst(
+                mut ctx,
+                .AluRR { op: .Or, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(cx),
+                    branelift_regalloc.Operand.reg_use(ncy),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        _ => fail CodegenError.UnsupportedOpcode(opcode)
+    }
+}
+
+/// Lowers `Load`, `Uload8/16/32`, and `Sload8/16/32`.
+priv fn lower_load(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    ir_inst: branelift_ir.Inst,
+    opcode: branelift_ir.Opcode,
+    flags: branelift_ir.MemFlags,
+    addr_val: branelift_ir.Value,
+    offset: i32,
+) fails { CodegenError } {
+    let res = func.dfg.first_result(ir_inst)
+    let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+    let addr = ctx_get_or_alloc_vreg(mut ctx, func, addr_val)?
+    let res_ty = func.dfg.value_type(res)
+    let is_fp = res_ty.is_float()
+
+    let dst_size = if is_fp {
+        if res_ty == branelift_ir.F64 { branelift_x64_asm.Size.Q64 } else { branelift_x64_asm.Size.L32 }
+    } else {
+        size_for_int_type(res_ty)?
+    }
+
+    let (mem_size, signed) = match opcode {
+        .Load => (dst_size, false)
+        .Uload8 => (branelift_x64_asm.Size.B8, false)
+        .Sload8 => (branelift_x64_asm.Size.B8, true)
+        .Uload16 => (branelift_x64_asm.Size.W16, false)
+        .Sload16 => (branelift_x64_asm.Size.W16, true)
+        .Uload32 => (branelift_x64_asm.Size.L32, false)
+        .Sload32 => (branelift_x64_asm.Size.L32, true)
+        _ => fail CodegenError.UnsupportedOpcode(opcode)
+    }
+
+    ctx_push_inst(
+        mut ctx,
+        .Load { offset, mem_size, dst_size, signed, is_fp, notrap: flags.notrap() },
+        branelift_regalloc.RegAllocInst.new([
+            branelift_regalloc.Operand.reg_use(addr),
+            branelift_regalloc.Operand.reg_def(dst),
+        ]),
+    )
+}
+
+/// Lowers `Store`, `Istore8`, `Istore16`, and `Istore32`.
+priv fn lower_store(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    opcode: branelift_ir.Opcode,
+    flags: branelift_ir.MemFlags,
+    val_arg: branelift_ir.Value,
+    addr_arg: branelift_ir.Value,
+    offset: i32,
+) fails { CodegenError } {
+    let val = ctx_get_or_alloc_vreg(mut ctx, func, val_arg)?
+    let addr = ctx_get_or_alloc_vreg(mut ctx, func, addr_arg)?
+    let val_ty = func.dfg.value_type(val_arg)
+    let is_fp = val_ty.is_float()
+
+    let mem_size = match opcode {
+        .Store => if is_fp {
+            if val_ty == branelift_ir.F64 { branelift_x64_asm.Size.Q64 } else { branelift_x64_asm.Size.L32 }
+        } else {
+            size_for_int_type(val_ty)?
+        }
+        .Istore8 => branelift_x64_asm.Size.B8
+        .Istore16 => branelift_x64_asm.Size.W16
+        .Istore32 => branelift_x64_asm.Size.L32
+        _ => fail CodegenError.UnsupportedOpcode(opcode)
+    }
+
+    ctx_push_inst(
+        mut ctx,
+        .Store { offset, mem_size, is_fp, notrap: flags.notrap() },
+        branelift_regalloc.RegAllocInst.new([
+            branelift_regalloc.Operand.reg_use(val),
+            branelift_regalloc.Operand.reg_use(addr),
+        ]),
+    )
+}

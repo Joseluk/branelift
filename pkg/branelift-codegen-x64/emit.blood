@@ -1,0 +1,394 @@
+/// Top-level `compile_function` entry point, register allocation orchestration,
+/// 16-byte-aligned x86-64 stack frame layout, prologue/epilogue, and move edit emission.
+namespace branelift_codegen_x64
+
+/// Concrete stack-frame layout anchored at `RBP` (`push rbp; mov rbp, rsp`).
+priv struct FrameLayout {
+    pub saved_gp: Vec<branelift_x64_asm.Gpr>
+    pub saved_xmm: Vec<branelift_x64_asm.Xmm>
+    pub xmm_rbp_offsets: Vec<i32>
+    pub spill_rbp_offsets: Vec<i32>
+    pub slot_rbp_offsets: Vec<i32>
+    pub sub_rsp_bytes: u32
+    pub total_frame_bytes: u32
+}
+
+/// Aligns `val` upward to the next multiple of `align` (power of two >= 1).
+@inline
+priv fn align_up_u32(val: u32, align: u32) -> u32 {
+    let a = if align == 0u32 { 1u32 } else { align }
+    let mask = a - 1u32
+    (val + mask) & (mask ^ 0xFFFF_FFFFu32)
+}
+
+/// Computes an exact 16-byte-aligned stack frame layout for `vcode` and `ra_out`.
+priv fn compute_frame_layout(
+    vcode: VCode,
+    ra_out: branelift_regalloc.RegAllocOutput,
+) -> FrameLayout {
+    let saved_gp: Vec<branelift_x64_asm.Gpr> = Vec.new<branelift_x64_asm.Gpr>()
+    let saved_xmm: Vec<branelift_x64_asm.Xmm> = Vec.new<branelift_x64_asm.Xmm>()
+
+    for i in 0u64..ra_out.clobbered_callee_saves.len() {
+        let p = ra_out.clobbered_callee_saves[i]
+        match p.class() {
+            .Int => saved_gp.push(preg_to_gpr(p))
+            .Float => saved_xmm.push(preg_to_xmm(p))
+            .Vector => {}
+        }
+    }
+
+    // On Win64, XMM15 is callee-saved; preserve it whenever floating-point ops may touch it.
+    if vcode.abi.is_win64 && vcode.uses_float {
+        let has_xmm15 = for x in saved_xmm {
+            if x == SCRATCH_XMM { break true }
+        } else {
+            false
+        }
+        if !has_xmm15 {
+            saved_xmm.push(SCRATCH_XMM)
+        }
+    }
+
+    let gp_bytes = (saved_gp.len().to_u32()) * 8u32
+    let cursor = gp_bytes
+
+    // 1. Saved callee-saved XMM registers (16-byte slots, 16-byte aligned below RBP).
+    let xmm_rbp_offsets: Vec<i32> = Vec.with_capacity<i32>(saved_xmm.len())
+    if !saved_xmm.is_empty() {
+        cursor = align_up_u32(cursor, 16u32)
+        for _ in 0u64..saved_xmm.len() {
+            cursor += 16u32
+            xmm_rbp_offsets.push(-(cursor.to_i32()))
+        }
+    }
+
+    // 2. Register-allocator spill slots (8 bytes each).
+    let num_spills = ra_out.num_spillslots
+    let spill_rbp_offsets: Vec<i32> = Vec.with_capacity<i32>(num_spills.to_u64())
+    if num_spills > 0u32 {
+        cursor = align_up_u32(cursor, 8u32)
+        for _ in 0u32..num_spills {
+            cursor += 8u32
+            spill_rbp_offsets.push(-(cursor.to_i32()))
+        }
+    }
+
+    // 3. Explicit IR stack slots (respecting per-slot alignment).
+    let num_slots = vcode.stack_slot_sizes.len()
+    let slot_rbp_offsets: Vec<i32> = Vec.with_capacity<i32>(num_slots)
+    for si in 0u64..num_slots {
+        let sz = vcode.stack_slot_sizes[si]
+        let align = vcode.stack_slot_aligns[si]
+        cursor += sz
+        cursor = align_up_u32(cursor, align)
+        slot_rbp_offsets.push(-(cursor.to_i32()))
+    }
+
+    // 4. Outgoing call arguments + Win64 32-byte shadow home space.
+    if vcode.has_calls {
+        let outgoing = if vcode.max_outgoing_arg_bytes > vcode.abi.shadow_space {
+            vcode.max_outgoing_arg_bytes
+        } else {
+            vcode.abi.shadow_space
+        }
+        cursor += outgoing
+    }
+
+    // 5. Align total frame below RBP to 16 bytes so `RSP % 16 == 0` at every call site.
+    // (`push rbp` aligns `RBP % 16 == 0`; keeping `cursor % 16 == 0` guarantees `RSP % 16 == 0`.)
+    let aligned_cursor = if cursor > gp_bytes || (gp_bytes & 15u32) != 0u32 {
+        align_up_u32(cursor, 16u32)
+    } else {
+        cursor
+    }
+    let sub_rsp_bytes = aligned_cursor - gp_bytes
+
+    FrameLayout {
+        saved_gp: move saved_gp,
+        saved_xmm: move saved_xmm,
+        xmm_rbp_offsets: move xmm_rbp_offsets,
+        spill_rbp_offsets: move spill_rbp_offsets,
+        slot_rbp_offsets: move slot_rbp_offsets,
+        sub_rsp_bytes,
+        total_frame_bytes: aligned_cursor,
+    }
+}
+
+/// Emits the x86-64 function prologue (`push rbp; mov rbp, rsp; save callee-saves; sub rsp`).
+priv fn emit_prologue(mut buf: branelift_x64_asm.CodeBuffer, frame: FrameLayout) {
+    branelift_x64_asm.push_r(mut buf, branelift_x64_asm.RBP)
+    branelift_x64_asm.mov_rr(mut buf, .Q64, branelift_x64_asm.RBP, branelift_x64_asm.RSP)
+
+    for i in 0u64..frame.saved_gp.len() {
+        branelift_x64_asm.push_r(mut buf, frame.saved_gp[i])
+    }
+
+    if frame.sub_rsp_bytes > 0u32 {
+        emit_rsp_adjust(mut buf, .Sub, frame.sub_rsp_bytes)
+    }
+
+    for i in 0u64..frame.saved_xmm.len() {
+        let addr = branelift_x64_asm.Amode.base_disp(branelift_x64_asm.RBP, frame.xmm_rbp_offsets[i])
+        branelift_x64_asm.movups_mr(mut buf, addr, frame.saved_xmm[i])
+    }
+}
+
+/// Emits the x86-64 function epilogue (`restore XMM; restore RSP; pop GP; pop rbp; ret`).
+priv fn emit_epilogue(mut buf: branelift_x64_asm.CodeBuffer, frame: FrameLayout) {
+    for i in 0u64..frame.saved_xmm.len() {
+        let addr = branelift_x64_asm.Amode.base_disp(branelift_x64_asm.RBP, frame.xmm_rbp_offsets[i])
+        branelift_x64_asm.movups_rm(mut buf, frame.saved_xmm[i], addr)
+    }
+
+    if frame.sub_rsp_bytes > 0u32 {
+        let gp_bytes = (frame.saved_gp.len().to_u32()) * 8u32
+        if gp_bytes == 0u32 {
+            branelift_x64_asm.mov_rr(mut buf, .Q64, branelift_x64_asm.RSP, branelift_x64_asm.RBP)
+        } else {
+            let addr = branelift_x64_asm.Amode.base_disp(branelift_x64_asm.RBP, -(gp_bytes.to_i32()))
+            branelift_x64_asm.lea(mut buf, .Q64, branelift_x64_asm.RSP, addr)
+        }
+    }
+
+    let gp_idx = frame.saved_gp.len()
+    while gp_idx > 0u64 {
+        gp_idx -= 1u64
+        branelift_x64_asm.pop_r(mut buf, frame.saved_gp[gp_idx])
+    }
+
+    branelift_x64_asm.pop_r(mut buf, branelift_x64_asm.RBP)
+    branelift_x64_asm.ret(mut buf)
+}
+
+/// Emits `sub rsp, bytes` or `add rsp, bytes`, handling sizes > `i32::MAX` via `R11`.
+priv fn emit_rsp_adjust(
+    mut buf: branelift_x64_asm.CodeBuffer,
+    op: branelift_x64_asm.AluOp,
+    bytes: u32,
+) {
+    if bytes <= 0x7FFF_FFFFu32 {
+        branelift_x64_asm.alu_ri(mut buf, op, .Q64, branelift_x64_asm.RSP, bytes.to_i32())
+    } else {
+        branelift_x64_asm.mov_ri64(mut buf, SCRATCH_GPR, bytes.to_u64())
+        branelift_x64_asm.alu_rr(mut buf, op, .Q64, branelift_x64_asm.RSP, SCRATCH_GPR)
+    }
+}
+
+/// Emits a single register-allocator `Edit.Move` covering all 4 combinations:
+/// `Reg->Reg`, `Reg->Stack`, `Stack->Reg`, and `Stack->Stack` (via `R11` scratch).
+priv fn emit_move(
+    mut buf: branelift_x64_asm.CodeBuffer,
+    frame: FrameLayout,
+    from: branelift_regalloc.Allocation,
+    to: branelift_regalloc.Allocation,
+) {
+    if from == to { return }
+    match from {
+        .Reg(src_p) => match to {
+            .Reg(dst_p) => match src_p.class() {
+                .Int => branelift_x64_asm.mov_rr(mut buf, .Q64, preg_to_gpr(dst_p), preg_to_gpr(src_p))
+                .Float | .Vector => branelift_x64_asm.movsd_rr(mut buf, preg_to_xmm(dst_p), preg_to_xmm(src_p))
+            }
+            .Stack(dst_s) => {
+                let off = frame.spill_rbp_offsets[dst_s.index()]
+                let addr = branelift_x64_asm.Amode.base_disp(branelift_x64_asm.RBP, off)
+                match src_p.class() {
+                    .Int => branelift_x64_asm.mov_mr(mut buf, .Q64, addr, preg_to_gpr(src_p))
+                    .Float | .Vector => branelift_x64_asm.movsd_mr(mut buf, addr, preg_to_xmm(src_p))
+                }
+            }
+            .None => {}
+        }
+        .Stack(src_s) => {
+            let src_off = frame.spill_rbp_offsets[src_s.index()]
+            let src_addr = branelift_x64_asm.Amode.base_disp(branelift_x64_asm.RBP, src_off)
+            match to {
+                .Reg(dst_p) => match dst_p.class() {
+                    .Int => branelift_x64_asm.mov_rm(mut buf, .Q64, preg_to_gpr(dst_p), src_addr)
+                    .Float | .Vector => branelift_x64_asm.movsd_rm(mut buf, preg_to_xmm(dst_p), src_addr)
+                }
+                .Stack(dst_s) => {
+                    let dst_off = frame.spill_rbp_offsets[dst_s.index()]
+                    let dst_addr = branelift_x64_asm.Amode.base_disp(branelift_x64_asm.RBP, dst_off)
+                    branelift_x64_asm.mov_rm(mut buf, .Q64, SCRATCH_GPR, src_addr)
+                    branelift_x64_asm.mov_mr(mut buf, .Q64, dst_addr, SCRATCH_GPR)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Emits a contiguous slice of register-allocator move edits.
+priv fn emit_edit_slice(
+    mut buf: branelift_x64_asm.CodeBuffer,
+    frame: FrameLayout,
+    edits: [(branelift_regalloc.ProgPoint, branelift_regalloc.Edit)],
+) {
+    for i in 0u64..edits.len {
+        match edits[i].1 {
+            .Move { from, to } => emit_move(mut buf, frame, from, to)
+        }
+    }
+}
+
+/// Returns `true` if `inst` internally emits `After(inst)` restore moves before jumping.
+@inline
+priv fn inst_handles_after_edits(inst: X64Inst) -> bool {
+    inst is .JmpIf { .. } | .JmpIfCmpRR { .. } | .JmpIfCmpRI { .. } | .BrTable { .. }
+}
+
+/// Compiles `func` to native x86-64 machine code using `flags`.
+///
+/// Pipeline: `lower_function` -> `branelift_regalloc.run` (with symbolic verification when
+/// `flags.enable_verifier` is set) -> stack-frame layout -> `branelift_x64_asm` emission.
+pub fn compile_function(
+    func: branelift_ir.Function,
+    flags: branelift_ir.Flags,
+) -> CompiledCode fails { CodegenError } {
+    let abi = X64Abi.for_call_conv(func.signature.call_conv)
+    let env = abi.machine_env()
+    let vcode = lower_function(func, move abi)?
+
+    let ra_func = vcode.to_regalloc_function()
+    let ra_opts = branelift_regalloc.Options {
+        algorithm: .Ion,
+        verbose_log: false,
+        validate: flags.enable_verifier,
+    }
+    let ra_out = try {
+        branelift_regalloc.run(ra_func, env, ra_opts)?
+    } catch {
+        e => {
+            let msg = ""
+            Show.show(e, mut msg)
+            fail CodegenError.RegAllocFailed(move msg)
+        }
+    }
+
+    let frame = compute_frame_layout(vcode, ra_out)
+    let buf = branelift_x64_asm.CodeBuffer.with_capacity(256u64)
+
+    // Pre-allocate one assembler label per VBlock.
+    let num_blocks = vcode.blocks.len()
+    let block_labels: Vec<branelift_x64_asm.Label> = Vec.with_capacity<branelift_x64_asm.Label>(num_blocks)
+    for _ in 0u64..num_blocks {
+        block_labels.push(buf.new_label())
+    }
+
+    // Index sorted edits by ProgPoint index `0..(num_insts * 2)` for O(1) lookup.
+    let num_insts = vcode.insts.len()
+    let num_pps = num_insts * 2u64
+    let pp_start: Vec<u64> = Vec.filled<u64>(num_pps, 0u64)
+    let pp_end: Vec<u64> = Vec.filled<u64>(num_pps, 0u64)
+    let ei: u64 = 0u64
+    while ei < ra_out.edits.len() {
+        let ppi = ra_out.edits[ei].0.to_index().to_u64()
+        let st = ei
+        while ei < ra_out.edits.len() && ra_out.edits[ei].0.to_index().to_u64() == ppi {
+            ei += 1u64
+        }
+        pp_start.items.set(ppi, st)
+        pp_end.items.set(ppi, ei)
+    }
+
+    // Emit prologue before entry block 0.
+    emit_prologue(mut buf, frame)
+
+    // Emit every VBlock and its instructions with Before/After move edits.
+    for bi in 0u64..num_blocks {
+        buf.bind_label(block_labels[bi])
+        let blk = vcode.blocks[bi]
+        let next_block: Option<u32> = if bi + 1u64 < num_blocks {
+            .Some((bi + 1u64).to_u32())
+        } else {
+            .None
+        }
+
+        for ii in blk.inst_start.to_u64()..blk.inst_end.to_u64() {
+            let inst_u32 = ii.to_u32()
+
+            // Emit Before(ii) regalloc moves.
+            let bef_ppi = branelift_regalloc.ProgPoint.before(inst_u32).to_index().to_u64()
+            let bef_edits = ra_out.edits.view_of()[pp_start[bef_ppi]..pp_end[bef_ppi]]
+            emit_edit_slice(mut buf, frame, bef_edits)
+
+            let aft_ppi = branelift_regalloc.ProgPoint.after(inst_u32).to_index().to_u64()
+            let aft_edits = ra_out.edits.view_of()[pp_start[aft_ppi]..pp_end[aft_ppi]]
+
+            // Emit the instruction itself (conditional/table branches emit `aft_edits` pre-jump).
+            let allocs = ra_out.inst_allocs(inst_u32)
+            emit_x64_inst(
+                mut buf,
+                vcode.insts[ii],
+                allocs,
+                frame,
+                block_labels.view_of(),
+                next_block,
+                aft_edits,
+            )
+
+            // Emit After(ii) regalloc moves for non-branch instructions.
+            if !inst_handles_after_edits(vcode.insts[ii]) {
+                emit_edit_slice(mut buf, frame, aft_edits)
+            }
+        }
+    }
+
+    // Finalize machine-code bytes and convert relocs & traps.
+    let bytes = try {
+        buf.finish()?
+    } catch {
+        e => {
+            let msg = ""
+            Show.show(e, mut msg)
+            fail CodegenError.AsmFailed(move msg)
+        }
+    }
+
+    let raw_relocs = buf.relocs_view()
+    let relocs: Vec<CodeReloc> = Vec.with_capacity<CodeReloc>(raw_relocs.len)
+    for i in 0u64..raw_relocs.len {
+        let r = raw_relocs[i]
+        let kind: CodeRelocKind = match r.kind {
+            .CallRel32 => .CallRel32
+            .PcRel32 => .PcRel32
+            .Abs64 => .Abs64
+        }
+        relocs.push(CodeReloc {
+            offset: r.offset,
+            kind,
+            target: vcode.symbols[r.symbol.to_u64()].clone(),
+            addend: r.addend,
+        })
+    }
+
+    let raw_traps = buf.traps_view()
+    let traps: Vec<CodeTrap> = Vec.with_capacity<CodeTrap>(raw_traps.len)
+    for i in 0u64..raw_traps.len {
+        let t = raw_traps[i]
+        traps.push(CodeTrap {
+            offset: t.offset,
+            code: trap_code_from_u16(t.code),
+        })
+    }
+
+    let clob_bytes: Vec<u8> = Vec.with_capacity<u8>(frame.saved_gp.len() + frame.saved_xmm.len())
+    for i in 0u64..frame.saved_gp.len() {
+        clob_bytes.push(gpr_preg(frame.saved_gp[i]).raw)
+    }
+    for i in 0u64..frame.saved_xmm.len() {
+        clob_bytes.push(xmm_preg(frame.saved_xmm[i]).raw)
+    }
+
+    CompiledCode {
+        bytes: move bytes,
+        relocs: move relocs,
+        traps: move traps,
+        stack_frame_size: frame.total_frame_bytes,
+        num_spillslots: ra_out.num_spillslots,
+        clobbered_callee_saves: move clob_bytes,
+    }
+}

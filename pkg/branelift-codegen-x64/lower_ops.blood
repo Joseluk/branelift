@@ -1,0 +1,492 @@
+/// Unary, binary, and binary-immediate IR instruction lowering for `branelift_codegen_x64`.
+namespace branelift_codegen_x64
+
+/// Lowers unary integer, bit, extension, float, and conversion instructions.
+priv fn lower_unary(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    ir_inst: branelift_ir.Inst,
+    opcode: branelift_ir.Opcode,
+    arg: branelift_ir.Value,
+) fails { CodegenError } {
+    let res = func.dfg.first_result(ir_inst)
+    let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+    let src = ctx_get_or_alloc_vreg(mut ctx, func, arg)?
+    let src_ty = func.dfg.value_type(arg)
+    let dst_ty = func.dfg.value_type(res)
+
+    match opcode {
+        .Ineg => {
+            let sz = size_for_int_type(dst_ty)?
+            ctx_push_inst(
+                mut ctx,
+                .NegR { size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .Bnot => {
+            let sz = size_for_int_type(dst_ty)?
+            ctx_push_inst(
+                mut ctx,
+                .NotR { size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .Iabs => {
+            let sz = size_for_int_type(dst_ty)?
+            ctx_push_inst(
+                mut ctx,
+                .BitOp { op: .Iabs, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .Clz => {
+            let sz = size_for_int_type(dst_ty)?
+            ctx_push_inst(
+                mut ctx,
+                .BitOp { op: .Clz, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .Ctz => {
+            let sz = size_for_int_type(dst_ty)?
+            ctx_push_inst(
+                mut ctx,
+                .BitOp { op: .Ctz, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .Popcnt => {
+            let sz = size_for_int_type(dst_ty)?
+            ctx_push_inst(
+                mut ctx,
+                .BitOp { op: .Popcnt, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .Bswap => {
+            let sz = size_for_int_type(dst_ty)?
+            ctx_push_inst(
+                mut ctx,
+                .BitOp { op: .Bswap, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .Bitrev => {
+            let sz = size_for_int_type(dst_ty)?
+            let cnt_tmp = ctx_alloc_vreg(mut ctx, .Int)
+            ctx_push_inst(
+                mut ctx,
+                .BitOp { op: .Bitrev, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_early_def(cnt_tmp),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .Uextend => {
+            let ssz = size_for_int_type(src_ty)?
+            let dsz = size_for_int_type(dst_ty)?
+            ctx_push_inst(
+                mut ctx,
+                .ExtR { op: .Uextend, src_size: ssz, dst_size: dsz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .Sextend => {
+            let ssz = size_for_int_type(src_ty)?
+            let dsz = size_for_int_type(dst_ty)?
+            ctx_push_inst(
+                mut ctx,
+                .ExtR { op: .Sextend, src_size: ssz, dst_size: dsz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .Ireduce => {
+            let ssz = size_for_int_type(src_ty)?
+            let dsz = size_for_int_type(dst_ty)?
+            ctx_push_inst(
+                mut ctx,
+                .ExtR { op: .Ireduce, src_size: ssz, dst_size: dsz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .Bmask => {
+            let ssz = size_for_int_type(src_ty)?
+            let dsz = size_for_int_type(dst_ty)?
+            let tmp = ctx_alloc_vreg(mut ctx, .Int)
+            ctx_push_inst(
+                mut ctx,
+                .CmpSetRI { cc: .NotEqual, size: ssz, imm: 0i32 },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(tmp),
+                ]),
+            )
+            ctx_push_inst(
+                mut ctx,
+                .NegR { size: dsz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(tmp),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .Sqrt => {
+            let is_f64 = dst_ty == branelift_ir.F64
+            ctx_push_inst(
+                mut ctx,
+                .FpSqrt { is_f64 },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .Fneg => {
+            let is_f64 = dst_ty == branelift_ir.F64
+            ctx_push_inst(
+                mut ctx,
+                .FpNeg { is_f64 },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .Fabs => {
+            let is_f64 = dst_ty == branelift_ir.F64
+            ctx_push_inst(
+                mut ctx,
+                .FpAbs { is_f64 },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .Ceil | .Floor | .Trunc | .Nearest => {
+            let is_f64 = dst_ty == branelift_ir.F64
+            let rop: X64FpRoundOp = match opcode {
+                .Ceil => .Ceil
+                .Floor => .Floor
+                .Trunc => .Trunc
+                _ => .Nearest
+            }
+            ctx_push_inst(
+                mut ctx,
+                .FpRound { op: rop, is_f64 },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .Fpromote => {
+            ctx_push_inst(
+                mut ctx,
+                .FpCvt { op: .Fpromote, int_size: .L32, is_f64: true },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .Fdemote => {
+            ctx_push_inst(
+                mut ctx,
+                .FpCvt { op: .Fdemote, int_size: .L32, is_f64: false },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .FcvtFromSint => {
+            let isz = size_for_int_type(src_ty)?
+            let is_f64 = dst_ty == branelift_ir.F64
+            ctx_push_inst(
+                mut ctx,
+                .FpCvt { op: .FcvtFromSint, int_size: isz, is_f64 },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .FcvtFromUint => {
+            let isz = size_for_int_type(src_ty)?
+            let is_f64 = dst_ty == branelift_ir.F64
+            ctx_push_inst(
+                mut ctx,
+                .FpCvt { op: .FcvtFromUint, int_size: isz, is_f64 },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .FcvtToSint | .FcvtToSintSat => {
+            let isz = size_for_int_type(dst_ty)?
+            let is_f64 = src_ty == branelift_ir.F64
+            ctx_push_inst(
+                mut ctx,
+                .FpCvt { op: .FcvtToSint, int_size: isz, is_f64 },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .FcvtToUint | .FcvtToUintSat => {
+            let isz = size_for_int_type(dst_ty)?
+            let is_f64 = src_ty == branelift_ir.F64
+            ctx_push_inst(
+                mut ctx,
+                .FpCvt { op: .FcvtToUint, int_size: isz, is_f64 },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(src),
+                    branelift_regalloc.Operand.reg_def(dst),
+                ]),
+            )
+        }
+        .Bitcast => {
+            if src_ty.is_int() && dst_ty.is_float() {
+                let isz = size_for_int_type(src_ty)?
+                let is_f64 = dst_ty == branelift_ir.F64
+                ctx_push_inst(
+                    mut ctx,
+                    .FpCvt { op: .BitcastIntToFp, int_size: isz, is_f64 },
+                    branelift_regalloc.RegAllocInst.new([
+                        branelift_regalloc.Operand.reg_use(src),
+                        branelift_regalloc.Operand.reg_def(dst),
+                    ]),
+                )
+            } else if src_ty.is_float() && dst_ty.is_int() {
+                let isz = size_for_int_type(dst_ty)?
+                let is_f64 = src_ty == branelift_ir.F64
+                ctx_push_inst(
+                    mut ctx,
+                    .FpCvt { op: .BitcastFpToInt, int_size: isz, is_f64 },
+                    branelift_regalloc.RegAllocInst.new([
+                        branelift_regalloc.Operand.reg_use(src),
+                        branelift_regalloc.Operand.reg_def(dst),
+                    ]),
+                )
+            } else {
+                let is_fp = dst_ty.is_float()
+                let is_f64 = dst_ty == branelift_ir.F64
+                ctx_push_inst(
+                    mut ctx,
+                    .MovRR { is_fp, is_f64 },
+                    branelift_regalloc.RegAllocInst.new([
+                        branelift_regalloc.Operand.reg_use(src),
+                        branelift_regalloc.Operand.reg_def(dst),
+                    ]),
+                )
+            }
+        }
+        _ => fail CodegenError.UnsupportedOpcode(opcode)
+    }
+}
+
+/// Lowers binary integer, shift, division, min/max, and scalar FP instructions.
+priv fn lower_binary(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    ir_inst: branelift_ir.Inst,
+    opcode: branelift_ir.Opcode,
+    lhs_val: branelift_ir.Value,
+    rhs_val: branelift_ir.Value,
+) fails { CodegenError } {
+    let res = func.dfg.first_result(ir_inst)
+    let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+    let lhs = ctx_get_or_alloc_vreg(mut ctx, func, lhs_val)?
+    let rhs = ctx_get_or_alloc_vreg(mut ctx, func, rhs_val)?
+    let ty = func.dfg.value_type(res)
+
+    match opcode {
+        .Iadd | .Isub | .Band | .Bor | .Bxor => {
+            let sz = size_for_int_type(ty)?
+            let alu_op: X64AluOp = match opcode {
+                .Iadd => .Add
+                .Isub => .Sub
+                .Band => .And
+                .Bor => .Or
+                _ => .Xor
+            }
+            ctx_push_inst(
+                mut ctx,
+                .AluRR { op: alu_op, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(lhs),
+                    branelift_regalloc.Operand.reg_use(rhs),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .BandNot | .BorNot | .BxorNot => {
+            let sz = size_for_int_type(ty)?
+            let not_rhs = ctx_alloc_vreg(mut ctx, .Int)
+            ctx_push_inst(
+                mut ctx,
+                .NotR { size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(rhs),
+                    branelift_regalloc.Operand.reg_reuse_def(not_rhs, 0u16),
+                ]),
+            )
+            let alu_op: X64AluOp = match opcode {
+                .BandNot => .And
+                .BorNot => .Or
+                _ => .Xor
+            }
+            ctx_push_inst(
+                mut ctx,
+                .AluRR { op: alu_op, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(lhs),
+                    branelift_regalloc.Operand.reg_use(not_rhs),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .Imul => {
+            let sz = size_for_int_type(ty)?
+            ctx_push_inst(
+                mut ctx,
+                .ImulRR { size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(lhs),
+                    branelift_regalloc.Operand.reg_use(rhs),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .Sdiv | .Udiv | .Srem | .Urem => {
+            let sz = size_for_int_type(ty)?
+            let dop: X64DivModOp = match opcode {
+                .Sdiv => .Sdiv
+                .Udiv => .Udiv
+                .Srem => .Srem
+                _ => .Urem
+            }
+            let is_rem = dop is .Srem | .Urem
+            let def_reg = if is_rem { gpr_preg(branelift_x64_asm.RDX) } else { gpr_preg(branelift_x64_asm.RAX) }
+            let clob_reg = if is_rem { gpr_preg(branelift_x64_asm.RAX) } else { gpr_preg(branelift_x64_asm.RDX) }
+            ctx_push_inst(
+                mut ctx,
+                .DivMod { op: dop, size: sz },
+                branelift_regalloc.RegAllocInst.with_clobbers(
+                    [
+                        branelift_regalloc.Operand.reg_fixed_use(lhs, gpr_preg(branelift_x64_asm.RAX)),
+                        branelift_regalloc.Operand.reg_use(rhs),
+                        branelift_regalloc.Operand.reg_fixed_def(dst, def_reg),
+                    ],
+                    [clob_reg],
+                ),
+            )
+        }
+        .Ishl | .Ushr | .Sshr | .Rotl | .Rotr => {
+            let sz = size_for_int_type(ty)?
+            let sop: X64ShiftOp = match opcode {
+                .Ishl => .Shl
+                .Ushr => .Shr
+                .Sshr => .Sar
+                .Rotl => .Rol
+                _ => .Ror
+            }
+            ctx_push_inst(
+                mut ctx,
+                .ShiftRCl { op: sop, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(lhs),
+                    branelift_regalloc.Operand.reg_fixed_use(rhs, gpr_preg(branelift_x64_asm.RCX)),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .Smin | .Smax | .Umin | .Umax => {
+            let sz = size_for_int_type(ty)?
+            let mop: X64MinMaxOp = match opcode {
+                .Smin => .Smin
+                .Smax => .Smax
+                .Umin => .Umin
+                _ => .Umax
+            }
+            ctx_push_inst(
+                mut ctx,
+                .IntMinMax { op: mop, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(lhs),
+                    branelift_regalloc.Operand.reg_use(rhs),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .Fadd | .Fsub | .Fmul | .Fdiv | .Fmin | .Fmax => {
+            let is_f64 = ty == branelift_ir.F64
+            let fop: X64FpBinOp = match opcode {
+                .Fadd => .Add
+                .Fsub => .Sub
+                .Fmul => .Mul
+                .Fdiv => .Div
+                .Fmin => .Min
+                _ => .Max
+            }
+            ctx_push_inst(
+                mut ctx,
+                .FpBin { op: fop, is_f64 },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(lhs),
+                    branelift_regalloc.Operand.reg_use(rhs),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .Fcopysign => {
+            let is_f64 = ty == branelift_ir.F64
+            ctx_push_inst(
+                mut ctx,
+                .FpCopysign { is_f64 },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(lhs),
+                    branelift_regalloc.Operand.reg_use(rhs),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        _ => fail CodegenError.UnsupportedOpcode(opcode)
+    }
+}

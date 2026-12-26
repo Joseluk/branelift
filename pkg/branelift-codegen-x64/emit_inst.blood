@@ -1,0 +1,487 @@
+/// Per-instruction x86-64 machine-code emitter dispatcher translating every `X64Inst`
+/// into `branelift_x64_asm` calls using allocated physical registers and `FrameLayout`.
+namespace branelift_codegen_x64
+
+/// Extracts the allocated `Gpr` at operand `idx`.
+@inline
+priv fn alloc_gpr(allocs: [branelift_regalloc.Allocation], idx: u64) -> branelift_x64_asm.Gpr {
+    let .Some(p) = allocs[idx].as_reg() else {
+        assert false
+        return branelift_x64_asm.RAX
+    }
+    preg_to_gpr(p)
+}
+
+/// Extracts the allocated `Xmm` at operand `idx`.
+@inline
+priv fn alloc_xmm(allocs: [branelift_regalloc.Allocation], idx: u64) -> branelift_x64_asm.Xmm {
+    let .Some(p) = allocs[idx].as_reg() else {
+        assert false
+        return branelift_x64_asm.XMM0
+    }
+    preg_to_xmm(p)
+}
+
+/// Maps `X64AluOp` to `branelift_x64_asm.AluOp`.
+@inline
+priv fn to_asm_alu(op: X64AluOp) -> branelift_x64_asm.AluOp {
+    match op {
+        .Add => .Add
+        .Sub => .Sub
+        .And => .And
+        .Or => .Or
+        .Xor => .Xor
+    }
+}
+
+/// Maps `X64ShiftOp` to `branelift_x64_asm.ShiftOp`.
+@inline
+priv fn to_asm_shift(op: X64ShiftOp) -> branelift_x64_asm.ShiftOp {
+    match op {
+        .Shl => .Shl
+        .Shr => .Shr
+        .Sar => .Sar
+        .Rol => .Rol
+        .Ror => .Ror
+    }
+}
+
+/// Emits one `X64Inst` into `buf` using its register allocations, `frame`, and `after_edits`.
+priv fn emit_x64_inst(
+    mut buf: branelift_x64_asm.CodeBuffer,
+    inst: X64Inst,
+    allocs: [branelift_regalloc.Allocation],
+    frame: FrameLayout,
+    block_labels: [branelift_x64_asm.Label],
+    next_block: Option<u32>,
+    after_edits: [(branelift_regalloc.ProgPoint, branelift_regalloc.Edit)],
+) {
+    match inst {
+        .Args { .. } | .Nop => {}
+        .Ret => emit_epilogue(mut buf, frame)
+        .LoadIncomingArg { rbp_offset, is_fp, size } => {
+            let addr = branelift_x64_asm.Amode.base_disp(branelift_x64_asm.RBP, rbp_offset)
+            if is_fp {
+                let dst = alloc_xmm(allocs, 0u64)
+                if size.is_64() {
+                    branelift_x64_asm.movsd_rm(mut buf, dst, addr)
+                } else {
+                    branelift_x64_asm.movss_rm(mut buf, dst, addr)
+                }
+            } else {
+                let dst = alloc_gpr(allocs, 0u64)
+                emit_int_load(mut buf, dst, addr, size, size, false)
+            }
+        }
+        .StoreOutgoingArg { rsp_offset, is_fp, size } => {
+            let addr = branelift_x64_asm.Amode.base_disp(branelift_x64_asm.RSP, rsp_offset)
+            if is_fp {
+                let src = alloc_xmm(allocs, 0u64)
+                if size.is_64() {
+                    branelift_x64_asm.movsd_mr(mut buf, addr, src)
+                } else {
+                    branelift_x64_asm.movss_mr(mut buf, addr, src)
+                }
+            } else {
+                let src = alloc_gpr(allocs, 0u64)
+                branelift_x64_asm.mov_mr(mut buf, .Q64, addr, src)
+            }
+        }
+        .MovRR { is_fp, is_f64 } => {
+            if is_fp {
+                let src = alloc_xmm(allocs, 0u64)
+                let dst = alloc_xmm(allocs, 1u64)
+                if dst != src {
+                    if is_f64 {
+                        branelift_x64_asm.movsd_rr(mut buf, dst, src)
+                    } else {
+                        branelift_x64_asm.movss_rr(mut buf, dst, src)
+                    }
+                }
+            } else {
+                let src = alloc_gpr(allocs, 0u64)
+                let dst = alloc_gpr(allocs, 1u64)
+                if dst != src {
+                    branelift_x64_asm.mov_rr(mut buf, .Q64, dst, src)
+                }
+            }
+        }
+        .MovImm64 { imm, size } => {
+            let dst = alloc_gpr(allocs, 0u64)
+            emit_mov_imm(mut buf, dst, imm, size)
+        }
+        .MovF32Bits { bits } => {
+            let dst = alloc_xmm(allocs, 0u64)
+            if bits == 0u32 {
+                branelift_x64_asm.xorps(mut buf, dst, .Reg(dst))
+            } else {
+                branelift_x64_asm.mov_ri32(mut buf, .L32, SCRATCH_GPR, bits.to_i32())
+                branelift_x64_asm.movd_xr(mut buf, dst, SCRATCH_GPR)
+            }
+        }
+        .MovF64Bits { bits } => {
+            let dst = alloc_xmm(allocs, 0u64)
+            if bits == 0u64 {
+                branelift_x64_asm.xorpd(mut buf, dst, .Reg(dst))
+            } else {
+                branelift_x64_asm.mov_ri64(mut buf, SCRATCH_GPR, bits)
+                branelift_x64_asm.movq_xr(mut buf, dst, SCRATCH_GPR)
+            }
+        }
+        .LoadSymAddr { sym_idx, addend } => {
+            let dst = alloc_gpr(allocs, 0u64)
+            // `movabs dst, imm64` with Abs64 relocation pointing at the 8-byte immediate.
+            branelift_x64_asm.RexPrefix.one_op(dst.raw, .W64).emit(mut buf)
+            buf.put1(0xB8u8 | (dst.raw & 7u8))
+            buf.add_reloc(.Abs64, sym_idx, addend)
+            buf.put8(0u64)
+        }
+        .AluRR { op, size } => {
+            let dst = alloc_gpr(allocs, 2u64)
+            let rhs = alloc_gpr(allocs, 1u64)
+            branelift_x64_asm.alu_rr(mut buf, to_asm_alu(op), size, dst, rhs)
+        }
+        .AluRI { op, size, imm } => {
+            let dst = alloc_gpr(allocs, 1u64)
+            branelift_x64_asm.alu_ri(mut buf, to_asm_alu(op), size, dst, imm)
+        }
+        .ImulRR { size } => {
+            let dst = alloc_gpr(allocs, 2u64)
+            let rhs = alloc_gpr(allocs, 1u64)
+            let eff_size: branelift_x64_asm.Size = if size.is_8() { .L32 } else { size }
+            branelift_x64_asm.imul_rr(mut buf, eff_size, dst, rhs)
+        }
+        .ImulRI { size, imm } => {
+            let src = alloc_gpr(allocs, 0u64)
+            let dst = alloc_gpr(allocs, 1u64)
+            let eff_size: branelift_x64_asm.Size = if size.is_8() { .L32 } else { size }
+            branelift_x64_asm.imul_rri(mut buf, eff_size, dst, src, imm)
+        }
+        .NegR { size } => {
+            let dst = alloc_gpr(allocs, 1u64)
+            branelift_x64_asm.neg_r(mut buf, size, dst)
+        }
+        .NotR { size } => {
+            let dst = alloc_gpr(allocs, 1u64)
+            branelift_x64_asm.not_r(mut buf, size, dst)
+        }
+        .ShiftRCl { op, size } => {
+            let dst = alloc_gpr(allocs, 2u64)
+            branelift_x64_asm.shift_rcl(mut buf, to_asm_shift(op), size, dst)
+        }
+        .ShiftRI { op, size, imm } => {
+            let dst = alloc_gpr(allocs, 1u64)
+            branelift_x64_asm.shift_ri(mut buf, to_asm_shift(op), size, dst, imm)
+        }
+        .DivMod { op, size } => {
+            let rhs = alloc_gpr(allocs, 1u64)
+            emit_div_mod(mut buf, op, size, rhs)
+        }
+        .BitOp { op, size } => emit_bit_op(mut buf, op, size, allocs)
+        .IntMinMax { op, size } => {
+            let dst = alloc_gpr(allocs, 2u64)
+            let rhs = alloc_gpr(allocs, 1u64)
+            emit_int_minmax(mut buf, op, size, dst, rhs)
+        }
+        .CmpSetRR { cc, size } => {
+            let lhs = alloc_gpr(allocs, 0u64)
+            let rhs = alloc_gpr(allocs, 1u64)
+            let dst = alloc_gpr(allocs, 2u64)
+            branelift_x64_asm.alu_rr(mut buf, .Cmp, size, lhs, rhs)
+            branelift_x64_asm.setcc_r(mut buf, int_cc_to_x64(cc), SCRATCH_GPR)
+            branelift_x64_asm.movzx_rr(mut buf, .L32, .B8, dst, SCRATCH_GPR)
+        }
+        .CmpSetRI { cc, size, imm } => {
+            let lhs = alloc_gpr(allocs, 0u64)
+            let dst = alloc_gpr(allocs, 1u64)
+            branelift_x64_asm.alu_ri(mut buf, .Cmp, size, lhs, imm)
+            branelift_x64_asm.setcc_r(mut buf, int_cc_to_x64(cc), SCRATCH_GPR)
+            branelift_x64_asm.movzx_rr(mut buf, .L32, .B8, dst, SCRATCH_GPR)
+        }
+        .SelectInt { size, cond_size } => {
+            let dst = alloc_gpr(allocs, 3u64)
+            let if_true = alloc_gpr(allocs, 1u64)
+            let cond = alloc_gpr(allocs, 2u64)
+            branelift_x64_asm.test_rr(mut buf, cond_size, cond, cond)
+            let eff_size: branelift_x64_asm.Size = if size.is_8() { .L32 } else { size }
+            branelift_x64_asm.cmovcc_rr(mut buf, .NZ, eff_size, dst, if_true)
+        }
+        .SelectFp { is_f64, cond_size } => {
+            let dst = alloc_xmm(allocs, 3u64)
+            let if_true = alloc_xmm(allocs, 1u64)
+            let cond = alloc_gpr(allocs, 2u64)
+            let skip_lbl = buf.new_label()
+            branelift_x64_asm.test_rr(mut buf, cond_size, cond, cond)
+            branelift_x64_asm.jcc_label_short(mut buf, .Z, skip_lbl)
+            if is_f64 {
+                branelift_x64_asm.movsd_rr(mut buf, dst, if_true)
+            } else {
+                branelift_x64_asm.movss_rr(mut buf, dst, if_true)
+            }
+            buf.bind_label(skip_lbl)
+        }
+        .ExtR { op, src_size, dst_size } => {
+            let src = alloc_gpr(allocs, 0u64)
+            let dst = alloc_gpr(allocs, 1u64)
+            emit_ext_r(mut buf, op, src_size, dst_size, dst, src)
+        }
+        .StackAddr { slot, offset } => {
+            let dst = alloc_gpr(allocs, 0u64)
+            let base_off = frame.slot_rbp_offsets[slot.as_u32().to_u64()]
+            let addr = branelift_x64_asm.Amode.base_disp(branelift_x64_asm.RBP, base_off + offset)
+            branelift_x64_asm.lea(mut buf, .Q64, dst, addr)
+        }
+        .StackLoad { slot, offset, mem_size, dst_size, signed, is_fp } => {
+            let base_off = frame.slot_rbp_offsets[slot.as_u32().to_u64()]
+            let addr = branelift_x64_asm.Amode.base_disp(branelift_x64_asm.RBP, base_off + offset)
+            if is_fp {
+                let dst = alloc_xmm(allocs, 0u64)
+                if mem_size.is_64() {
+                    branelift_x64_asm.movsd_rm(mut buf, dst, addr)
+                } else {
+                    branelift_x64_asm.movss_rm(mut buf, dst, addr)
+                }
+            } else {
+                let dst = alloc_gpr(allocs, 0u64)
+                emit_int_load(mut buf, dst, addr, mem_size, dst_size, signed)
+            }
+        }
+        .StackStore { slot, offset, mem_size, is_fp } => {
+            let base_off = frame.slot_rbp_offsets[slot.as_u32().to_u64()]
+            let addr = branelift_x64_asm.Amode.base_disp(branelift_x64_asm.RBP, base_off + offset)
+            if is_fp {
+                let src = alloc_xmm(allocs, 0u64)
+                if mem_size.is_64() {
+                    branelift_x64_asm.movsd_mr(mut buf, addr, src)
+                } else {
+                    branelift_x64_asm.movss_mr(mut buf, addr, src)
+                }
+            } else {
+                let src = alloc_gpr(allocs, 0u64)
+                branelift_x64_asm.mov_mr(mut buf, mem_size, addr, src)
+            }
+        }
+        .Load { offset, mem_size, dst_size, signed, is_fp, notrap } => {
+            let base = alloc_gpr(allocs, 0u64)
+            let addr = branelift_x64_asm.Amode.base_disp(base, offset)
+            if !notrap {
+                buf.add_trap(trap_code_to_u16(branelift_ir.TRAP_HEAP_OUT_OF_BOUNDS))
+            }
+            if is_fp {
+                let dst = alloc_xmm(allocs, 1u64)
+                if mem_size.is_64() {
+                    branelift_x64_asm.movsd_rm(mut buf, dst, addr)
+                } else {
+                    branelift_x64_asm.movss_rm(mut buf, dst, addr)
+                }
+            } else {
+                let dst = alloc_gpr(allocs, 1u64)
+                emit_int_load(mut buf, dst, addr, mem_size, dst_size, signed)
+            }
+        }
+        .Store { offset, mem_size, is_fp, notrap } => {
+            let base = alloc_gpr(allocs, 1u64)
+            let addr = branelift_x64_asm.Amode.base_disp(base, offset)
+            if !notrap {
+                buf.add_trap(trap_code_to_u16(branelift_ir.TRAP_HEAP_OUT_OF_BOUNDS))
+            }
+            if is_fp {
+                let src = alloc_xmm(allocs, 0u64)
+                if mem_size.is_64() {
+                    branelift_x64_asm.movsd_mr(mut buf, addr, src)
+                } else {
+                    branelift_x64_asm.movss_mr(mut buf, addr, src)
+                }
+            } else {
+                let src = alloc_gpr(allocs, 0u64)
+                branelift_x64_asm.mov_mr(mut buf, mem_size, addr, src)
+            }
+        }
+        .FpBin { op, is_f64 } => {
+            let dst = alloc_xmm(allocs, 2u64)
+            let rhs = alloc_xmm(allocs, 1u64)
+            emit_fp_bin(mut buf, op, is_f64, dst, rhs)
+        }
+        .FpSqrt { is_f64 } => {
+            let src = alloc_xmm(allocs, 0u64)
+            let dst = alloc_xmm(allocs, 1u64)
+            if is_f64 {
+                branelift_x64_asm.sqrtsd(mut buf, dst, .Reg(src))
+            } else {
+                branelift_x64_asm.sqrtss(mut buf, dst, .Reg(src))
+            }
+        }
+        .FpNeg { is_f64 } => {
+            let dst = alloc_xmm(allocs, 1u64)
+            if is_f64 {
+                branelift_x64_asm.mov_ri64(mut buf, SCRATCH_GPR, 0x8000_0000_0000_0000u64)
+                branelift_x64_asm.movq_xr(mut buf, SCRATCH_XMM, SCRATCH_GPR)
+                branelift_x64_asm.xorpd(mut buf, dst, .Reg(SCRATCH_XMM))
+            } else {
+                branelift_x64_asm.mov_ri32(mut buf, .L32, SCRATCH_GPR, -2147483648i32)
+                branelift_x64_asm.movd_xr(mut buf, SCRATCH_XMM, SCRATCH_GPR)
+                branelift_x64_asm.xorps(mut buf, dst, .Reg(SCRATCH_XMM))
+            }
+        }
+        .FpAbs { is_f64 } => {
+            let dst = alloc_xmm(allocs, 1u64)
+            if is_f64 {
+                branelift_x64_asm.mov_ri64(mut buf, SCRATCH_GPR, 0x7FFF_FFFF_FFFF_FFFFu64)
+                branelift_x64_asm.movq_xr(mut buf, SCRATCH_XMM, SCRATCH_GPR)
+                branelift_x64_asm.andpd(mut buf, dst, .Reg(SCRATCH_XMM))
+            } else {
+                branelift_x64_asm.mov_ri32(mut buf, .L32, SCRATCH_GPR, 0x7FFF_FFFFi32)
+                branelift_x64_asm.movd_xr(mut buf, SCRATCH_XMM, SCRATCH_GPR)
+                branelift_x64_asm.andps(mut buf, dst, .Reg(SCRATCH_XMM))
+            }
+        }
+        .FpCopysign { is_f64 } => {
+            let dst = alloc_xmm(allocs, 2u64)
+            let sgn = alloc_xmm(allocs, 1u64)
+            emit_fp_copysign(mut buf, is_f64, dst, sgn)
+        }
+        .FpCmp { cc, is_f64 } => {
+            let lhs = alloc_xmm(allocs, 0u64)
+            let rhs = alloc_xmm(allocs, 1u64)
+            let dst = alloc_gpr(allocs, 2u64)
+            emit_fp_cmp(mut buf, cc, is_f64, dst, lhs, rhs)
+        }
+        .FpRound { op, is_f64 } => {
+            let src = alloc_xmm(allocs, 0u64)
+            let dst = alloc_xmm(allocs, 1u64)
+            let mode: u8 = match op {
+                .Nearest => 0x08u8
+                .Floor => 0x09u8
+                .Ceil => 0x0Au8
+                .Trunc => 0x0Bu8
+            }
+            if is_f64 {
+                branelift_x64_asm.roundsd(mut buf, dst, .Reg(src), mode)
+            } else {
+                branelift_x64_asm.roundss(mut buf, dst, .Reg(src), mode)
+            }
+        }
+        .FpCvt { op, int_size, is_f64 } => emit_fp_cvt(mut buf, op, int_size, is_f64, allocs)
+        .CallDirect { sym_idx } => {
+            branelift_x64_asm.call_symbol(mut buf, sym_idx)
+        }
+        .CallIndirect { callee_op_idx } => {
+            let callee = alloc_gpr(allocs, callee_op_idx.to_u64())
+            branelift_x64_asm.call_r(mut buf, callee)
+        }
+        .Jmp { target } => {
+            if next_block != .Some(target) {
+                branelift_x64_asm.jmp_label(mut buf, block_labels[target.to_u64()])
+            }
+        }
+        .JmpIf { cond_size, taken, not_taken } => {
+            let cond = alloc_gpr(allocs, 0u64)
+            branelift_x64_asm.test_rr(mut buf, cond_size, cond, cond)
+            // Pure `mov`/`movsd` restores preserve EFLAGS before the conditional branch.
+            emit_edit_slice(mut buf, frame, after_edits)
+            emit_cond_branch(mut buf, .NZ, taken, not_taken, block_labels, next_block)
+        }
+        .JmpIfCmpRR { cc, size, taken, not_taken } => {
+            let lhs = alloc_gpr(allocs, 0u64)
+            let rhs = alloc_gpr(allocs, 1u64)
+            branelift_x64_asm.alu_rr(mut buf, .Cmp, size, lhs, rhs)
+            emit_edit_slice(mut buf, frame, after_edits)
+            emit_cond_branch(mut buf, int_cc_to_x64(cc), taken, not_taken, block_labels, next_block)
+        }
+        .JmpIfCmpRI { cc, size, imm, taken, not_taken } => {
+            let lhs = alloc_gpr(allocs, 0u64)
+            branelift_x64_asm.alu_ri(mut buf, .Cmp, size, lhs, imm)
+            emit_edit_slice(mut buf, frame, after_edits)
+            emit_cond_branch(mut buf, int_cc_to_x64(cc), taken, not_taken, block_labels, next_block)
+        }
+        .BrTable { idx_size, default_target, targets } => {
+            let idx = alloc_gpr(allocs, 0u64)
+            emit_br_table(
+                mut buf,
+                idx,
+                idx_size,
+                default_target,
+                targets.view_of(),
+                block_labels,
+                frame,
+                after_edits,
+            )
+        }
+        .Trap { code } => {
+            buf.add_trap(trap_code_to_u16(code))
+            branelift_x64_asm.ud2(mut buf)
+        }
+        .TrapIf { cond_size, trap_on_zero, code } => {
+            let cond = alloc_gpr(allocs, 0u64)
+            let ok_lbl = buf.new_label()
+            branelift_x64_asm.test_rr(mut buf, cond_size, cond, cond)
+            let skip_cc: branelift_x64_asm.Cc = if trap_on_zero { .NZ } else { .Z }
+            branelift_x64_asm.jcc_label_short(mut buf, skip_cc, ok_lbl)
+            buf.add_trap(trap_code_to_u16(code))
+            branelift_x64_asm.ud2(mut buf)
+            buf.bind_label(ok_lbl)
+        }
+    }
+}
+
+/// Emits an integer immediate move using compact `xor`/`mov r32, imm32`/`movabs` encodings.
+priv fn emit_mov_imm(
+    mut buf: branelift_x64_asm.CodeBuffer,
+    dst: branelift_x64_asm.Gpr,
+    imm: u64,
+    size: branelift_x64_asm.Size,
+) {
+    let masked = match size {
+        .B8 => imm & 0xFFu64
+        .W16 => imm & 0xFFFFu64
+        .L32 => imm & 0xFFFF_FFFFu64
+        .Q64 => imm
+    }
+    if masked == 0u64 {
+        branelift_x64_asm.alu_rr(mut buf, .Xor, .L32, dst, dst)
+    } else if masked <= 0xFFFF_FFFFu64 {
+        branelift_x64_asm.mov_ri32(mut buf, .L32, dst, masked.to_u32().to_i32())
+    } else {
+        let s = masked.to_i64()
+        if s >= -2147483648i64 && s <= 2147483647i64 {
+            branelift_x64_asm.mov_ri32(mut buf, .Q64, dst, s.to_i32())
+        } else {
+            branelift_x64_asm.mov_ri64(mut buf, dst, masked)
+        }
+    }
+}
+
+/// Emits an integer memory load with optional sign/zero extension.
+priv fn emit_int_load(
+    mut buf: branelift_x64_asm.CodeBuffer,
+    dst: branelift_x64_asm.Gpr,
+    addr: branelift_x64_asm.Amode,
+    mem_size: branelift_x64_asm.Size,
+    dst_size: branelift_x64_asm.Size,
+    signed: bool,
+) {
+    match mem_size {
+        .B8 => {
+            if signed {
+                branelift_x64_asm.movsx_rm(mut buf, .Q64, .B8, dst, addr)
+            } else {
+                branelift_x64_asm.movzx_rm(mut buf, .L32, .B8, dst, addr)
+            }
+        }
+        .W16 => {
+            if signed {
+                branelift_x64_asm.movsx_rm(mut buf, .Q64, .W16, dst, addr)
+            } else {
+                branelift_x64_asm.movzx_rm(mut buf, .L32, .W16, dst, addr)
+            }
+        }
+        .L32 => {
+            if signed && dst_size.is_64() {
+                branelift_x64_asm.movsx_rm(mut buf, .Q64, .L32, dst, addr)
+            } else {
+                branelift_x64_asm.mov_rm(mut buf, .L32, dst, addr)
+            }
+        }
+        .Q64 => branelift_x64_asm.mov_rm(mut buf, .Q64, dst, addr)
+    }
+}

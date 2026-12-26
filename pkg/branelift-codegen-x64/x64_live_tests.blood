@@ -1,0 +1,438 @@
+/// Live native x86-64 CPU execution tests compiling `branelift_frontend` IR through
+/// `compile_function` into `branelift_jit_mem.CodeRegion` and executing on the host CPU.
+namespace branelift_codegen_x64
+
+priv fn live_x64_supported() -> bool {
+    match std.os.target() {
+        .Windows | .Linux => true
+        .MacOs | .Wasm => false
+    }
+}
+
+priv fn live_sig(params: [branelift_ir.Type], rets: [branelift_ir.Type]) -> branelift_ir.Signature {
+    sig_with_params(host_call_conv(), params, rets)
+}
+
+priv fn compile_for_jit(move func: branelift_ir.Function) -> CompiledCode fails { CodegenError } {
+    compile_function(func, branelift_ir.Flags.default().with_verifier(true))?
+}
+
+priv fn run_jit_1_i64(code: [u8], a0: i64) -> i64 needs { branelift_jit_mem.JitSys } {
+    let reg = try { branelift_jit_mem.CodeRegion.from_code(code)? } catch { _ => { assert false; return 0i64 } }
+    defer branelift_jit_mem.CodeRegion.free(move reg)
+    try { reg.call_1_i64(0u64, a0)? } catch { _ => { assert false; 0i64 } }
+}
+
+priv fn run_jit_2_i64(code: [u8], a0: i64, a1: i64) -> i64 needs { branelift_jit_mem.JitSys } {
+    let reg = try { branelift_jit_mem.CodeRegion.from_code(code)? } catch { _ => { assert false; return 0i64 } }
+    defer branelift_jit_mem.CodeRegion.free(move reg)
+    try { reg.call_2_i64(0u64, a0, a1)? } catch { _ => { assert false; 0i64 } }
+}
+
+priv fn run_jit_3_i64(code: [u8], a0: i64, a1: i64, a2: i64) -> i64 needs { branelift_jit_mem.JitSys } {
+    let reg = try { branelift_jit_mem.CodeRegion.from_code(code)? } catch { _ => { assert false; return 0i64 } }
+    defer branelift_jit_mem.CodeRegion.free(move reg)
+    try { reg.call_3_i64(0u64, a0, a1, a2)? } catch { _ => { assert false; 0i64 } }
+}
+
+priv fn build_bin_i64(name: str, op: branelift_ir.Opcode) -> CompiledCode fails { CodegenError } {
+    let sig = live_sig([branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let func = branelift_ir.Function.with_name_signature(branelift_ir.ExternalName.testcase(name), move sig)
+    let b = branelift_frontend.FunctionBuilder.new(move func)
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let ps = b.block_params(entry).to_vec()
+    let inst = b.emit_inst(branelift_ir.InstructionData.Binary { opcode: op, args: [ps[0], ps[1]] }, branelift_ir.I64)
+    let res = b.inst_results(inst)[0]
+    let _ = b.ins_return([res])
+    compile_for_jit(b.finalize())?
+}
+
+priv fn build_unary_i64(name: str, op: branelift_ir.Opcode) -> CompiledCode fails { CodegenError } {
+    let sig = live_sig([branelift_ir.I64], [branelift_ir.I64])
+    let func = branelift_ir.Function.with_name_signature(branelift_ir.ExternalName.testcase(name), move sig)
+    let b = branelift_frontend.FunctionBuilder.new(move func)
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let p0 = b.block_params(entry)[0]
+    let inst = b.emit_inst(branelift_ir.InstructionData.Unary { opcode: op, arg: p0 }, branelift_ir.I64)
+    let res = b.inst_results(inst)[0]
+    let _ = b.ins_return([res])
+    compile_for_jit(b.finalize())?
+}
+
+test "live x64 integer arithmetic add sub imul div rem neg abs min max" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+
+    let c_add = build_bin_i64("add", .Iadd)?
+    assert run_jit_2_i64(c_add.bytes.view_of(), 17i64, 25i64) == 42i64
+    assert run_jit_2_i64(c_add.bytes.view_of(), -100i64, 350i64) == 250i64
+
+    let c_sub = build_bin_i64("sub", .Isub)?
+    assert run_jit_2_i64(c_sub.bytes.view_of(), 100i64, 58i64) == 42i64
+    assert run_jit_2_i64(c_sub.bytes.view_of(), 5i64, 12i64) == -7i64
+
+    let c_mul = build_bin_i64("imul", .Imul)?
+    assert run_jit_2_i64(c_mul.bytes.view_of(), 6i64, 7i64) == 42i64
+    assert run_jit_2_i64(c_mul.bytes.view_of(), -9i64, 11i64) == -99i64
+
+    let c_sdiv = build_bin_i64("sdiv", .Sdiv)?
+    assert run_jit_2_i64(c_sdiv.bytes.view_of(), 84i64, 2i64) == 42i64
+    assert run_jit_2_i64(c_sdiv.bytes.view_of(), -85i64, 2i64) == -42i64
+    assert run_jit_2_i64(c_sdiv.bytes.view_of(), 42i64, -1i64) == -42i64
+
+    let c_udiv = build_bin_i64("udiv", .Udiv)?
+    assert run_jit_2_i64(c_udiv.bytes.view_of(), 100i64, 7i64) == 14i64
+    assert run_jit_2_i64(c_udiv.bytes.view_of(), -2i64, 2i64) == 0x7FFF_FFFF_FFFF_FFFFi64
+
+    let c_srem = build_bin_i64("srem", .Srem)?
+    assert run_jit_2_i64(c_srem.bytes.view_of(), 47i64, 10i64) == 7i64
+    assert run_jit_2_i64(c_srem.bytes.view_of(), -47i64, 10i64) == -7i64
+    assert run_jit_2_i64(c_srem.bytes.view_of(), -9223372036854775807i64 - 1i64, -1i64) == 0i64
+
+    let c_urem = build_bin_i64("urem", .Urem)?
+    assert run_jit_2_i64(c_urem.bytes.view_of(), 47i64, 10i64) == 7i64
+
+    let c_neg = build_unary_i64("ineg", .Ineg)?
+    assert run_jit_1_i64(c_neg.bytes.view_of(), 42i64) == -42i64
+    assert run_jit_1_i64(c_neg.bytes.view_of(), -99i64) == 99i64
+
+    let c_abs = build_unary_i64("iabs", .Iabs)?
+    assert run_jit_1_i64(c_abs.bytes.view_of(), -12345i64) == 12345i64
+    assert run_jit_1_i64(c_abs.bytes.view_of(), 6789i64) == 6789i64
+
+    let c_smin = build_bin_i64("smin", .Smin)?
+    assert run_jit_2_i64(c_smin.bytes.view_of(), -5i64, 10i64) == -5i64
+    assert run_jit_2_i64(c_smin.bytes.view_of(), 10i64, -5i64) == -5i64
+
+    let c_smax = build_bin_i64("smax", .Smax)?
+    assert run_jit_2_i64(c_smax.bytes.view_of(), -5i64, 10i64) == 10i64
+    assert run_jit_2_i64(c_smax.bytes.view_of(), 10i64, -5i64) == 10i64
+    }
+    }
+}
+
+test "live x64 bitwise shifts rotates clz ctz popcnt bswap" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+
+    let c_and = build_bin_i64("band", .Band)?
+    assert run_jit_2_i64(c_and.bytes.view_of(), 0xFF0Fi64, 0x0FFFi64) == 0x0F0Fi64
+
+    let c_or = build_bin_i64("bor", .Bor)?
+    assert run_jit_2_i64(c_or.bytes.view_of(), 0xF000i64, 0x000Fi64) == 0xF00Fi64
+
+    let c_xor = build_bin_i64("bxor", .Bxor)?
+    assert run_jit_2_i64(c_xor.bytes.view_of(), 0xFF00i64, 0x0FF0i64) == 0xF0F0i64
+
+    let c_not = build_unary_i64("bnot", .Bnot)?
+    assert run_jit_1_i64(c_not.bytes.view_of(), 0i64) == -1i64
+    assert run_jit_1_i64(c_not.bytes.view_of(), -1i64) == 0i64
+
+    let c_shl = build_bin_i64("ishl", .Ishl)?
+    assert run_jit_2_i64(c_shl.bytes.view_of(), 1i64, 10i64) == 1024i64
+
+    let c_ushr = build_bin_i64("ushr", .Ushr)?
+    assert run_jit_2_i64(c_ushr.bytes.view_of(), -1i64, 60i64) == 15i64
+
+    let c_sshr = build_bin_i64("sshr", .Sshr)?
+    assert run_jit_2_i64(c_sshr.bytes.view_of(), -16i64, 2i64) == -4i64
+
+    let c_rotl = build_bin_i64("rotl", .Rotl)?
+    assert run_jit_2_i64(c_rotl.bytes.view_of(), 1i64, 63i64) == (-9223372036854775807i64 - 1i64)
+
+    let c_rotr = build_bin_i64("rotr", .Rotr)?
+    assert run_jit_2_i64(c_rotr.bytes.view_of(), 1i64, 1i64) == (-9223372036854775807i64 - 1i64)
+
+    let c_clz = build_unary_i64("clz", .Clz)?
+    assert run_jit_1_i64(c_clz.bytes.view_of(), 0i64) == 64i64
+    assert run_jit_1_i64(c_clz.bytes.view_of(), 1i64) == 63i64
+    assert run_jit_1_i64(c_clz.bytes.view_of(), 0x00FF_FFFF_FFFF_FFFFi64) == 8i64
+
+    let c_ctz = build_unary_i64("ctz", .Ctz)?
+    assert run_jit_1_i64(c_ctz.bytes.view_of(), 0i64) == 64i64
+    assert run_jit_1_i64(c_ctz.bytes.view_of(), 0x100i64) == 8i64
+
+    let c_pop = build_unary_i64("popcnt", .Popcnt)?
+    assert run_jit_1_i64(c_pop.bytes.view_of(), 0i64) == 0i64
+    assert run_jit_1_i64(c_pop.bytes.view_of(), 0x5555_5555_5555_5555i64) == 32i64
+
+    let c_bswap = build_unary_i64("bswap", .Bswap)?
+    assert run_jit_1_i64(c_bswap.bytes.view_of(), 0x0102_0304_0506_0708i64) == 0x0807_0605_0403_0201i64
+    }
+    }
+}
+
+test "live x64 all 10 IntCC comparisons select uextend sextend ireduce" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+
+    let ccs: [branelift_ir.IntCC; 10] = [
+        .Equal,
+        .NotEqual,
+        .SignedLessThan,
+        .SignedGreaterThanOrEqual,
+        .SignedGreaterThan,
+        .SignedLessThanOrEqual,
+        .UnsignedLessThan,
+        .UnsignedGreaterThanOrEqual,
+        .UnsignedGreaterThan,
+        .UnsignedLessThanOrEqual,
+    ]
+    // Compare (-1, 1): signed -1 < 1, unsigned 0xFFFF... > 1.
+    let expected_neg1_1: [i64; 10] = [0i64, 1i64, 1i64, 0i64, 0i64, 1i64, 0i64, 1i64, 1i64, 0i64]
+    // Compare (5, 5): equal.
+    let expected_5_5: [i64; 10] = [1i64, 0i64, 0i64, 1i64, 0i64, 1i64, 0i64, 1i64, 0i64, 1i64]
+
+    for i in 0u64..10u64 {
+        let sig = live_sig([branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+        let func = branelift_ir.Function.with_name_signature(branelift_ir.ExternalName.testcase("cmp"), move sig)
+        let b = branelift_frontend.FunctionBuilder.new(move func)
+        let entry = b.create_block()
+        b.append_block_params_for_function_params(entry)
+        b.switch_to_block(entry)
+        b.seal_block(entry)
+        let ps = b.block_params(entry).to_vec()
+        let c = b.ins_icmp(ccs[i], ps[0], ps[1])
+        let ext = b.ins_uextend(branelift_ir.I64, c)
+        let _ = b.ins_return([ext])
+        let compiled = compile_for_jit(b.finalize())?
+        assert run_jit_2_i64(compiled.bytes.view_of(), -1i64, 1i64) == expected_neg1_1[i]
+        assert run_jit_2_i64(compiled.bytes.view_of(), 5i64, 5i64) == expected_5_5[i]
+    }
+
+    // select(cond, a, b)
+    let sel_sig = live_sig([branelift_ir.I64, branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let sel_fn = branelift_ir.Function.with_name_signature(branelift_ir.ExternalName.testcase("sel"), move sel_sig)
+    let sb = branelift_frontend.FunctionBuilder.new(move sel_fn)
+    let se = sb.create_block()
+    sb.append_block_params_for_function_params(se)
+    sb.switch_to_block(se)
+    sb.seal_block(se)
+    let sps = sb.block_params(se).to_vec()
+    let r = sb.ins_select(sps[0], sps[1], sps[2])
+    let _ = sb.ins_return([r])
+    let c_sel = compile_for_jit(sb.finalize())?
+    assert run_jit_3_i64(c_sel.bytes.view_of(), 1i64, 111i64, 222i64) == 111i64
+    assert run_jit_3_i64(c_sel.bytes.view_of(), 0i64, 111i64, 222i64) == 222i64
+
+    // ireduce -> sextend vs uextend: (i8)(0x1FF) == -1 signed, 255 unsigned.
+    let ext_sig = live_sig([branelift_ir.I64], [branelift_ir.I64])
+    let ext_fn = branelift_ir.Function.with_name_signature(branelift_ir.ExternalName.testcase("ext"), move ext_sig)
+    let eb = branelift_frontend.FunctionBuilder.new(move ext_fn)
+    let ee = eb.create_block()
+    eb.append_block_params_for_function_params(ee)
+    eb.switch_to_block(ee)
+    eb.seal_block(ee)
+    let x = eb.block_params(ee)[0]
+    let b8 = eb.ins_ireduce(branelift_ir.I8, x)
+    let sx = eb.ins_sextend(branelift_ir.I64, b8)
+    let ux = eb.ins_uextend(branelift_ir.I64, b8)
+    let diff = eb.ins_isub(ux, sx) // for 0x180: 128 - (-128) = 256
+    let _ = eb.ins_return([diff])
+    let c_ext = compile_for_jit(eb.finalize())?
+    assert run_jit_1_i64(c_ext.bytes.view_of(), 0x180i64) == 256i64
+    assert run_jit_1_i64(c_ext.bytes.view_of(), 0x105i64) == 0i64
+    }
+    }
+}
+
+test "live x64 control flow abs_branch fib gcd fact and Switch br_table" {
+    if !live_x64_supported() { return }
+    provide { std.Unsafe } {
+    provide { branelift_jit_mem.JitSys } {
+
+    // 1. abs_branch(x): if x < 0 { -x } else { x }
+    let abs_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("abs_branch"),
+        live_sig([branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let ab = branelift_frontend.FunctionBuilder.new(move abs_fn)
+    let a_ent = ab.create_block()
+    let a_neg = ab.create_block()
+    let a_pos = ab.create_block()
+    let a_end = ab.create_block()
+    ab.append_block_params_for_function_params(a_ent)
+    let a_res = ab.append_block_param(a_end, branelift_ir.I64)
+    ab.switch_to_block(a_ent)
+    let ax = ab.block_params(a_ent)[0]
+    let is_neg = ab.ins_icmp_imm(.SignedLessThan, ax, 0i64)
+    let _ = ab.ins_brif(is_neg, a_neg, [], a_pos, [])
+    ab.switch_to_block(a_neg)
+    let nx = ab.ins_ineg(ax)
+    let _ = ab.ins_jump(a_end, [nx])
+    ab.switch_to_block(a_pos)
+    let _ = ab.ins_jump(a_end, [ax])
+    ab.switch_to_block(a_end)
+    let _ = ab.ins_return([a_res])
+    ab.seal_all_blocks()
+    let c_abs = compile_for_jit(ab.finalize())?
+    assert run_jit_1_i64(c_abs.bytes.view_of(), -42i64) == 42i64
+    assert run_jit_1_i64(c_abs.bytes.view_of(), 19i64) == 19i64
+    assert run_jit_1_i64(c_abs.bytes.view_of(), 0i64) == 0i64
+
+    // 2. fib(n): iterative loop with parallel block-param swap `(a, b, i) -> (b, a+b, i-1)`.
+    let fib_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("fib"),
+        live_sig([branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let fb = branelift_frontend.FunctionBuilder.new(move fib_fn)
+    let f_ent = fb.create_block()
+    let f_hdr = fb.create_block()
+    let f_body = fb.create_block()
+    let f_exit = fb.create_block()
+    fb.append_block_params_for_function_params(f_ent)
+    let fa = fb.append_block_param(f_hdr, branelift_ir.I64)
+    let fb_v = fb.append_block_param(f_hdr, branelift_ir.I64)
+    let fi = fb.append_block_param(f_hdr, branelift_ir.I64)
+
+    fb.switch_to_block(f_ent)
+    let fn_arg = fb.block_params(f_ent)[0]
+    let z0 = fb.ins_iconst(branelift_ir.I64, 0i64)
+    let z1 = fb.ins_iconst(branelift_ir.I64, 1i64)
+    let _ = fb.ins_jump(f_hdr, [z0, z1, fn_arg])
+
+    fb.switch_to_block(f_hdr)
+    let done = fb.ins_icmp_imm(.SignedLessThanOrEqual, fi, 0i64)
+    let _ = fb.ins_brif(done, f_exit, [], f_body, [])
+
+    fb.switch_to_block(f_body)
+    let f_next = fb.ins_iadd(fa, fb_v)
+    let fi_next = fb.ins_iadd_imm(fi, -1i64)
+    let _ = fb.ins_jump(f_hdr, [fb_v, f_next, fi_next])
+
+    fb.switch_to_block(f_exit)
+    let _ = fb.ins_return([fa])
+    fb.seal_all_blocks()
+
+    let c_fib = compile_for_jit(fb.finalize())?
+    assert run_jit_1_i64(c_fib.bytes.view_of(), 0i64) == 0i64
+    assert run_jit_1_i64(c_fib.bytes.view_of(), 1i64) == 1i64
+    assert run_jit_1_i64(c_fib.bytes.view_of(), 10i64) == 55i64
+    assert run_jit_1_i64(c_fib.bytes.view_of(), 20i64) == 6765i64
+
+    // 3. gcd(a, b): Euclidean loop `while b != 0 { (a, b) = (b, a % b) }`.
+    let gcd_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("gcd"),
+        live_sig([branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let gb = branelift_frontend.FunctionBuilder.new(move gcd_fn)
+    let g_ent = gb.create_block()
+    let g_hdr = gb.create_block()
+    let g_body = gb.create_block()
+    let g_exit = gb.create_block()
+    gb.append_block_params_for_function_params(g_ent)
+    let ga = gb.append_block_param(g_hdr, branelift_ir.I64)
+    let gv = gb.append_block_param(g_hdr, branelift_ir.I64)
+
+    gb.switch_to_block(g_ent)
+    let gps = gb.block_params(g_ent).to_vec()
+    let _ = gb.ins_jump(g_hdr, [gps[0], gps[1]])
+    gb.switch_to_block(g_hdr)
+    let b_zero = gb.ins_icmp_imm(.Equal, gv, 0i64)
+    let _ = gb.ins_brif(b_zero, g_exit, [], g_body, [])
+    gb.switch_to_block(g_body)
+    let rem = gb.ins_srem(ga, gv)
+    let _ = gb.ins_jump(g_hdr, [gv, rem])
+    gb.switch_to_block(g_exit)
+    let _ = gb.ins_return([ga])
+    gb.seal_all_blocks()
+
+    let c_gcd = compile_for_jit(gb.finalize())?
+    assert run_jit_2_i64(c_gcd.bytes.view_of(), 48i64, 18i64) == 6i64
+    assert run_jit_2_i64(c_gcd.bytes.view_of(), 1071i64, 462i64) == 21i64
+
+    // 4. fact(n): `acc = 1; while n > 1 { acc *= n; n -= 1 }`.
+    let fact_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("fact"),
+        live_sig([branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let ftb = branelift_frontend.FunctionBuilder.new(move fact_fn)
+    let ft_ent = ftb.create_block()
+    let ft_hdr = ftb.create_block()
+    let ft_body = ftb.create_block()
+    let ft_exit = ftb.create_block()
+    ftb.append_block_params_for_function_params(ft_ent)
+    let ftn = ftb.append_block_param(ft_hdr, branelift_ir.I64)
+    let ftacc = ftb.append_block_param(ft_hdr, branelift_ir.I64)
+
+    ftb.switch_to_block(ft_ent)
+    let f_one = ftb.ins_iconst(branelift_ir.I64, 1i64)
+    let _ = ftb.ins_jump(ft_hdr, [ftb.block_params(ft_ent)[0], f_one])
+    ftb.switch_to_block(ft_hdr)
+    let gt1 = ftb.ins_icmp_imm(.SignedGreaterThan, ftn, 1i64)
+    let _ = ftb.ins_brif(gt1, ft_body, [], ft_exit, [])
+    ftb.switch_to_block(ft_body)
+    let acc2 = ftb.ins_imul(ftacc, ftn)
+    let n2 = ftb.ins_iadd_imm(ftn, -1i64)
+    let _ = ftb.ins_jump(ft_hdr, [n2, acc2])
+    ftb.switch_to_block(ft_exit)
+    let _ = ftb.ins_return([ftacc])
+    ftb.seal_all_blocks()
+
+    let c_fact = compile_for_jit(ftb.finalize())?
+    assert run_jit_1_i64(c_fact.bytes.view_of(), 0i64) == 1i64
+    assert run_jit_1_i64(c_fact.bytes.view_of(), 10i64) == 3628800i64
+
+    // 5. switch_test(x) via `branelift_frontend.Switch` -> emits `br_table` jump table!
+    let sw_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("switch_test"),
+        live_sig([branelift_ir.I64], [branelift_ir.I64]),
+    )
+    let swb = branelift_frontend.FunctionBuilder.new(move sw_fn)
+    let sw_ent = swb.create_block()
+    let sw_def = swb.create_block()
+    let sw_c0 = swb.create_block()
+    let sw_c1 = swb.create_block()
+    let sw_c2 = swb.create_block()
+    let sw_c3 = swb.create_block()
+    let sw_c4 = swb.create_block()
+    swb.append_block_params_for_function_params(sw_ent)
+
+    swb.switch_to_block(sw_ent)
+    let sw_x = swb.block_params(sw_ent)[0]
+    let sw = branelift_frontend.Switch.new()
+    sw.set_entry(0u64, sw_c0)
+    sw.set_entry(1u64, sw_c1)
+    sw.set_entry(2u64, sw_c2)
+    sw.set_entry(3u64, sw_c3)
+    sw.set_entry(4u64, sw_c4)
+    sw.emit(mut swb, sw_x, sw_def)
+
+    swb.switch_to_block(sw_c0)
+    let v0 = swb.ins_iconst(branelift_ir.I64, 100i64)
+    let _ = swb.ins_return([v0])
+    swb.switch_to_block(sw_c1)
+    let v1 = swb.ins_iconst(branelift_ir.I64, 200i64)
+    let _ = swb.ins_return([v1])
+    swb.switch_to_block(sw_c2)
+    let v2 = swb.ins_iconst(branelift_ir.I64, 300i64)
+    let _ = swb.ins_return([v2])
+    swb.switch_to_block(sw_c3)
+    let v3 = swb.ins_iconst(branelift_ir.I64, 400i64)
+    let _ = swb.ins_return([v3])
+    swb.switch_to_block(sw_c4)
+    let v4 = swb.ins_iconst(branelift_ir.I64, 500i64)
+    let _ = swb.ins_return([v4])
+    swb.switch_to_block(sw_def)
+    let vd = swb.ins_iconst(branelift_ir.I64, -1i64)
+    let _ = swb.ins_return([vd])
+    swb.seal_all_blocks()
+
+    let c_sw = compile_for_jit(swb.finalize())?
+    assert run_jit_1_i64(c_sw.bytes.view_of(), 0i64) == 100i64
+    assert run_jit_1_i64(c_sw.bytes.view_of(), 2i64) == 300i64
+    assert run_jit_1_i64(c_sw.bytes.view_of(), 4i64) == 500i64
+    assert run_jit_1_i64(c_sw.bytes.view_of(), 5i64) == -1i64
+    assert run_jit_1_i64(c_sw.bytes.view_of(), -7i64) == -1i64
+    }
+    }
+}

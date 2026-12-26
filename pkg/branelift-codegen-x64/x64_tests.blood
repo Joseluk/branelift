@@ -1,0 +1,294 @@
+/// Pure x86-64 compilation and ABI tests covering `SystemV`, `WindowsFastcall`, and `Fast`
+/// calling conventions, relocations, traps, stack frames, spills, and `regalloc` verification.
+namespace branelift_codegen_x64
+
+priv fn verified_flags() -> branelift_ir.Flags {
+    branelift_ir.Flags.default().with_verifier(true)
+}
+
+priv fn sig_with_params(
+    cc: branelift_ir.CallConv,
+    params: [branelift_ir.Type],
+    rets: [branelift_ir.Type],
+) -> branelift_ir.Signature {
+    let sig = branelift_ir.Signature.new(cc)
+    for i in 0u64..params.len {
+        sig.params.push(branelift_ir.AbiParam.new(params[i]))
+    }
+    for i in 0u64..rets.len {
+        sig.returns.push(branelift_ir.AbiParam.new(rets[i]))
+    }
+    sig
+}
+
+priv fn build_add_func(cc: branelift_ir.CallConv) -> branelift_ir.Function {
+    let sig = sig_with_params(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let func = branelift_ir.Function.with_name_signature(branelift_ir.ExternalName.testcase("add"), move sig)
+    let b = branelift_frontend.FunctionBuilder.new(move func)
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let ps = b.block_params(entry).to_vec()
+    let sum = b.ins_iadd(ps[0], ps[1])
+    let _ = b.ins_return([sum])
+    b.finalize()
+}
+
+test "abi layout for WindowsFastcall and SystemV including stack args" {
+    let win_abi = X64Abi.for_call_conv(.WindowsFastcall)
+    assert win_abi.is_win64
+    assert win_abi.shadow_space == 32u32
+    assert win_abi.int_arg_regs.len() == 4u64
+    assert win_abi.fp_arg_regs.len() == 4u64
+    assert win_abi.callee_saved_gp.len() == 7u64
+    assert win_abi.callee_saved_xmm.len() == 10u64
+
+    // Win64 uses positional slots: (i64, f64, i64, f64, i64, f64) -> RCX, XMM1, R8, XMM3, stack+48, stack+56.
+    let win_sig = sig_with_params(
+        .WindowsFastcall,
+        [branelift_ir.I64, branelift_ir.F64, branelift_ir.I64, branelift_ir.F64, branelift_ir.I64, branelift_ir.F64],
+        [branelift_ir.F64],
+    )
+    let win_in = win_abi.compute_call_layout(win_sig, true)?
+    assert win_in.arg_locs[0] == .Reg(gpr_preg(branelift_x64_asm.RCX))
+    assert win_in.arg_locs[1] == .Reg(xmm_preg(branelift_x64_asm.XMM1))
+    assert win_in.arg_locs[2] == .Reg(gpr_preg(branelift_x64_asm.R8))
+    assert win_in.arg_locs[3] == .Reg(xmm_preg(branelift_x64_asm.XMM3))
+    assert win_in.arg_locs[4] == .Stack(48i32)
+    assert win_in.arg_locs[5] == .Stack(56i32)
+    assert win_in.ret_locs[0] == xmm_preg(branelift_x64_asm.XMM0)
+
+    let sysv_abi = X64Abi.for_call_conv(.SystemV)
+    assert !sysv_abi.is_win64
+    assert sysv_abi.shadow_space == 0u32
+    assert sysv_abi.int_arg_regs.len() == 6u64
+    assert sysv_abi.fp_arg_regs.len() == 8u64
+    assert sysv_abi.callee_saved_gp.len() == 5u64
+    assert sysv_abi.callee_saved_xmm.is_empty()
+
+    // SysV assigns int and FP independently: 7 ints put the 7th at [rbp + 16].
+    let sysv_sig = sig_with_params(
+        .SystemV,
+        [
+            branelift_ir.I64, branelift_ir.I64, branelift_ir.I64, branelift_ir.I64,
+            branelift_ir.I64, branelift_ir.I64, branelift_ir.I64, branelift_ir.F64,
+        ],
+        [branelift_ir.I64],
+    )
+    let sysv_in = sysv_abi.compute_call_layout(sysv_sig, true)?
+    assert sysv_in.arg_locs[0] == .Reg(gpr_preg(branelift_x64_asm.RDI))
+    assert sysv_in.arg_locs[5] == .Reg(gpr_preg(branelift_x64_asm.R9))
+    assert sysv_in.arg_locs[6] == .Stack(16i32)
+    assert sysv_in.arg_locs[7] == .Reg(xmm_preg(branelift_x64_asm.XMM0))
+    assert sysv_in.ret_locs[0] == gpr_preg(branelift_x64_asm.RAX)
+}
+
+test "compile add function for SystemV WindowsFastcall and Fast ABIs" {
+    let f_sysv = build_add_func(.SystemV)
+    let c_sysv = compile_function(f_sysv, verified_flags())?
+    assert !c_sysv.bytes.is_empty()
+    assert (c_sysv.stack_frame_size & 15u32) == 0u32
+    assert c_sysv.relocs.is_empty()
+    assert c_sysv.traps.is_empty()
+
+    let f_win = build_add_func(.WindowsFastcall)
+    let c_win = compile_function(f_win, verified_flags())?
+    assert !c_win.bytes.is_empty()
+    assert (c_win.stack_frame_size & 15u32) == 0u32
+
+    let f_fast = build_add_func(.Fast)
+    let c_fast = compile_function(f_fast, verified_flags())?
+    assert !c_fast.bytes.is_empty()
+    assert (c_fast.stack_frame_size & 15u32) == 0u32
+}
+
+test "compile direct call func_addr and symbol_value record exact relocs" {
+    for cc in [branelift_ir.CallConv.SystemV, branelift_ir.CallConv.WindowsFastcall] {
+        let sig = sig_with_params(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+        let func = branelift_ir.Function.with_name_signature(
+            branelift_ir.ExternalName.testcase("caller"),
+            move sig,
+        )
+        let b = branelift_frontend.FunctionBuilder.new(move func)
+        let callee_sig = sig_with_params(cc, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+        let sig_ref = b.import_signature(move callee_sig)
+        let fref = b.import_function(branelift_ir.ExtFuncData {
+            name: branelift_ir.ExternalName.testcase("helper_fn"),
+            signature: sig_ref,
+            colocated: false,
+        })
+        let gv = b.create_global_value(branelift_ir.GlobalValueData.Symbol {
+            name: branelift_ir.ExternalName.testcase("global_sym"),
+            offset: branelift_ir.Imm64.new(16i64),
+            colocated: false,
+            tls: false,
+        })
+
+        let entry = b.create_block()
+        b.append_block_params_for_function_params(entry)
+        b.switch_to_block(entry)
+        b.seal_block(entry)
+        let ps = b.block_params(entry).to_vec()
+        let call_inst = b.ins_call(fref, [ps[0], ps[1]])
+        let call_res = b.inst_results(call_inst)[0]
+        let faddr = b.ins_func_addr(branelift_ir.I64, fref)
+        let sym_addr = b.ins_symbol_value(branelift_ir.I64, gv)
+        let t1 = b.ins_iadd(call_res, faddr)
+        let t2 = b.ins_iadd(t1, sym_addr)
+        let _ = b.ins_return([t2])
+
+        let compiled = compile_function(b.finalize(), verified_flags())?
+        assert compiled.relocs.len() == 3u64
+        assert compiled.relocs[0].kind == .CallRel32
+        assert compiled.relocs[0].target == branelift_ir.ExternalName.testcase("helper_fn")
+        assert compiled.relocs[1].kind == .Abs64
+        assert compiled.relocs[1].target == branelift_ir.ExternalName.testcase("helper_fn")
+        assert compiled.relocs[2].kind == .Abs64
+        assert compiled.relocs[2].target == branelift_ir.ExternalName.testcase("global_sym")
+        assert compiled.relocs[2].addend == 16i64
+        assert (compiled.stack_frame_size & 15u32) == 0u32
+        if cc == .WindowsFastcall {
+            assert compiled.stack_frame_size >= 32u32
+        }
+    }
+}
+
+test "compile traps sdiv trapz trapnz and trapping load record exact trap metadata" {
+    let sig = sig_with_params(.SystemV, [branelift_ir.I64, branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let func = branelift_ir.Function.with_name_signature(branelift_ir.ExternalName.testcase("traps"), move sig)
+    let b = branelift_frontend.FunctionBuilder.new(move func)
+    let entry = b.create_block()
+    b.append_block_params_for_function_params(entry)
+    b.switch_to_block(entry)
+    b.seal_block(entry)
+    let ps = b.block_params(entry).to_vec()
+    let _ = b.ins_trapz(ps[0], branelift_ir.TrapCode.User(7u8))
+    let _ = b.ins_trapnz(ps[1], branelift_ir.TRAP_STACK_OVERFLOW)
+    let q = b.ins_sdiv(ps[0], ps[1])
+    let loaded = b.ins_load(branelift_ir.I64, branelift_ir.MemFlags.new(), ps[2], 0i32)
+    let sum = b.ins_iadd(q, loaded)
+    let _ = b.ins_return([sum])
+
+    let compiled = compile_function(b.finalize(), verified_flags())?
+    // Expect trapz (User 7), trapnz (StackOverflow), sdiv (div0 + overflow), load (HeapOutOfBounds).
+    assert compiled.traps.len() == 5u64
+    assert compiled.traps[0].code == branelift_ir.TrapCode.User(7u8)
+    assert compiled.traps[1].code == branelift_ir.TRAP_STACK_OVERFLOW
+    assert compiled.traps[2].code == branelift_ir.TRAP_INTEGER_DIVISION_BY_ZERO
+    assert compiled.traps[3].code == branelift_ir.TRAP_INTEGER_OVERFLOW
+    assert compiled.traps[4].code == branelift_ir.TRAP_HEAP_OUT_OF_BOUNDS
+}
+
+test "compile many-parameter stack-arg functions under both SystemV and WindowsFastcall" {
+    for cc in [branelift_ir.CallConv.SystemV, branelift_ir.CallConv.WindowsFastcall] {
+        let sig = sig_with_params(
+            cc,
+            [
+                branelift_ir.I64, branelift_ir.I64, branelift_ir.I64, branelift_ir.I64,
+                branelift_ir.I64, branelift_ir.I64, branelift_ir.I64, branelift_ir.I64,
+            ],
+            [branelift_ir.I64],
+        )
+        let func = branelift_ir.Function.with_name_signature(
+            branelift_ir.ExternalName.testcase("sum8"),
+            move sig,
+        )
+        let b = branelift_frontend.FunctionBuilder.new(move func)
+        let entry = b.create_block()
+        b.append_block_params_for_function_params(entry)
+        b.switch_to_block(entry)
+        b.seal_block(entry)
+        let ps = b.block_params(entry).to_vec()
+        let acc = ps[0]
+        for i in 1u64..8u64 {
+            acc = b.ins_iadd(acc, ps[i])
+        }
+        let _ = b.ins_return([acc])
+
+        let compiled = compile_function(b.finalize(), verified_flags())?
+        assert !compiled.bytes.is_empty()
+        assert (compiled.stack_frame_size & 15u32) == 0u32
+    }
+}
+
+test "compile critical edge with block params and entry back-edge loop" {
+    // 1. Critical edge: block0 branches directly to merge(v) and other, while other also jumps to merge(w).
+    let sig = sig_with_params(.WindowsFastcall, [branelift_ir.I64, branelift_ir.I64], [branelift_ir.I64])
+    let func = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("crit_edge"),
+        move sig,
+    )
+    let b = branelift_frontend.FunctionBuilder.new(move func)
+    let b0 = b.create_block()
+    let b_other = b.create_block()
+    let b_merge = b.create_block()
+    b.append_block_params_for_function_params(b0)
+    let m_param = b.append_block_param(b_merge, branelift_ir.I64)
+
+    b.switch_to_block(b0)
+    b.seal_block(b0)
+    let ps = b.block_params(b0).to_vec()
+    let cmp = b.ins_icmp_imm(.SignedGreaterThan, ps[0], 0i64)
+    let _ = b.ins_brif(cmp, b_merge, [ps[0]], b_other, [])
+
+    b.switch_to_block(b_other)
+    b.seal_block(b_other)
+    let alt = b.ins_iadd(ps[1], ps[1])
+    let _ = b.ins_jump(b_merge, [alt])
+
+    b.switch_to_block(b_merge)
+    b.seal_block(b_merge)
+    let _ = b.ins_return([m_param])
+
+    let compiled = compile_function(b.finalize(), verified_flags())?
+    assert !compiled.bytes.is_empty()
+
+    // 2. Entry block with a back-edge (triggers synthetic entry VBlock 0).
+    let sig2 = sig_with_params(.SystemV, [branelift_ir.I64], [branelift_ir.I64])
+    let func2 = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("entry_loop"),
+        move sig2,
+    )
+    let b2 = branelift_frontend.FunctionBuilder.new(move func2)
+    let loop_entry = b2.create_block()
+    let exit_blk = b2.create_block()
+    b2.append_block_params_for_function_params(loop_entry)
+    b2.switch_to_block(loop_entry)
+    let n = b2.block_params(loop_entry)[0]
+    let next_n = b2.ins_iadd_imm(n, -1i64)
+    let keep = b2.ins_icmp_imm(.SignedGreaterThan, next_n, 0i64)
+    let _ = b2.ins_brif(keep, loop_entry, [next_n], exit_blk, [])
+    b2.switch_to_block(exit_blk)
+    let _ = b2.ins_return([next_n])
+    b2.seal_all_blocks()
+
+    let compiled2 = compile_function(b2.finalize(), verified_flags())?
+    assert !compiled2.bytes.is_empty()
+}
+
+test "compile_function rejects empty function and unsupported vector types" {
+    let empty_sig = sig_with_params(.SystemV, [], [])
+    let empty_fn = branelift_ir.Function.with_name_signature(
+        branelift_ir.ExternalName.testcase("empty"),
+        move empty_sig,
+    )
+    let err1 = try {
+        let _ = compile_function(empty_fn, verified_flags())?
+        CodegenError.InvalidIr("unexpected")
+    } catch { e => e }
+    assert err1 == CodegenError.MissingEntryBlock
+
+    let err2 = try {
+        let _ = reg_class_for_type(branelift_ir.I128)?
+        CodegenError.MissingEntryBlock
+    } catch { e => e }
+    assert err2 == CodegenError.UnsupportedType(branelift_ir.I128)
+
+    let host_cc = host_call_conv()
+    if std.os.target() is std.os.Os.Windows {
+        assert host_cc == .WindowsFastcall
+    } else {
+        assert host_cc == .SystemV
+    }
+}

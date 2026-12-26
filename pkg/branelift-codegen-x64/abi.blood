@@ -1,0 +1,350 @@
+/// x86-64 ABI definitions (`WindowsFastcall`, `SystemV`, `Fast`/`Cold`/`Tail`),
+/// argument/return placement, call clobbers, and `MachineEnv` construction.
+namespace branelift_codegen_x64
+
+/// Dedicated GP scratch register (`R11`, hardware encoding 11), never allocated to general vregs.
+pub const SCRATCH_GPR: branelift_x64_asm.Gpr = branelift_x64_asm.R11
+
+/// Dedicated XMM scratch register (`XMM15`, hardware encoding 15), never allocated to general vregs.
+pub const SCRATCH_XMM: branelift_x64_asm.Xmm = branelift_x64_asm.XMM15
+
+/// Converts an x86-64 `Gpr` into an `Int`-class `branelift_regalloc.PReg`.
+@inline
+pub fn gpr_preg(g: branelift_x64_asm.Gpr) -> branelift_regalloc.PReg {
+    branelift_regalloc.PReg.new(g.raw, branelift_regalloc.RegClass.Int)
+}
+
+/// Converts an x86-64 `Xmm` into a `Float`-class `branelift_regalloc.PReg`.
+@inline
+pub fn xmm_preg(x: branelift_x64_asm.Xmm) -> branelift_regalloc.PReg {
+    branelift_regalloc.PReg.new(x.raw, branelift_regalloc.RegClass.Float)
+}
+
+/// Converts an `Int`-class `PReg` back to an x86-64 `Gpr`.
+@inline
+pub fn preg_to_gpr(p: branelift_regalloc.PReg) -> branelift_x64_asm.Gpr {
+    let enc = p.hw_enc()
+    assert enc < 16u8
+    branelift_x64_asm.Gpr.from_enc(enc)
+}
+
+/// Converts a `Float`-class `PReg` back to an x86-64 `Xmm`.
+@inline
+pub fn preg_to_xmm(p: branelift_regalloc.PReg) -> branelift_x64_asm.Xmm {
+    let enc = p.hw_enc()
+    assert enc < 16u8
+    branelift_x64_asm.Xmm.from_enc(enc)
+}
+
+/// Location assigned by the ABI to a single function parameter or call argument.
+@derive(Copy, Eq, Show)
+pub enum AbiArgLoc {
+    /// Passed in a physical register.
+    Reg(branelift_regalloc.PReg),
+    /// Passed on the stack at byte offset (from `RBP` for incoming params, from `RSP` for outgoing args).
+    Stack(i32),
+}
+
+/// Computed ABI assignment for a function signature's parameters or call arguments.
+pub struct AbiCallLayout {
+    pub arg_locs: Vec<AbiArgLoc>
+    pub ret_locs: Vec<branelift_regalloc.PReg>
+    pub stack_arg_bytes: u32
+}
+
+/// Complete x86-64 ABI specification for a Cranelift `CallConv`.
+pub struct X64Abi {
+    pub call_conv: branelift_ir.CallConv
+    pub is_win64: bool
+    pub int_arg_regs: Vec<branelift_regalloc.PReg>
+    pub fp_arg_regs: Vec<branelift_regalloc.PReg>
+    pub int_ret_regs: Vec<branelift_regalloc.PReg>
+    pub fp_ret_regs: Vec<branelift_regalloc.PReg>
+    pub caller_saved_gp: Vec<branelift_regalloc.PReg>
+    pub callee_saved_gp: Vec<branelift_regalloc.PReg>
+    pub caller_saved_xmm: Vec<branelift_regalloc.PReg>
+    pub callee_saved_xmm: Vec<branelift_regalloc.PReg>
+    pub shadow_space: u32
+}
+
+/// Constructs the `X64Abi` for `call_conv`.
+///
+/// `WindowsFastcall` uses Microsoft x64 calling conventions (positional RCX/RDX/R8/R9 & XMM0..3,
+/// 32-byte shadow home space, RDI/RSI & XMM6..15 callee-saved). `SystemV`, `Fast`, `Cold`, and
+/// `Tail` default to System V AMD64 rules.
+pub fn X64Abi.for_call_conv(call_conv: branelift_ir.CallConv) -> X64Abi {
+    match call_conv {
+        .WindowsFastcall => X64Abi {
+            call_conv,
+            is_win64: true,
+            int_arg_regs: [
+                gpr_preg(branelift_x64_asm.RCX),
+                gpr_preg(branelift_x64_asm.RDX),
+                gpr_preg(branelift_x64_asm.R8),
+                gpr_preg(branelift_x64_asm.R9),
+            ],
+            fp_arg_regs: [
+                xmm_preg(branelift_x64_asm.XMM0),
+                xmm_preg(branelift_x64_asm.XMM1),
+                xmm_preg(branelift_x64_asm.XMM2),
+                xmm_preg(branelift_x64_asm.XMM3),
+            ],
+            int_ret_regs: [gpr_preg(branelift_x64_asm.RAX)],
+            fp_ret_regs: [xmm_preg(branelift_x64_asm.XMM0)],
+            caller_saved_gp: [
+                gpr_preg(branelift_x64_asm.RAX),
+                gpr_preg(branelift_x64_asm.RCX),
+                gpr_preg(branelift_x64_asm.RDX),
+                gpr_preg(branelift_x64_asm.R8),
+                gpr_preg(branelift_x64_asm.R9),
+                gpr_preg(branelift_x64_asm.R10),
+                gpr_preg(branelift_x64_asm.R11),
+            ],
+            callee_saved_gp: [
+                gpr_preg(branelift_x64_asm.RBX),
+                gpr_preg(branelift_x64_asm.RDI),
+                gpr_preg(branelift_x64_asm.RSI),
+                gpr_preg(branelift_x64_asm.R12),
+                gpr_preg(branelift_x64_asm.R13),
+                gpr_preg(branelift_x64_asm.R14),
+                gpr_preg(branelift_x64_asm.R15),
+            ],
+            caller_saved_xmm: [
+                xmm_preg(branelift_x64_asm.XMM0),
+                xmm_preg(branelift_x64_asm.XMM1),
+                xmm_preg(branelift_x64_asm.XMM2),
+                xmm_preg(branelift_x64_asm.XMM3),
+                xmm_preg(branelift_x64_asm.XMM4),
+                xmm_preg(branelift_x64_asm.XMM5),
+            ],
+            callee_saved_xmm: [
+                xmm_preg(branelift_x64_asm.XMM6),
+                xmm_preg(branelift_x64_asm.XMM7),
+                xmm_preg(branelift_x64_asm.XMM8),
+                xmm_preg(branelift_x64_asm.XMM9),
+                xmm_preg(branelift_x64_asm.XMM10),
+                xmm_preg(branelift_x64_asm.XMM11),
+                xmm_preg(branelift_x64_asm.XMM12),
+                xmm_preg(branelift_x64_asm.XMM13),
+                xmm_preg(branelift_x64_asm.XMM14),
+                xmm_preg(branelift_x64_asm.XMM15),
+            ],
+            shadow_space: 32u32,
+        }
+        _ => X64Abi {
+            call_conv,
+            is_win64: false,
+            int_arg_regs: [
+                gpr_preg(branelift_x64_asm.RDI),
+                gpr_preg(branelift_x64_asm.RSI),
+                gpr_preg(branelift_x64_asm.RDX),
+                gpr_preg(branelift_x64_asm.RCX),
+                gpr_preg(branelift_x64_asm.R8),
+                gpr_preg(branelift_x64_asm.R9),
+            ],
+            fp_arg_regs: [
+                xmm_preg(branelift_x64_asm.XMM0),
+                xmm_preg(branelift_x64_asm.XMM1),
+                xmm_preg(branelift_x64_asm.XMM2),
+                xmm_preg(branelift_x64_asm.XMM3),
+                xmm_preg(branelift_x64_asm.XMM4),
+                xmm_preg(branelift_x64_asm.XMM5),
+                xmm_preg(branelift_x64_asm.XMM6),
+                xmm_preg(branelift_x64_asm.XMM7),
+            ],
+            int_ret_regs: [
+                gpr_preg(branelift_x64_asm.RAX),
+                gpr_preg(branelift_x64_asm.RDX),
+            ],
+            fp_ret_regs: [
+                xmm_preg(branelift_x64_asm.XMM0),
+                xmm_preg(branelift_x64_asm.XMM1),
+            ],
+            caller_saved_gp: [
+                gpr_preg(branelift_x64_asm.RAX),
+                gpr_preg(branelift_x64_asm.RCX),
+                gpr_preg(branelift_x64_asm.RDX),
+                gpr_preg(branelift_x64_asm.RSI),
+                gpr_preg(branelift_x64_asm.RDI),
+                gpr_preg(branelift_x64_asm.R8),
+                gpr_preg(branelift_x64_asm.R9),
+                gpr_preg(branelift_x64_asm.R10),
+                gpr_preg(branelift_x64_asm.R11),
+            ],
+            callee_saved_gp: [
+                gpr_preg(branelift_x64_asm.RBX),
+                gpr_preg(branelift_x64_asm.R12),
+                gpr_preg(branelift_x64_asm.R13),
+                gpr_preg(branelift_x64_asm.R14),
+                gpr_preg(branelift_x64_asm.R15),
+            ],
+            caller_saved_xmm: [
+                xmm_preg(branelift_x64_asm.XMM0),
+                xmm_preg(branelift_x64_asm.XMM1),
+                xmm_preg(branelift_x64_asm.XMM2),
+                xmm_preg(branelift_x64_asm.XMM3),
+                xmm_preg(branelift_x64_asm.XMM4),
+                xmm_preg(branelift_x64_asm.XMM5),
+                xmm_preg(branelift_x64_asm.XMM6),
+                xmm_preg(branelift_x64_asm.XMM7),
+                xmm_preg(branelift_x64_asm.XMM8),
+                xmm_preg(branelift_x64_asm.XMM9),
+                xmm_preg(branelift_x64_asm.XMM10),
+                xmm_preg(branelift_x64_asm.XMM11),
+                xmm_preg(branelift_x64_asm.XMM12),
+                xmm_preg(branelift_x64_asm.XMM13),
+                xmm_preg(branelift_x64_asm.XMM14),
+                xmm_preg(branelift_x64_asm.XMM15),
+            ],
+            callee_saved_xmm: Vec.new<branelift_regalloc.PReg>(),
+            shadow_space: 0u32,
+        }
+    }
+}
+
+/// Builds the `branelift_regalloc.MachineEnv` for `abi`.
+///
+/// Reserves `RSP`, `RBP`, `R11` (GP scratch), and `XMM15` (XMM scratch) from general allocation.
+pub fn X64Abi.machine_env(abi: X64Abi) -> branelift_regalloc.MachineEnv {
+    let env = branelift_regalloc.MachineEnv.new()
+    let scratch_gp = gpr_preg(SCRATCH_GPR)
+    let scratch_fp = xmm_preg(SCRATCH_XMM)
+
+    for p in abi.caller_saved_gp {
+        if p != scratch_gp {
+            env.preferred_regs_by_class[0u64].push(p)
+        }
+    }
+    for p in abi.callee_saved_gp {
+        env.non_preferred_regs_by_class[0u64].push(p)
+    }
+    for p in abi.caller_saved_xmm {
+        if p != scratch_fp {
+            env.preferred_regs_by_class[1u64].push(p)
+        }
+    }
+    for p in abi.callee_saved_xmm {
+        if p != scratch_fp {
+            env.non_preferred_regs_by_class[1u64].push(p)
+        }
+    }
+    // Leave `scratch_by_class` unset so `R11` and `XMM15` remain exclusively owned by the emitter
+    // for stack-to-stack moves, large offsets, and multi-instruction macro expansions.
+    env
+}
+
+/// Returns all physical registers clobbered by a call using `abi`.
+pub fn X64Abi.call_clobbers(abi: X64Abi) -> Vec<branelift_regalloc.PReg> {
+    let scratch_gp = gpr_preg(SCRATCH_GPR)
+    let scratch_fp = xmm_preg(SCRATCH_XMM)
+    let out: Vec<branelift_regalloc.PReg> = Vec.with_capacity<branelift_regalloc.PReg>(
+        abi.caller_saved_gp.len() + abi.caller_saved_xmm.len()
+    )
+    for p in abi.caller_saved_gp {
+        if p != scratch_gp {
+            out.push(p)
+        }
+    }
+    for p in abi.caller_saved_xmm {
+        if p != scratch_fp {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Computes ABI locations for incoming function parameters (stack offsets relative to `RBP`)
+/// or outgoing call arguments (stack offsets relative to `RSP`).
+pub fn X64Abi.compute_call_layout(
+    abi: X64Abi,
+    sig: branelift_ir.Signature,
+    is_incoming: bool,
+) -> AbiCallLayout fails { CodegenError } {
+    let arg_locs: Vec<AbiArgLoc> = Vec.with_capacity<AbiArgLoc>(sig.params.len())
+    let int_idx: u64 = 0u64
+    let fp_idx: u64 = 0u64
+    let stack_slot: u32 = 0u32
+
+    // Incoming stack args sit above saved RBP (8 bytes), return address (8 bytes), and
+    // on Win64 the caller-allocated 32-byte shadow home space (`16 + shadow_space`).
+    // Outgoing stack args sit directly above `shadow_space` relative to `RSP`.
+    let stack_base: i32 = if is_incoming {
+        16i32 + abi.shadow_space.to_i32()
+    } else {
+        abi.shadow_space.to_i32()
+    }
+
+    for i in 0u64..sig.params.len() {
+        let param = sig.params[i]
+        let cls = reg_class_for_type(param.value_type)?
+        if abi.is_win64 {
+            if i < 4u64 {
+                match cls {
+                    .Int => arg_locs.push(.Reg(abi.int_arg_regs[i]))
+                    .Float => arg_locs.push(.Reg(abi.fp_arg_regs[i]))
+                    .Vector => fail CodegenError.UnsupportedType(param.value_type)
+                }
+            } else {
+                let off = stack_base + (stack_slot * 8u32).to_i32()
+                arg_locs.push(.Stack(off))
+                stack_slot += 1u32
+            }
+        } else {
+            match cls {
+                .Int => {
+                    if int_idx < abi.int_arg_regs.len() {
+                        arg_locs.push(.Reg(abi.int_arg_regs[int_idx]))
+                        int_idx += 1u64
+                    } else {
+                        let off = stack_base + (stack_slot * 8u32).to_i32()
+                        arg_locs.push(.Stack(off))
+                        stack_slot += 1u32
+                    }
+                }
+                .Float => {
+                    if fp_idx < abi.fp_arg_regs.len() {
+                        arg_locs.push(.Reg(abi.fp_arg_regs[fp_idx]))
+                        fp_idx += 1u64
+                    } else {
+                        let off = stack_base + (stack_slot * 8u32).to_i32()
+                        arg_locs.push(.Stack(off))
+                        stack_slot += 1u32
+                    }
+                }
+                .Vector => fail CodegenError.UnsupportedType(param.value_type)
+            }
+        }
+    }
+
+    let ret_locs: Vec<branelift_regalloc.PReg> = Vec.with_capacity<branelift_regalloc.PReg>(sig.returns.len())
+    let int_ret: u64 = 0u64
+    let fp_ret: u64 = 0u64
+    for i in 0u64..sig.returns.len() {
+        let ret_p = sig.returns[i]
+        let cls = reg_class_for_type(ret_p.value_type)?
+        match cls {
+            .Int => {
+                if int_ret >= abi.int_ret_regs.len() {
+                    fail CodegenError.InvalidIr("too many integer return values for ABI")
+                }
+                ret_locs.push(abi.int_ret_regs[int_ret])
+                int_ret += 1u64
+            }
+            .Float => {
+                if fp_ret >= abi.fp_ret_regs.len() {
+                    fail CodegenError.InvalidIr("too many floating-point return values for ABI")
+                }
+                ret_locs.push(abi.fp_ret_regs[fp_ret])
+                fp_ret += 1u64
+            }
+            .Vector => fail CodegenError.UnsupportedType(ret_p.value_type)
+        }
+    }
+
+    let stack_arg_bytes = abi.shadow_space + stack_slot * 8u32
+    AbiCallLayout {
+        arg_locs: move arg_locs,
+        ret_locs: move ret_locs,
+        stack_arg_bytes,
+    }
+}

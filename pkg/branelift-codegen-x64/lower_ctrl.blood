@@ -1,0 +1,384 @@
+/// Call, conditional branch, jump-table, and return lowering for `branelift_codegen_x64`.
+namespace branelift_codegen_x64
+
+/// Lowers a direct `call func_ref(args...)` instruction.
+priv fn lower_call_direct(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    ir_inst: branelift_ir.Inst,
+    func_ref: branelift_ir.FuncRef,
+    args_list: branelift_entity.EntityList<branelift_ir.Value>,
+) fails { CodegenError } {
+    let ext = func.dfg.ext_funcs.at(func_ref)
+    let sig = func.dfg.signatures.at(ext.signature)
+    let callee_abi = X64Abi.for_call_conv(sig.call_conv)
+    let call_layout = callee_abi.compute_call_layout(sig, false)?
+    let args = args_list.as_slice(func.dfg.value_lists)
+
+    if args.len != call_layout.arg_locs.len() {
+        fail CodegenError.InvalidIr("call argument count does not match callee signature")
+    }
+
+    ctx.has_calls = true
+    if call_layout.stack_arg_bytes > ctx.max_outgoing_arg_bytes {
+        ctx.max_outgoing_arg_bytes = call_layout.stack_arg_bytes
+    }
+
+    let ops: Vec<branelift_regalloc.Operand> = Vec.new<branelift_regalloc.Operand>()
+    for i in 0u64..args.len {
+        let v = ctx_get_or_alloc_vreg(mut ctx, func, args[i])?
+        match call_layout.arg_locs[i] {
+            .Reg(preg) => ops.push(branelift_regalloc.Operand.reg_fixed_use(v, preg))
+            .Stack(rsp_off) => {
+                let ty = sig.params[i].value_type
+                let is_fp = ty.is_float()
+                let sz = if is_fp {
+                    if ty == branelift_ir.F64 { branelift_x64_asm.Size.Q64 } else { branelift_x64_asm.Size.L32 }
+                } else {
+                    size_for_int_type(ty)?
+                }
+                ctx_push_inst(
+                    mut ctx,
+                    .StoreOutgoingArg { rsp_offset: rsp_off, is_fp, size: sz },
+                    branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_use(v)]),
+                )
+            }
+        }
+    }
+
+    let results = func.dfg.inst_results(ir_inst)
+    for i in 0u64..results.len {
+        let rv = ctx_get_or_alloc_vreg(mut ctx, func, results[i])?
+        ops.push(branelift_regalloc.Operand.reg_fixed_def(rv, call_layout.ret_locs[i]))
+    }
+
+    let sym_idx = ctx_intern_symbol(mut ctx, ext.name.clone())
+    ctx_push_inst(
+        mut ctx,
+        .CallDirect { sym_idx },
+        branelift_regalloc.RegAllocInst.with_clobbers(move ops, callee_abi.call_clobbers()),
+    )
+}
+
+/// Lowers an indirect `call_indirect sig_ref, callee(args...)` instruction.
+priv fn lower_call_indirect(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    ir_inst: branelift_ir.Inst,
+    sig_ref: branelift_ir.SigRef,
+    args_list: branelift_entity.EntityList<branelift_ir.Value>,
+) fails { CodegenError } {
+    let sig = func.dfg.signatures.at(sig_ref)
+    let callee_abi = X64Abi.for_call_conv(sig.call_conv)
+    let call_layout = callee_abi.compute_call_layout(sig, false)?
+    let all_args = args_list.as_slice(func.dfg.value_lists)
+    if all_args.len == 0u64 {
+        fail CodegenError.InvalidIr("call_indirect missing callee operand")
+    }
+    let callee_v = ctx_get_or_alloc_vreg(mut ctx, func, all_args[0])?
+    let num_call_args = all_args.len - 1u64
+    if num_call_args != call_layout.arg_locs.len() {
+        fail CodegenError.InvalidIr("call_indirect argument count does not match signature")
+    }
+
+    ctx.has_calls = true
+    if call_layout.stack_arg_bytes > ctx.max_outgoing_arg_bytes {
+        ctx.max_outgoing_arg_bytes = call_layout.stack_arg_bytes
+    }
+
+    let ops: Vec<branelift_regalloc.Operand> = Vec.new<branelift_regalloc.Operand>()
+    for i in 0u64..num_call_args {
+        let v = ctx_get_or_alloc_vreg(mut ctx, func, all_args[i + 1u64])?
+        match call_layout.arg_locs[i] {
+            .Reg(preg) => ops.push(branelift_regalloc.Operand.reg_fixed_use(v, preg))
+            .Stack(rsp_off) => {
+                let ty = sig.params[i].value_type
+                let is_fp = ty.is_float()
+                let sz = if is_fp {
+                    if ty == branelift_ir.F64 { branelift_x64_asm.Size.Q64 } else { branelift_x64_asm.Size.L32 }
+                } else {
+                    size_for_int_type(ty)?
+                }
+                ctx_push_inst(
+                    mut ctx,
+                    .StoreOutgoingArg { rsp_offset: rsp_off, is_fp, size: sz },
+                    branelift_regalloc.RegAllocInst.new([branelift_regalloc.Operand.reg_use(v)]),
+                )
+            }
+        }
+    }
+
+    let callee_op_idx = ops.len().to_u32()
+    ops.push(branelift_regalloc.Operand.reg_use(callee_v))
+
+    let results = func.dfg.inst_results(ir_inst)
+    for i in 0u64..results.len {
+        let rv = ctx_get_or_alloc_vreg(mut ctx, func, results[i])?
+        ops.push(branelift_regalloc.Operand.reg_fixed_def(rv, call_layout.ret_locs[i]))
+    }
+
+    ctx_push_inst(
+        mut ctx,
+        .CallIndirect { callee_op_idx },
+        branelift_regalloc.RegAllocInst.with_clobbers(move ops, callee_abi.call_clobbers()),
+    )
+}
+
+/// Lowers `brif cond, then_bc, else_bc`, fusing single-use `icmp`/`icmp_imm` when eligible.
+priv fn lower_brif(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    ir_blk: branelift_ir.Block,
+    cond_val: branelift_ir.Value,
+    then_bc: branelift_ir.BlockCall,
+    else_bc: branelift_ir.BlockCall,
+    mut succs: Vec<u32>,
+    mut branch_args: Vec<Vec<branelift_regalloc.VReg>>,
+) fails { CodegenError } {
+    let taken_vb = ctx_vblock_of(ctx, func.dfg.block_call_target(then_bc))?
+    let not_taken_vb = ctx_vblock_of(ctx, func.dfg.block_call_target(else_bc))?
+    let taken_args = ctx_lower_block_call_args(mut ctx, func, then_bc)?
+    let not_taken_args = ctx_lower_block_call_args(mut ctx, func, else_bc)?
+    succs.push(taken_vb)
+    succs.push(not_taken_vb)
+    branch_args.push(move taken_args)
+    branch_args.push(move not_taken_args)
+
+    let canon = func.dfg.resolve_aliases(cond_val)
+    if func.dfg.value_def(canon) is .Inst { inst: cmp_inst, .. } {
+        if ctx.fused_skip_insts.contains(cmp_inst.as_u32())
+            && func.layout.inst_block(cmp_inst) == .Some(ir_blk) {
+            match func.dfg.insts.at(cmp_inst) {
+                .IntCompare { cond, args, .. } => {
+                    let lhs = ctx_get_or_alloc_vreg(mut ctx, func, args[0])?
+                    let rhs = ctx_get_or_alloc_vreg(mut ctx, func, args[1])?
+                    let sz = size_for_int_type(func.dfg.value_type(args[0]))?
+                    ctx_push_inst(
+                        mut ctx,
+                        .JmpIfCmpRR { cc: cond, size: sz, taken: taken_vb, not_taken: not_taken_vb },
+                        branelift_regalloc.RegAllocInst.branch([
+                            branelift_regalloc.Operand.reg_use(lhs),
+                            branelift_regalloc.Operand.reg_use(rhs),
+                        ]),
+                    )
+                    return
+                }
+                .IntCompareImm { cond, arg, imm, .. } => {
+                    let lhs = ctx_get_or_alloc_vreg(mut ctx, func, arg)?
+                    let sz = size_for_int_type(func.dfg.value_type(arg))?
+                    ctx_push_inst(
+                        mut ctx,
+                        .JmpIfCmpRI {
+                            cc: cond,
+                            size: sz,
+                            imm: imm.as_i64().to_i32(),
+                            taken: taken_vb,
+                            not_taken: not_taken_vb,
+                        },
+                        branelift_regalloc.RegAllocInst.branch([branelift_regalloc.Operand.reg_use(lhs)]),
+                    )
+                    return
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let cond = ctx_get_or_alloc_vreg(mut ctx, func, cond_val)?
+    let cond_size = size_for_int_type(func.dfg.value_type(cond_val))?
+    ctx_push_inst(
+        mut ctx,
+        .JmpIf { cond_size, taken: taken_vb, not_taken: not_taken_vb },
+        branelift_regalloc.RegAllocInst.branch([branelift_regalloc.Operand.reg_use(cond)]),
+    )
+}
+
+/// Lowers `br_table idx, table` into `BrTable` (or `Jmp` when table has 0 entries).
+priv fn lower_br_table(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    idx_val: branelift_ir.Value,
+    table: branelift_ir.JumpTable,
+    mut succs: Vec<u32>,
+    mut branch_args: Vec<Vec<branelift_regalloc.VReg>>,
+) fails { CodegenError } {
+    let jt = func.jump_tables.at(table)
+    let def_vb = ctx_vblock_of(ctx, func.dfg.block_call_target(jt.default_block))?
+    let def_args = ctx_lower_block_call_args(mut ctx, func, jt.default_block)?
+
+    if jt.targets.is_empty() {
+        succs.push(def_vb)
+        branch_args.push(move def_args)
+        ctx_push_inst(
+            mut ctx,
+            .Jmp { target: def_vb },
+            branelift_regalloc.RegAllocInst.branch(Vec.new<branelift_regalloc.Operand>()),
+        )
+        return
+    }
+
+    let targets: Vec<u32> = Vec.with_capacity<u32>(jt.targets.len())
+    for i in 0u64..jt.targets.len() {
+        let bc = jt.targets[i]
+        let tvb = ctx_vblock_of(ctx, func.dfg.block_call_target(bc))?
+        let targs = ctx_lower_block_call_args(mut ctx, func, bc)?
+        targets.push(tvb)
+        succs.push(tvb)
+        branch_args.push(move targs)
+    }
+    succs.push(def_vb)
+    branch_args.push(move def_args)
+
+    let idx = ctx_get_or_alloc_vreg(mut ctx, func, idx_val)?
+    let idx_size = size_for_int_type(func.dfg.value_type(idx_val))?
+    ctx_push_inst(
+        mut ctx,
+        .BrTable { idx_size, default_target: def_vb, targets: move targets },
+        branelift_regalloc.RegAllocInst.branch([branelift_regalloc.Operand.reg_use(idx)]),
+    )
+}
+
+/// Lowers `return [vals...]` pinning return values into the ABI return registers.
+priv fn lower_return(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    args_list: branelift_entity.EntityList<branelift_ir.Value>,
+) fails { CodegenError } {
+    let vals = args_list.as_slice(func.dfg.value_lists)
+    let ret_layout = ctx.abi.compute_call_layout(func.signature, true)?
+    if vals.len != ret_layout.ret_locs.len() {
+        fail CodegenError.InvalidIr("return value count does not match function signature")
+    }
+    let ops: Vec<branelift_regalloc.Operand> = Vec.with_capacity<branelift_regalloc.Operand>(vals.len)
+    for i in 0u64..vals.len {
+        let v = ctx_get_or_alloc_vreg(mut ctx, func, vals[i])?
+        ops.push(branelift_regalloc.Operand.reg_fixed_use(v, ret_layout.ret_locs[i]))
+    }
+    ctx_push_inst(mut ctx, .Ret, branelift_regalloc.RegAllocInst.ret(move ops))
+}
+
+/// Lowers `BinaryImm64` instructions (`iadd_imm`, `imul_imm`, shifts, bitwise, div/rem).
+priv fn lower_binary_imm(
+    mut ctx: LowerContext,
+    func: branelift_ir.Function,
+    ir_inst: branelift_ir.Inst,
+    opcode: branelift_ir.Opcode,
+    arg: branelift_ir.Value,
+    imm: i64,
+) fails { CodegenError } {
+    let res = func.dfg.first_result(ir_inst)
+    let dst = ctx_get_or_alloc_vreg(mut ctx, func, res)?
+    let lhs = ctx_get_or_alloc_vreg(mut ctx, func, arg)?
+    let sz = size_for_int_type(func.dfg.value_type(res))?
+
+    match opcode {
+        .IaddImm | .BandImm | .BorImm | .BxorImm => {
+            let alu_op: X64AluOp = match opcode {
+                .IaddImm => .Add
+                .BandImm => .And
+                .BorImm => .Or
+                _ => .Xor
+            }
+            if fits_i32(imm) {
+                ctx_push_inst(
+                    mut ctx,
+                    .AluRI { op: alu_op, size: sz, imm: imm.to_i32() },
+                    branelift_regalloc.RegAllocInst.new([
+                        branelift_regalloc.Operand.reg_use(lhs),
+                        branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                    ]),
+                )
+            } else {
+                let rhs = emit_const_vreg(mut ctx, imm.to_u64(), sz)
+                ctx_push_inst(
+                    mut ctx,
+                    .AluRR { op: alu_op, size: sz },
+                    branelift_regalloc.RegAllocInst.new([
+                        branelift_regalloc.Operand.reg_use(lhs),
+                        branelift_regalloc.Operand.reg_use(rhs),
+                        branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                    ]),
+                )
+            }
+        }
+        .IrsubImm => {
+            let imm_reg = emit_const_vreg(mut ctx, imm.to_u64(), sz)
+            ctx_push_inst(
+                mut ctx,
+                .AluRR { op: .Sub, size: sz },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(imm_reg),
+                    branelift_regalloc.Operand.reg_use(lhs),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .ImulImm => {
+            if fits_i32(imm) && !(sz is .B8) {
+                ctx_push_inst(
+                    mut ctx,
+                    .ImulRI { size: sz, imm: imm.to_i32() },
+                    branelift_regalloc.RegAllocInst.new([
+                        branelift_regalloc.Operand.reg_use(lhs),
+                        branelift_regalloc.Operand.reg_def(dst),
+                    ]),
+                )
+            } else {
+                let rhs = emit_const_vreg(mut ctx, imm.to_u64(), sz)
+                ctx_push_inst(
+                    mut ctx,
+                    .ImulRR { size: sz },
+                    branelift_regalloc.RegAllocInst.new([
+                        branelift_regalloc.Operand.reg_use(lhs),
+                        branelift_regalloc.Operand.reg_use(rhs),
+                        branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                    ]),
+                )
+            }
+        }
+        .IshlImm | .UshrImm | .SshrImm | .RotlImm | .RotrImm => {
+            let sop: X64ShiftOp = match opcode {
+                .IshlImm => .Shl
+                .UshrImm => .Shr
+                .SshrImm => .Sar
+                .RotlImm => .Rol
+                _ => .Ror
+            }
+            let mask: u8 = if sz.is_64() { 63u8 } else { 31u8 }
+            let amt = imm.to_u8() & mask
+            ctx_push_inst(
+                mut ctx,
+                .ShiftRI { op: sop, size: sz, imm: amt },
+                branelift_regalloc.RegAllocInst.new([
+                    branelift_regalloc.Operand.reg_use(lhs),
+                    branelift_regalloc.Operand.reg_reuse_def(dst, 0u16),
+                ]),
+            )
+        }
+        .SdivImm | .UdivImm | .SremImm | .UremImm => {
+            let rhs = emit_const_vreg(mut ctx, imm.to_u64(), sz)
+            let dop: X64DivModOp = match opcode {
+                .SdivImm => .Sdiv
+                .UdivImm => .Udiv
+                .SremImm => .Srem
+                _ => .Urem
+            }
+            let is_rem = dop is .Srem | .Urem
+            let def_reg = if is_rem { gpr_preg(branelift_x64_asm.RDX) } else { gpr_preg(branelift_x64_asm.RAX) }
+            let clob_reg = if is_rem { gpr_preg(branelift_x64_asm.RAX) } else { gpr_preg(branelift_x64_asm.RDX) }
+            ctx_push_inst(
+                mut ctx,
+                .DivMod { op: dop, size: sz },
+                branelift_regalloc.RegAllocInst.with_clobbers(
+                    [
+                        branelift_regalloc.Operand.reg_fixed_use(lhs, gpr_preg(branelift_x64_asm.RAX)),
+                        branelift_regalloc.Operand.reg_use(rhs),
+                        branelift_regalloc.Operand.reg_fixed_def(dst, def_reg),
+                    ],
+                    [clob_reg],
+                ),
+            )
+        }
+        _ => fail CodegenError.UnsupportedOpcode(opcode)
+    }
+}
