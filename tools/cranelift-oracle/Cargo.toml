@@ -20,5 +20,5 @@ cranelift-reader = "0.139.1"
 object = { version = "0.41.1", features = ["read", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-smallvec = "1"
+smallvec = "2"
 target-lexicon = { version = "0.13.5", features = ["std"] }

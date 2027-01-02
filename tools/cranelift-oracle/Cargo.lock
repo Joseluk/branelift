@@ -196,7 +196,7 @@ dependencies = [
  "regalloc2",
  "rustc-hash",
  "serde",
- "smallvec",
+ "smallvec 1.16.8",
  "target-lexicon",
  "wasmtime-internal-core",
 ]
@@ -247,7 +247,7 @@ dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.2",
  "log",
- "smallvec",
+ "smallvec 1.16.8",
 ]
 
 [[package]]
@@ -260,7 +260,7 @@ dependencies = [
  "cranelift-entity",
  "libm",
  "log",
- "smallvec",
+ "smallvec 1.16.8",
  "thiserror",
 ]
 
@@ -313,7 +313,7 @@ dependencies = [
  "object 0.41.1",
  "serde",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
  "target-lexicon",
 ]
 
@@ -325,7 +325,7 @@ checksum = "4f7d56db1a38bc042bff18b62a1442e6e9f0977f0bad2da789654b5f199a7d22"
 dependencies = [
  "anyhow",
  "cranelift-codegen",
- "smallvec",
+ "smallvec 1.16.8",
  "target-lexicon",
 ]
 
@@ -514,7 +514,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "log",
  "rustc-hash",
- "smallvec",
+ "smallvec 1.16.8",
 ]
 
 [[package]]
@@ -583,9 +583,15 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "smallvec"
-version = "1.16.7"
+version = "1.16.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+checksum = "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e"
+
+[[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 
 [[package]]
 name = "stable_deref_trait"
